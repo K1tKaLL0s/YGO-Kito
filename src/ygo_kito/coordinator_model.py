@@ -292,6 +292,12 @@ class CoordinatorTrainer:
 
         return parse_construction_request(text, expected_period=expected_period)
 
+    @staticmethod
+    def interpret_construction_request(text, *, latest_environment=None, card_aliases=None):
+        from .construction_request_intent import interpret_construction_request
+
+        return interpret_construction_request(text, latest_environment=latest_environment, card_aliases=card_aliases)
+
     def advice(self, context):
         self.model.eval()
         with torch.no_grad():

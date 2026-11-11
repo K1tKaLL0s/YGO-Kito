@@ -1,6 +1,7 @@
 """JSON CLI for infrastructure checks, never a simulated duel demonstration."""
 
 import argparse
+from contextlib import closing
 import json
 from pathlib import Path
 import platform
@@ -26,6 +27,9 @@ def parser():
     sub.add_parser("cards-import").add_argument("input", type=Path)
     sub.add_parser("card-show").add_argument("card_id", type=int)
     sub.add_parser("request-check").add_argument("input", type=Path)
+    interpret = sub.add_parser("construction-interpret", help="interpret a construction request without building a deck")
+    interpret.add_argument("--request", required=True)
+    interpret.add_argument("--cards-db", type=Path, help="optional read-only card database for resolving names")
     logic_plan = sub.add_parser("construction-plan", help="non-LLM intent and construction-logic check; no engine or training")
     logic_plan.add_argument("--request", required=True)
     logic_plan.add_argument("--logic", type=Path)
@@ -220,6 +224,18 @@ def main(argv=None) -> int:
     try:
         config = load_config(args.config)
         match args.command:
+            case "construction-interpret":
+                from .coordinator_model import CoordinatorTrainer
+
+                card_aliases = None
+                if args.cards_db is not None:
+                    with closing(sqlite3.connect(args.cards_db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                        card_aliases = dict(db.execute(
+                            "SELECT trim(name), min(id) FROM texts "
+                            "WHERE typeof(name) = 'text' AND trim(name) <> '' AND id BETWEEN 1 AND 4294967295 "
+                            "GROUP BY trim(name) HAVING count(DISTINCT id) = 1"
+                        ))
+                output = CoordinatorTrainer.interpret_construction_request(args.request, card_aliases=card_aliases)
             case "construction-intent-fit":
                 from .build_intent import DEFAULT_LEXICON, DomainLexicon
                 from .intent_model import IntentFeatureConfig, LinearIntentClassifier
