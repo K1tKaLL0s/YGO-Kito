@@ -1,5 +1,11 @@
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
+from ygo_kito.cli import main
 from ygo_kito.coordinator_model import CoordinatorTrainer
 from ygo_kito.course_construction_request import course_construction_text
 from ygo_kito.validation import ContractError
@@ -80,12 +86,29 @@ class ConstructionRequestIntentTests(unittest.TestCase):
         self.assertEqual(result["environment"]["banlist_section"], "2026.10")
         self.assertEqual(result["unresolved"], [])
         self.assertIsNone(result["formal_request"])
-        alternatives = self.interpret("2207或最新环境都可以，构筑植物均。")
+        alternatives = self.interpret("2207或最新环境都可以，构筑植物均。", latest_environment=environment)
         self.assertEqual(alternatives["environment"]["alternatives"], ["2022-07", "latest"])
         self.assertEqual(alternatives["environment"]["mode"], "alternatives")
         self.assertIsNone(alternatives["environment"]["period_id"])
         with self.assertRaises(ContractError):
             self.interpret(PLANT_REQUEST, latest_environment={"period_id": "2026-10"})
+        with self.assertRaises(ContractError):
+            self.interpret(PLANT_REQUEST, latest_environment=dict(environment, banlist_section=2610))
+
+    def test_cli_binds_latest_environment_from_period_context(self):
+        environment = {"period_id": "2026-10", "release_cutoff": "2026-11-01",
+                       "banlist_section": "2026.10", "catalog_sha256": "a" * 64}
+        with TemporaryDirectory() as directory:
+            context_path = Path(directory) / "period-context.json"
+            context_path.write_text(json.dumps(environment), encoding="utf-8")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                status = main(["construction-interpret", "--request", PLANT_REQUEST,
+                               "--latest-environment", str(context_path)])
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(output.getvalue()), CoordinatorTrainer.interpret_construction_request(
+            PLANT_REQUEST, latest_environment=environment,
+        ))
 
     def test_formal_defaults_still_produce_existing_course_receipt(self):
         for period in ("2022-07", "2022-10", "2026-10"):

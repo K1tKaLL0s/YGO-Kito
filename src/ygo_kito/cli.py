@@ -30,6 +30,7 @@ def parser():
     interpret = sub.add_parser("construction-interpret", help="interpret a construction request without building a deck")
     interpret.add_argument("--request", required=True)
     interpret.add_argument("--cards-db", type=Path, help="optional read-only card database for resolving names")
+    interpret.add_argument("--latest-environment", type=Path, help="host-selected period context JSON for latest-format requests")
     logic_plan = sub.add_parser("construction-plan", help="non-LLM intent and construction-logic check; no engine or training")
     logic_plan.add_argument("--request", required=True)
     logic_plan.add_argument("--logic", type=Path)
@@ -227,6 +228,11 @@ def main(argv=None) -> int:
             case "construction-interpret":
                 from .coordinator_model import CoordinatorTrainer
 
+                latest_environment = None
+                if args.latest_environment is not None:
+                    latest_environment = read_json(args.latest_environment)
+                    if not isinstance(latest_environment, dict):
+                        raise ContractError("latest environment must be a JSON object")
                 card_aliases = None
                 if args.cards_db is not None:
                     with closing(sqlite3.connect(args.cards_db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
@@ -235,7 +241,9 @@ def main(argv=None) -> int:
                             "WHERE typeof(name) = 'text' AND trim(name) <> '' AND id BETWEEN 1 AND 4294967295 "
                             "GROUP BY trim(name) HAVING count(DISTINCT id) = 1"
                         ))
-                output = CoordinatorTrainer.interpret_construction_request(args.request, card_aliases=card_aliases)
+                output = CoordinatorTrainer.interpret_construction_request(
+                    args.request, latest_environment=latest_environment, card_aliases=card_aliases,
+                )
             case "construction-intent-fit":
                 from .build_intent import DEFAULT_LEXICON, DomainLexicon
                 from .intent_model import IntentFeatureConfig, LinearIntentClassifier

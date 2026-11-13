@@ -7,7 +7,7 @@ from .build_intent import DEFAULT_LEXICON, classify_build_intent
 from .course_construction_request import (
     _NEGATED_BUILD, _PERIOD_PATTERNS, _checked_text, parse_construction_request,
 )
-from .validation import ContractError
+from .validation import ContractError, text as validate_text
 
 _LATEST = re.compile(
     r"最新\s*(?:の\s*)?(?:OCG\s*)?(?:環境|环境|禁限卡表|リミットレギュレーション|卡池)"
@@ -101,8 +101,8 @@ def _environment(text, latest_environment):
             except (KeyError, TypeError, ValueError) as error:
                 raise ContractError("latest environment must provide a loaded period and release cutoff") from error
             result.update(period_id=period, release_cutoff=cutoff)
-            if latest_environment.get("banlist_section") is not None:
-                result["banlist_section"] = latest_environment["banlist_section"]
+            if (section := latest_environment.get("banlist_section")) is not None:
+                result["banlist_section"] = validate_text(section, "latest environment banlist section")
         return result
     return {"mode": "explicit" if periods else "unspecified", "period_id": periods[0] if periods else None}
 

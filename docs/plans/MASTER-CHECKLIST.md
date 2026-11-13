@@ -2,6 +2,8 @@
 
 本页是按日期保留的执行清单，不是设计正文；同一事项以下方日期较新的回执为准。现行设计只读 [设计入口](../current/README.md)。
 
+2026-11-14 W00／W09-O 需求解释入口：`construction-interpret --latest-environment` 可绑定宿主已选时期、发行截止和禁表节。WSL Python 3.12 的 10 项需求解释测试和 12 个真实 CLI 入口场景通过。扩展验证中 `construction-fill-check` 夹具缺少 `receipt`，`construction-run` 交接返回 `not_submitted`，两项均在原提交 `fad7a75` 复现。构筑消费与 main 集成待后续工作包，完整 CI 待集成验收。 [接口说明](../current/model-interfaces.md#决斗统筹与外部-agent)
+
 2026-11-11 仓库与设计归一：有效未提交源码已保存；旧树成果与全部历史分支归入统一仓库，7棵旧worktree与github-source退役，保留缓存/独有证据。现行设计统一为docs/current六专题，16份替代稿删除、46份资料分类迁移。决斗/构筑/统筹三树建立；另有认知训练并行WIP留在统筹树。[整合回执](../reports/2026-11-11-baseline-consolidation.md)
 
 2026-11-11 GPU补检：四角色CUDA小样更新和恢复通过；后续训练/正式运行使用GPU。现有Python3.10低于项目>=3.12，正式整项目环境及旧CPU课程状态迁移仍需完成，不改动并行训练环境。[环境结果](../reports/2026-11-11-gpu-environment.md)

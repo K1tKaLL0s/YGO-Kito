@@ -161,7 +161,11 @@ schema 2 的新式单骨架 continuation 可按字段迁移为待重评状态；
 
 统筹通过固定角色的结构化协议托付候选、登记预测、租用任务与回收终局结果；模型建议不能覆盖程序的合法性、预算和状态判断。BuildTask、原目标、Main/Extra/Side、候选父版本、模型/LoRA、规则/卡池/禁表、合法观察、预算与错误原因贯穿交接。不同任务、候选或版本的结果不可互借。
 
-`python -m ygo_kito construction-interpret --request '构筑任务原文'` 只解释任务并返回 JSON。统筹保留原文，提取已识别的环境、主题（如植物族）、起手选项及其关系、单卡依赖偏好和终场要求。可加 `--cards-db <路径>` 从只读卡库核对唯一卡名。宿主尚未确定环境时，「最新环境」作为待确定的要求保留。`unresolved` 列出待确认的内容，`unsupported_for_construction` 列出已识别但现有构筑流程尚无法执行的要求。符合正式课程输入的任务可返回 `formal_request`，课程运行仍通过原有三期入口。
+`python -m ygo_kito construction-interpret --request '构筑任务原文'` 只解释任务并返回 JSON。统筹保留原文，提取已识别的环境、主题（如植物族）、起手选项及其关系、单卡依赖偏好和终场要求。可加 `--cards-db <路径>` 从只读卡库核对唯一卡名。
+
+宿主已选定环境时，可加 `--latest-environment <路径>`，传入 `PeriodBuildAssets.period_context` 形状的 JSON 对象。其中 `period_id` 为 `YYYY-MM`，`release_cutoff` 为 ISO 日期，`banlist_section` 如提供则为非空字符串。解释器仅在原文唯一指向「最新环境」时绑定这些字段。省略参数时，「最新环境」作为待确定的要求保留。明确时期按原文处理，时期备选与冲突继续列为待确认。
+
+`unresolved` 列出待确认的内容，`unsupported_for_construction` 列出已识别但现有构筑流程尚无法执行的要求。符合正式课程输入的任务可返回 `formal_request`，课程运行仍通过原有三期入口。
 
 预测在评估前登记，绑定候选、冻结决斗策略、对手分布、实际先后手、BO1/BO3单位及环境。终局结果幂等写入；冲突回执拒绝并回滚。修改候选保留父谱系，不能换 ID、调低预测或清空计数消除重构信号。操作失误、构筑缺陷、系统异常和未知归因分别返回；不能将全部输局交给构筑承担。
 
