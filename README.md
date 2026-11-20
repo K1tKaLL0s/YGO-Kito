@@ -2,6 +2,8 @@
 
 现行设计从 [docs/current/README.md](docs/current/README.md) 进入，覆盖总体、构筑流程、评分扣分、模型接口与训练验收。执行书和历史结果在 [docs/reports](docs/reports/)，不作为现行规则。
 
+[技术审查索引](docs/tech-review/README.md)记录项目采用的技术、实际调用与运行证据，并保留已淘汰方案的演进历史。
+
 统一开发仓库为 N:\YGO-Kito\_publish_20261030；当前检出承担统筹与整合职责。决斗、构筑、统筹从同一基线分工，具体路径和提交见 [整合报告](docs/reports/2026-11-11-baseline-consolidation.md)。旧功能分支、旧CPU源码和监督WIP均以 archive 引用保留恢复，不再作为运行入口。
 
 ## 开发与运行
