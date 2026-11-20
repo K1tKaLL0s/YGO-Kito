@@ -1,6 +1,6 @@
 # YGO-Kito 技术审查
 
-2026-11-20 首次盘点。现有 49 张活跃卡片和 2 张历史归档卡片，覆盖后端与规则 9 项、数据与模型 10 项、工程与部署 10 项、自研方法 20 项。本页是档案的唯一索引。每张卡片都给出实际调用、运行或工程证据、预期交付、局限及后继路径。
+2026-11-20 首次盘点。现有 48 张活跃卡片和 3 张历史归档卡片，覆盖后端与规则 9 项、数据与模型 9 项、工程与部署 10 项、自研方法 20 项。本页是档案的唯一索引。活跃卡片都给出实际调用、运行或工程证据、预期交付、局限及后继路径。
 
 查一副构筑为何还没有确定分数，可从[时期资源](./active/custom-methods/period-assets.md)进入[效果字典](./active/custom-methods/effect-catalog.md)、[实张库存](./active/custom-methods/construction-inventory.md)和[统一评分与 Gate](./active/custom-methods/functional-scoring.md)。查模型进度，可分别看[构筑双模型](./active/custom-methods/construction-rankers.md)、[认知图网络](./active/custom-methods/axis-recognition.md)、[决斗 PPO](./active/custom-methods/duel-policy-ppo.md)和[统筹网络](./active/custom-methods/coordinator.md)。
 
@@ -38,7 +38,6 @@
 | 数据与模型 | mycard 中文卡库 | ygopro-database `217ae165c188` | 生产使用 | 源锁未注明许可，卡文与素材权利未确立 | 中 | 2026-11-20 | 2027-02-20 | [详情](./active/data-ai/ygopro-card-database.md) |
 | 数据与模型 | YDK 牌表交换 | 文本分区 #main / #extra / !side，格式未单独锁版 | 生产使用 | 通用交换格式，具体牌表与来源分别记录 | 低 | 2026-11-20 | 2027-02-20 | [详情](./active/data-ai/ydk.md) |
 | 数据与模型 | YRP 录像与单席位资料提取 | YRP1 / YRP2、LZMA1，v3 认知准备读取器 | 概念验证(PoC) | 解析代码自研，录像及素材依来源 | 高 | 2026-11-20 | 2026-12-20 | [详情](./active/data-ai/yrp.md) |
-| 数据与模型 | Qwen3-0.6B 本地需求解释试验 | Q4_K_M GGUF v3，llama.cpp build 7311 `d9e03db1e` | 待替换 | Qwen3-0.6B 为 Apache-2.0，llama.cpp 为 MIT，量化文件按来源核对 | 高 | 2026-11-20 | 2026-12-20 | [详情](./active/data-ai/qwen-local-intent.md) |
 | 工程与部署 | setuptools 与 pip 哈希锁 | 构建 ≥68，环境锁 84.2.1，pip 未单独锁版 | 生产使用 | setuptools、pip 均为 MIT | 低 | 2026-11-20 | 2027-02-20 | [详情](./active/infra/python-packaging.md) |
 | 工程与部署 | GCC / G++ 原生构建 | C++17，编译器随构建回执 | 生产使用 | GCC 为 GPLv3+，运行库按各自许可及例外 | 低 | 2026-11-20 | 2027-02-20 | [详情](./active/infra/gcc-native-build.md) |
 | 工程与部署 | WSL 2 与 Ubuntu ext4 | Chaos-Ubuntu-26.04，WSL 程序版本未锁 | 生产使用 | Windows/WSL、Linux 与 Ubuntu 组件分别许可 | 中 | 2026-11-20 | 2027-02-20 | [详情](./active/infra/wsl-ext4.md) |
@@ -72,12 +71,13 @@
 
 ## 已归档技术列表
 
-这两项在本次建档前已完成迁移，本次根据原实现、切换记录及后继调用补登。历史卡永久保留。旧认知功能契约、工程 CPU 回归和 SQLite 仍各有实际调用。
+七项百分制评分与旧认知神经 CLI 在首次建档前已退出。2026-11-20 新退役 Qwen 量化需求解释试验。归档记录保留版本、结果、退出原因及现行入口。仍有消费者的认知功能契约、工程 CPU 回归和 SQLite 继续使用。
 
 | 分类 | 技术名称 | 最终版本 | 引入日期 | 淘汰日期 | 淘汰核心原因 | 替代方案 | 归档详情 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 自研方法 | 七项百分制构筑评分 | construction-quality-evaluation-v3（前版 v2） | 2026-11-02 | 2026-11-09 | 候选排序、反馈及准入已统一使用功能评分。原百分计分函数和旧排序回退退出。 | [统一功能评分与基础 CB 准入](./active/custom-methods/functional-scoring.md) | [归档](./archive/2026-11-seven-component-scoring.md) |
 | 自研方法 | 轴与泛用识别旧神经 CLI | v2 神经分派与旧准备/训练入口 | 2026-10-28 | 2026-11-09 | v3 已接管准备、神经预测与训练。旧分派和重复栈已移除。 | [轴、机制包与泛用性认知图网络](./active/custom-methods/axis-recognition.md) | [归档](./archive/2026-11-axis-neural-cli.md) |
+| 数据与模型 | Qwen3-0.6B 本地需求解释试验 | Q4_K_M GGUF v3，llama.cpp build 7311 | 2026-11-12 | 2026-11-20 | 七项完整字段匹配 0/7，已清除项目专用试验文件。 | [结构化需求解释](./active/custom-methods/construction-intent.md) | [归档](./archive/2026-11-qwen-local-intent.md) |
 
 ## 依赖与证据口径
 
@@ -92,3 +92,4 @@
 3. 风险等级和复审日期是本次维护判断。高风险、概念验证及待替换项安排在 2026-12-20 复审，其余本轮活跃项安排在 2027-02-20 复审。重大协议、规则快照或模型布局变化可触发提前复审。届时同步更新卡片、两张表中对应行及变更日志。
 4. 概念验证未达预期或工程成本过高、上游停维超过一年或留下官方不再修复的高危漏洞、性能或费用超过预算、已验证后继方案的迁移收益更高，任一情形触发“待替换”。登记原因、证据和预计下线时间。日期尚未确定时写明切换条件。
 5. 迁移调用者并确认旧入口退出后标记“已淘汰”。用 `git mv` 将卡片移至 `archive/YYYY-MM-技术名.md`，将索引行从活跃表移到归档表，写明最终版本、原因、日期与替代方案。所有新增、升级、复审和归档提交均使用 `docs(tech-review):` 前缀。
+6. 确认退役时一并清除仅供该入口使用的本地脚本、配置、模型文件及实验副本。共享运行时和混合备份按实际调用与原清单逐文件核对。退役卡记录清理范围及继续解释历史结果所需的来源。
