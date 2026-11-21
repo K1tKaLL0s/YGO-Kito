@@ -1,6 +1,8 @@
 # 固定维护范围机器人：源码部署与运行接续
 
-用户新增范围包含腾讯云部署时实际维护范围内的全部已有bots，不能以六样例或旧dsh副本代替。本模块交付全量源码发现、固定字节安装器、资源清单、完整构建/反射检查入口及typed注册表。合法席位投影、loopback房间和托管训练入口已有代码，但**尚无真实C#加载或对局证据**；没有可用Mono，未编译C#、加载其sqlite库或启动第三方程序。
+截至 2026-11-19 的已存回执显示，固定 Ice WindBot 的 73 个执行器均完成了程序集加载后的实际构造。电子龙执行器另有 16 局配对 BO1 全数收到内核终局并核验重放，本次比较没有产生严格偏好。独立强度与各时期资格仍按对应对手验收。[程序集回执](../../../_local_cpu_20261027/reports/cached-bot-runtime-audit-001/cache-audit-output.json) · [对局回执](../../../_local_cpu_20261027/reports/gpu-course-20261111/2207-course-006-cuda/runtime-evidence/observed-course-evidence-006/comparison.json)
+
+以下保留 2026-10-25 源码部署时的接口与现场。用户要求覆盖腾讯云部署时实际维护的全部已有 bots，交付包括全量源码发现、固定字节安装器、资源清单、完整构建和反射检查入口、类型化注册表。文中构建次数、运行次数及 Mono 安装阻碍均对应当时的环境。
 
 ## 固定来源与实际全量范围
 
@@ -161,7 +163,7 @@ python3.12 scripts/bot_build_check.py \
 
 本轮真实829输入已成功生成并验证384份资源加manifest的overlay包及74类计划。CPU只对注入runner和明示合成future-audit JSON验证执行/注册/重绑契约，没有C#结果；原始来源、旧提案与历史收据均保留。
 
-## 当前运行接线与真实阻碍
+## 10 月 25 日的运行接线与环境阻碍
 
 两份exe README要求YGOPro/YGOSharp/SRVPro房间服务。libWindbot虽有公开`InitAndroid(assetPath,databasePath,confPath)`和`RunAndroid(arg)`，后者仍创建GameClient、通过YGOClient.Connect(host,port)接房间并Tick；它没有接本项目DecisionRequest并返回action_id的公开callback。其csproj依赖Mono.Android/Mono.Data.Sqlite、Embeddinator-4000 0.4.0及Xamarin.Android.Support.v7.AppCompat 25.4.0.2，PostBuildEvent会删除output并启动Android/Java生成；**本轮不执行该Android项目**，也不调用Test1中的硬编码公网站点。
 

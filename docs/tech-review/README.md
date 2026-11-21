@@ -2,6 +2,8 @@
 
 2026-11-20 首次盘点。现有 48 张活跃卡片和 3 张历史归档卡片，覆盖后端与规则 9 项、数据与模型 9 项、工程与部署 10 项、自研方法 20 项。本页是档案的唯一索引。活跃卡片都给出实际调用、运行或工程证据、预期交付、局限及后继路径。
 
+优化实施的状态及回执集中在[18 项实施清单](../plans/2026-11-12-comprehensive-optimization-plan.md#order-18)。大项完成时，仅更新受影响的技术卡、版本和证据。
+
 查一副构筑为何还没有确定分数，可从[时期资源](./active/custom-methods/period-assets.md)进入[效果字典](./active/custom-methods/effect-catalog.md)、[实张库存](./active/custom-methods/construction-inventory.md)和[统一评分与 Gate](./active/custom-methods/functional-scoring.md)。查模型进度，可分别看[构筑双模型](./active/custom-methods/construction-rankers.md)、[认知图网络](./active/custom-methods/axis-recognition.md)、[决斗 PPO](./active/custom-methods/duel-policy-ppo.md)和[统筹网络](./active/custom-methods/coordinator.md)。
 
 ## 本次盘点依据

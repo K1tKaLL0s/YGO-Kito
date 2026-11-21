@@ -11,7 +11,7 @@
 - 当前权威检出 `N:\YGO-Kito\_publish_20261030` 及其历史工作树。
 - 第一段会话 `session-1c303d24-b107-4076-a24b-10ff1b27ef4d`（构筑设计与评分）。
 - 第二段会话 `session-73fc4d5a-a19f-4b63-b130-e23359162b79`（轴与泛用识别）。
-- 原始设计定稿 [游戏王AI项目设计定稿.docx](../current/architecture.md)。
+- 原始设计定稿 [游戏王AI项目设计定稿.docx](../current/design.md#1-总体设计)。
 - 新上传构筑文档 `C:\Users\27499\Desktop\YGO-Kito_构筑流程与评分机制_完整优化方案_2026-11-03.docx`（修订版 2.0，SHA256 `72704f08f977f7f20fa2c6005774c26e940dfd48ee8db84cbab4fcc23c0d12bf`）。
 - 新上传问题陈述 `C:\Users\27499\Desktop\YGO-Kito_问题陈述_路线目标与基础CB_2026-11-04.docx`。
 

@@ -1,6 +1,6 @@
 # 本机历史课程的状态与接续入口
 
-当前源码使用 N:\YGO-Kito\_publish_20261030，旧 _local_cpu_20261027/source 仅保留.cache资产。下列入口用于既有CPU课程的检查和状态管理；后续训练与正式运行按 [现行训练设计](../current/training-and-acceptance.md) 使用GPU，GPU课程入口/状态迁移的未完成项见 [环境检查](../reports/2026-11-11-gpu-environment.md)。
+当前源码使用 N:\YGO-Kito\_publish_20261030，旧 _local_cpu_20261027/source 仅保留.cache资产。下列入口用于既有CPU课程的检查和状态管理；后续训练与正式运行按 [现行训练设计](../current/design.md#9-训练反馈与验收) 使用GPU，GPU课程入口/状态迁移的未完成项见 [环境检查](../reports/2026-11-11-gpu-environment.md)。
 
 在PowerShell中只读检查：
 

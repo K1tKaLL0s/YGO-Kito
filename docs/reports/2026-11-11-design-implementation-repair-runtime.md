@@ -1,6 +1,6 @@
 # R0—R11 设计修复与定向验收
 
-2026-11-11，Asia/Hong_Kong。使用 `N:\YGO-Kito\_publish_20261030` 的现有工作树，分支 `codex/optimization-20261031`，HEAD `3f57198`。当前为构筑规范化 v30、效果字典 b13、质量评分 v4。评分公式、主题权重及指定参考比例 0.8 沿原设计。 [逐包方案](execution/2026-11-10-design-implementation-repair-plan.md) · [F01—F19 审计](2026-11-10-design-implementation-audit.md) · [S0—S6](../current/construction-workflow.md)
+2026-11-11，Asia/Hong_Kong。使用 `N:\YGO-Kito\_publish_20261030` 的现有工作树，分支 `codex/optimization-20261031`，HEAD `3f57198`。当前为构筑规范化 v30、效果字典 b13、质量评分 v4。评分公式、主题权重及指定参考比例 0.8 沿原设计。 [逐包方案](execution/2026-11-10-design-implementation-repair-plan.md) · [F01—F19 审计](2026-11-10-design-implementation-audit.md) · [S0—S6](../current/design.md#3-构筑流程)
 
 按原方案的软件通过条件，R0—R11 已完成本轮修复和定向验收。末次复核补齐了 R10 的 GPU 采样入口和阶段耗时记录，并核对其余包的源码入口与已有回执。完整构筑、训练、真实 CB／原生引擎及实机指标按原方案继续单列待验。
 

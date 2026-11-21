@@ -1,6 +1,6 @@
 # 构筑运行与续接
 
-设计以 [现行流程](../current/construction-workflow.md)、[评分](../current/construction-scoring.md) 和 [接口](../current/model-interfaces.md) 为准。本页仅保留可执行入口说明；历史运行状态见 [整合报告](../reports/2026-11-11-baseline-consolidation.md)。
+设计以 [现行流程](../current/design.md#3-构筑流程)、[评分](../current/design.md#4-构筑评分与扣分) 和 [接口](../current/design.md#8-模型评价与服务接口) 为准。本页仅保留可执行入口说明；历史运行状态见 [整合报告](../reports/2026-11-11-baseline-consolidation.md)。
 
 ## 只运行构筑与续接
 

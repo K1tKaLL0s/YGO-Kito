@@ -13,7 +13,7 @@
       "file_id": "file_00000000e77082308b865af32e92f866",
       "library_version": 0,
       "disposition": "superseded_removed",
-      "replacement": "docs/current/architecture.md",
+      "replacement": "docs/current/design.md",
       "recover_from_commit": "297da84"
     },
     {
@@ -60,7 +60,7 @@
       "file_id": "file_00000000765c81fdadaa2c8ae7416110",
       "library_version": 0,
       "disposition": "superseded_removed",
-      "replacement": "docs/current/architecture.md",
+      "replacement": "docs/current/design.md",
       "recover_from_commit": "297da84"
     },
     {
@@ -71,7 +71,7 @@
       "file_id": "file_000000004ebc8243b1ecf4aab3865f01",
       "library_version": 0,
       "disposition": "superseded_removed",
-      "replacement": "docs/current/architecture.md",
+      "replacement": "docs/current/design.md",
       "recover_from_commit": "297da84"
     },
     {
@@ -82,7 +82,7 @@
       "file_id": "file_00000000ff5881f5b306056f3a03816e",
       "library_version": 0,
       "disposition": "superseded_removed",
-      "replacement": "docs/current/architecture.md",
+      "replacement": "docs/current/design.md",
       "recover_from_commit": "297da84"
     },
     {
@@ -102,7 +102,7 @@
       "file_id": "file_00000000987c823096af30e55c6aa084",
       "library_version": 0,
       "disposition": "superseded_removed",
-      "replacement": "docs/current/architecture.md",
+      "replacement": "docs/current/design.md",
       "recover_from_commit": "297da84"
     },
     {

@@ -8,7 +8,7 @@
 
 核验前已交付执行书：主进程对照设计，追踪真实入口和消费者；发现疑点后只做明确的隔离复现；CB、原生引擎或训练所需步骤不执行；产出可追溯问题和保留／迁移／删除判断。没有子代理或待答问题。
 
-依据包括[原设计定稿](../current/architecture.md)（特别是缺口再检索与构筑迭代）、[统一规范](../current/architecture.md)第2、3、5、18节、[第一层r3.1](../current/construction-workflow.md)、[第二层r3](../current/construction-scoring.md)，以及现行[构筑入口说明](../development/construction-logic.md)。新明确设计优先；旧设计的基础CB步骤本轮受用户禁止CB指令约束，不运行它来补验。
+依据包括[原设计定稿](../current/design.md#1-总体设计)（特别是缺口再检索与构筑迭代）、[统一规范](../current/design.md#1-总体设计)第2、3、5、18节、[第一层r3.1](../current/design.md#3-构筑流程)、[第二层r3](../current/design.md#4-构筑评分与扣分)，以及现行[构筑入口说明](../development/construction-logic.md)。新明确设计优先；旧设计的基础CB步骤本轮受用户禁止CB指令约束，不运行它来补验。
 
 ## 2. 发现的问题
 

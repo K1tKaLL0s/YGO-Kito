@@ -6,7 +6,7 @@
 
 状态：两层内核、显式适配和主流程接线已实现。现有控制器的候选选择、四阶段交接及后续保留候选改选使用两层评价；20项新接线CPU测试、既有两层72项及限定旧回归通过，新增真实GPU检查完成。当前接线与证据见第11—12节，第9—10节保留逐层实施历史。正式训练继续暂停；主进程实施，复用当前检出，未启用子代理或新工作树。
 
-工作目录：`N:\YGO-Kito\_publish_20261030`。依据为[第一层r3.1](../../current/construction-workflow.md)和[第二层r3](../../current/construction-scoring.md)，评价与取舍沿后者第4节。既有[构筑逻辑](../../development/construction-logic.md)和[效果语义接口](../../development/effect-mechanism-construction.md)说明当前可复用能力。
+工作目录：`N:\YGO-Kito\_publish_20261030`。依据为[第一层r3.1](../../current/design.md#3-构筑流程)和[第二层r3](../../current/design.md#4-构筑评分与扣分)，评价与取舍沿后者第4节。既有[构筑逻辑](../../development/construction-logic.md)和[效果语义接口](../../development/effect-mechanism-construction.md)说明当前可复用能力。
 
 ## 1. 任务目标与本轮实现范围
 

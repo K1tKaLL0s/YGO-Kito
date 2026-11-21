@@ -65,3 +65,40 @@
 默认在基础训练完成后运行预留组校准，并分别评估存在的 test 和 retrospective_test。使用实际 best 的 inference 加载及完整 model_id/dataset_id/records_id 预测工件。缺少某个评估分区时记录 unavailable，未覆盖的校准任务保持 uncovered。所有旧资料的消费历史保持；retrospective 成绩不能标成新的独立测试。
 
 `postprocess.calibrate=false` 且 `evaluate_folds=[]` 可显式关闭后处理；这是新运行配方设置。消融、环境支路沿 [v3 软件说明](axis-generic-software-v3.md) 的独立显式入口进行，不在自动默认链中。此脚本不生成发布候选、不激活模型，也不运行 CB、原生引擎、整仓 CI 或核心训练课程。
+
+## 已有模型的独立测试与纠正诊断（仅推理）
+
+当前外部入口为 `training.axis_generic.independent_coverage_v1`，只有 `--prepare` / `--evaluate`，没有训练动作。它复用原准备、自然候选预测及workflow评估；保持原best、校准、seed和确定性设置，不更新/保存权重或激活。原training dataset_id与新evaluation_cohort_id分列，records_id绑定实际新记录。
+
+在仓库根目录、已有解释器和 `PYTHONPATH=src;仓库根目录` 的相容环境中执行：
+
+```powershell
+& 'E:\Ana\envs\pcacgate\python.exe' -B -m training.axis_generic.independent_coverage_v1 --config '新评估配置的绝对路径' --prepare
+& 'E:\Ana\envs\pcacgate\python.exe' -B -m training.axis_generic.independent_coverage_v1 --config '同一评估配置的绝对路径' --evaluate
+```
+
+配置和审查文件须明确 `review_protocol=axis-mechanism-boundary-review-v2`。最小单卡功能单元、轴机制边界、规模、主辅位置、泛用性与当前readiness分别判断，不能因为有functions或成员多于一张就自动建轴。每项轴候选需显式axis_review（accepted/withheld/not_axis），记实证机制边界、精确必要成员/数量、范围、条件及原定义依据；只有accepted才生成axis_*真值。规模标签还须已有机制边界和冻结比较集，不按张数阈值判定。named engine不自动推出closed或generic0。
+
+`member_quantities` 真实写入UnitSpec并核对观察库存，不能说明里需要第二副本、输入却只给一张；自然候选映射比较精确成员及数量。普通单卡工具、功能卡的普通接收对象以及未证明必要的增强件仍可保留unit/mechanism等证据，但不能据此凑轴类别。卡文费用、效果、规则动作分开；未编码的模式选择或“到此停止”不能凭散文产生负标签。
+
+原语义适配器可能产生超过2048字符的非特征debug note。本外部prepare入口仅在瞬态Group构造时将长note改成SHA引用，完整原文另存semantic-debug-evidence.json并绑定frozen；所有原校验、卡效快照、factors、完整图/候选、数值块、input_key和模型源码指纹保持。工厂在prepare退出时恢复，模型加载不在此context内。真实Dante一致性核验与原合同拒绝测试已留审查回执。
+
+真实prepare先校验独立审查回执绑定的完整审查上下文和每个最终spec摘要；审查后改标签/范围/数量会拒绝冻结。随后逐卡核对CDB/字典，按完整别名链检查Main/Extra近重复、全部数量对照两端及既有replay索引。数量变体仍归原来源组。除了显式consumed_evaluations，入口自动发现本项目已有冻结且产生预测的independent-coverage目录；错误或中断评估也不会让其已预测来源重新变“全新”。
+
+`evaluation_partition=test`用于真正未消费新源；纠正已消费资料用retrospective_test，绝不因改标签/目录而恢复独立资格。原生准备按消费历史强制划分，训练与validation均不得混入。本入口仅向新目录写工件，已有frozen不可覆盖。001错误轴口径结果有validity.json和do_not_use_for_acceptance标记，evaluate在模型加载前拒绝复用；原始数值与输出保留作历史。
+
+固定18学习任务的每个二元坐标应有0/1、分类坐标应有全部类别。默认缺口拒绝冻结；明确 `allow_partial_coverage=true` 可完成有缺口的审查诊断，但缺格仍unknown，summary逐项列remaining_label_gaps，固定18主macro F1保持null，covered_macro_f1只能作子集诊断。status=complete只说明本次执行结束，不表示类别齐全或模型能力通过。
+
+`ASSESSMENT_PROTOCOL.learned18.v3.json`以固定18学习头的来源均衡、逐坐标macro F1为主；19词汇旧tasks/macro保留且标diagnostic_only。state_readiness单列learned=false：没有真实非None visible_state时not_applicable；有状态无标签为unlabelled；有标签无规则输出为not_evaluated；有实际答案才报规则指标。静态资源配额不是实际对局状态。
+
+成对标注可使用观察到的卡号、规范 `card:ID` 或既有 `query:unit` 端点；后者必须有明确的UnitSpec成员/数量与function_id。局部功能冲突应绑定功能单元，不以整卡所有用途的关系冒充该局部关系，也不向pair_relation增加第三个功能subject。条件性构筑机制关系与当前局面可执行性分开：Resource的field/hand位置进入真实图，但不编码表侧、是否无效；这些未知不能只靠visible_state散文补成已观测事实。
+
+多个已完成、有效的新源测试组件可用 `training.axis_generic.coverage_aggregate_v1` 作累计评价：
+
+```powershell
+& 'E:\Ana\envs\pcacgate\python.exe' -B -m training.axis_generic.coverage_aggregate_v1 --config '累计配置的绝对路径'
+```
+
+累计配置version为 `axis-coverage-aggregate-v1`，列出完整components目录、base_automatic_config、assessment_protocol和新output_dir。入口校验各组件的冻结审查、原记录、原始预测、assessment、同一模型/训练集/校准/协议及来源不重叠；原样保留所有组件记录，再以原固定18协议重算。不生成预测、不加载模型、不按成绩删记录或挑标签。它是定向补类后的累计训练外测试，不把旧组件重新prepare成全新独立源，也不冒充随机自然分布或陌生机制家族终验。已消费后纠正标签的retrospective组件不能混入。
+
+当前四格补齐、完整累计测试与实际18头分数见[覆盖补齐报告](../reports/2026-11-14-axis-independent-coverage-completion.md)；[002边界修正报告](../reports/2026-11-14-axis-independent-boundary-correction.md)保留其当时部分覆盖结果。[001记录](../reports/2026-11-14-axis-independent-coverage.md)已标失效，不能作为有效综合成绩。社区卡文审阅仍属助手弱情境证据，不冒充人类金标、引擎执行或随机自然分布测试。
