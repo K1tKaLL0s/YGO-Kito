@@ -8,6 +8,8 @@
 
 构筑 `827581a` v71 将锁定核心实际初始化登记接入正式查询，三期共复验 99,067 条登记、零初始化诊断。七份原件仍有 878 次未决，无新增标识。用户在周窗读数 50% 后明确授权本轮继续至完成。 [v71 回执](../../../.cache/optimization-order-03-reference-reuse/v71/receipt.md)
 
+构筑 `8dafa97` v73 接通盖放后附带效果分支与正式处理，原七份结清 21 次，累计结清 33 次，尚余 857 次。冻结五副共 538 次未决，完整 S 0／5。W10 v72 仍有同签名的 27 项失败或报错。 [v73 回执](../../../.cache/optimization-order-03-reference-reuse/v73/receipt.md)
+
 2026-11-21，构筑 `842f8a3` 接通已匹配 Lua 目标在普通 S3 的实际消费。正式与冻结参考各解除四条，三配置均转为支持。异主题目标和缺对象原生反例通过，继续共用支付及响应证据。[v55 回执](../../../.cache/optimization-order-03-reference-reuse/v55/receipt.md)
 
 2026-11-21，构筑 `375e3a8` 交付顺位 03 的查询排序、预算续算及 S3/S5 条件证据。原 2207 CUDA 输出同一副 40／15／15 工作牌表，比例通过，静态完整性待定。冻结五副未决 579→575，完整 S 0／5，最终 Gate 可判 0／4。接续修复共用规则绑定与库存证据消费。[v54 回执](../../../.cache/optimization-order-03-reference-reuse/v54/receipt.md) · [换牌复核](../reports/2026-11-21-community-rule-reuse-audit.md#builder-v53)
