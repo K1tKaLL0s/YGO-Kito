@@ -403,7 +403,7 @@ docs/current 维护目标行为，reports 保存运行结果，plans 保存方�
 
 | 顺位 | 原号与大项 | 重要性 | 复杂度 | 依赖和可观察交付 | 状态与回执 |
 | --- | --- | --- | --- | --- | --- |
-| 1 | [14 · 原生规则进入库存与评价](#opt-14) | 最高 | 高 | 首个真实请求的规则阻塞。共用接口须在异主题留出样本与原请求上生效 | 执行中 · 任务 `01a1fca6-3194-7f11-93a0-4b99a4c56c5e` · 派发时周窗已用 1% |
+| 1 | [14 · 原生规则进入库存与评价](#opt-14) | 最高 | 高 | 首个真实请求的规则阻塞。共用接口须在异主题留出样本与原请求上生效 | 专项验证通过 · `c262236` · 任务 `01a1fca6-3194-7f11-93a0-4b99a4c56c5e` · W10 完整候选验证中 · [回执](../../../.cache/optimization-order-01-native-rules/receipt.md) |
 | 2 | [7 · 候选与参考的联合评分](#opt-7) | 最高 | 高 | 接第 14 项。分别分配实卡，联合计算参考差值，核对区间及 Gate | 待启动 |
 | 3 | [2 · 固定任务入口与旧批次兼容](#opt-2) | 高 | 中 | 沿现有入口修正，完成真实牌表、必需路线及确有负绑定的旧格式对照 | 待启动 |
 | 4 | [1 · 多语需求到构筑硬约束](#opt-1) | 高 | 中 | 沿正式入口把至少一条扩展条件接到选牌和交付，保留歧义及原任务 | 待启动 |
@@ -593,6 +593,8 @@ docs/current 维护目标行为，reports 保存运行结果，plans 保存方�
 - 上游的 `Auxiliary.UrsarcticSpSummonOperation` 已集中注册同系列的特召限制、适用玩家与回合结束重置。`Auxiliary.damcon1` 已结合 `Duel.GetOperationInfo` 和玩家当前受到的效果判断特定连锁。这是两种可复用的入口形态。让使用它们的原脚本在相应内核状态运行，就能观察共同机制。不同脚本自定义的判定仍要按其实际回调执行。[mycard 公共 Lua 实现](https://raw.githubusercontent.com/mycard/ygopro-scripts/master/utility.lua)
 - 消费端复用 `MechanismCatalog.effect_records/effect_blocks`、`InventoryDependencies`、`ConstructionLayerAdapter.evaluate_inventory` 和 `reference_inputs`。当前候选路径先调用 `_bind_mandatory_impacts`，随后合并可调用的 `quality_evidence`。补证若会改变可用实体、合法召唤或费用，必须先进入库存／限制判定，再将同一分配结果供最终评分。仅在末尾补一条证据会保留过期的分配。参考用自己的实际库存独立绑定。若当前脚本与所问历史时期有出入，按当期 OCG 卡文、裁定或勘误核实来源。[实际消费次序](../../../worktrees/ygo-construction/_publish_20261030/src/ygo_kito/construction_layer_flow.py) · [OCG 官方问答](https://www.db.yugioh-card.com/yugiohdb/faq_search.action?request_locale=ja)
 - 采用条件是同一实现能处理未参与开发的异主题卡和反例，且改变一个真实候选或参考的资源分配、用途、约束范围或 Gate 理由。逐个迁出已被覆盖的 Python 特判。卡号仅用于索引与测试，既有两张点名卡回到原牌表回归。Project Ignis 将同调手续集中在共用脚本，其组织方式可借鉴，引入实现要先核对同一内核接口和时期。[Project Ignis 同调公共脚本](https://github.com/ProjectIgnis/CardScripts/blob/master/proc_synchro.lua) · [本项目真实未知基线](../../../.cache/successor-review-20261119/assessment.json)
+
+11 月 21 日构筑专项 `c262236` 接入同一回合内结算后注册的玩家特召限制。原生窗口与异主题天威正反例通过。原 2207 冻结候选各移除同次处理范围内两项待定限制，未知数由 72、84、125、84 变为 70、82、123、82。指定参考仍有 90 项待定，五份 S 区间及四个 Gate 结论保持原状态。原请求、依赖、专项提交、main 状态及工作包余项见回执。[顺位 01 回执](../../../.cache/optimization-order-01-native-rules/receipt.md)
 
 <a id="opt-15"></a>
 
