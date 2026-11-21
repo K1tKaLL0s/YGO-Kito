@@ -12,7 +12,7 @@
 
 - `main` 和 `codex/duel` 同在 `ba65e84`。公共基线包含独立 CUDA 环境及课程迁移。独立认知环境使用 Python 3.10.20 / PyTorch 2.2.2，正式课程使用 Python 3.12.14 / PyTorch 2.9.1+cu128。[运行配置](../../configs/local-cuda-runtime-v1.json) · [课程迁移](../reports/2026-11-11-cuda-course-migration.md)
 - 统筹与整合检出 `codex/coordinator` 的业务基线为 `fbfbc6a`。该处锁定 Tree-sitter 依赖，包含需求解释提交。认知 b19 的部分准备、评价代码和 11 月审阅文档仍为本地工作区内容。[依赖声明](../../pyproject.toml) · [认知评价](./active/custom-methods/axis-evaluation.md)
-- 构筑检出 `codex/construction` 的业务头为 `c262236`，另有 W16 未提交改动。11 月 19 日 v37/b33 冻结结果保留。11 月 21 日 v38/b34 复算同批输入，四个候选各减少两项待定，四个 Gate 仍待定。[实张库存](./active/custom-methods/construction-inventory.md) · [顺位 01 回执](../../../.cache/optimization-order-01-native-rules/receipt.md)
+- 构筑检出 `codex/construction` 业务头为 `1e3c852`，另有 W16 未提交改动。v51 在原 2207 CUDA 请求和冻结五份接通时期原生查询。v52 根据实际库存和可准备窗口先取合法菜单与结算，再绑定效果及分配。原工作牌表仍待准入。[实张库存](./active/custom-methods/construction-inventory.md) · [v52 回执](../../../.cache/optimization-order-03-reference-reuse/v52/receipt.md)
 
 版本取自项目锁、已安装环境、源提交、内部协议或带日期的运行回执。对尚未单独锁版的组件，表中列出实际采用的版本依据。卡片中的 Git 路径相对于开发仓库。本机缓存及未提交资料另列为“工作区补证”，卡内同时保留足以辨认该次实测的结果。
 
@@ -52,10 +52,10 @@
 | 工程与部署 | Git 版本管理与多工作树 | 分支与提交锁定，Git 客户端未作为项目依赖锁版 | 生产使用 | Git 为 GPL-2.0 | 低 | 2026-11-20 | 2027-02-20 | [详情](./active/infra/git-worktrees.md) |
 | 自研方法 | 多语构筑需求解释 | 统筹 `50512de`，正式请求解析 `874966c` | 概念验证(PoC) | 项目自研 | 高 | 2026-11-20 | 2026-12-20 | [详情](./active/custom-methods/construction-intent.md) |
 | 自研方法 | 时期资源绑定与牌组准入 | PeriodHost / period-host-template v1 | 生产使用 | 项目自研 | 高 | 2026-11-20 | 2026-12-20 | [详情](./active/custom-methods/period-assets.md) |
-| 自研方法 | 卡效记录与功能积木字典 | Lua 效果记录 v12 / public-effect-blocks-v1，构筑候选 b34 | 生产使用 | 项目自研 | 高 | 2026-11-21 | 2026-12-21 | [详情](./active/custom-methods/effect-catalog.md) |
+| 自研方法 | 卡效记录与功能积木字典 | Lua 效果记录 v20 / public-effect-blocks-v1，构筑候选 b42 | 生产使用 | 项目自研 | 高 | 2026-11-21 | 2026-12-21 | [详情](./active/custom-methods/effect-catalog.md) |
 | 自研方法 | S0–S6 构筑流程与候选续算 | S0–S6，构筑树 `bc92c19` 加 W16 工作区修改 | 概念验证(PoC) | 项目自研 | 高 | 2026-11-20 | 2026-12-20 | [详情](./active/custom-methods/construction-pipeline.md) |
 | 自研方法 | 构筑目标与优化双模型 | BuildRanker 特征 v6，逻辑图数值编码 v1 | 概念验证(PoC) | 项目自研 | 高 | 2026-11-20 | 2026-12-20 | [详情](./active/custom-methods/construction-rankers.md) |
-| 自研方法 | 牌表实张库存与条件分配 | 构筑候选 normalization v38 / 字典修订 b34 | 概念验证(PoC) | 项目自研 | 高 | 2026-11-21 | 2026-12-21 | [详情](./active/custom-methods/construction-inventory.md) |
+| 自研方法 | 牌表实张库存与条件分配 | 构筑候选 normalization v52 / 字典 b42 / 原生适配 v5 | 概念验证(PoC) | 项目自研 | 高 | 2026-11-21 | 2026-12-21 | [详情](./active/custom-methods/construction-inventory.md) |
 | 自研方法 | 统一功能评分与基础 CB 准入 | construction-quality-evaluation-v4-functional-log2 / construction-before-cb-v3 | 概念验证(PoC) | 项目自研 | 高 | 2026-11-20 | 2026-12-20 | [详情](./active/custom-methods/functional-scoring.md) |
 | 自研方法 | 基础 CB 推理、条件搜索与重放 | S6 / conditional_cb_search，协议随规则快照 | 概念验证(PoC) | 项目自研 | 高 | 2026-11-20 | 2026-12-20 | [详情](./active/custom-methods/basic-combo-search.md) |
 | 自研方法 | 合法动作 Transformer 与 PPO | legal-player-dto-v5-private-knowledge-hierarchy | 概念验证(PoC) | 项目自研 | 高 | 2026-11-20 | 2026-12-20 | [详情](./active/custom-methods/duel-policy-ppo.md) |
