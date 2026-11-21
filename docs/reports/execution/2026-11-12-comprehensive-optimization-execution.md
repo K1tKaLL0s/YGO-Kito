@@ -6,7 +6,7 @@
 
 ## 本轮执行顺序
 
-18 项的优先级、归属、当前任务与证据由[总方案的实施清单](../../plans/2026-11-12-comprehensive-optimization-plan.md#order-18)维护。顺位 02 在原请求上验证联合求界，并在调参前固定机制不同的留出配对及独立判据。顺位 03 接续获选 YDK 和同预算四档对照，按原始分母报告正确可判、错误、未决与成本，再转入后续扩展。[近期交付与方法检验](../../plans/2026-11-12-comprehensive-optimization-plan.md#p0-evidence)
+18 项的优先级、归属、当前任务与证据由[总方案的实施清单](../../plans/2026-11-12-comprehensive-optimization-plan.md#order-18)维护。顺位 02 在原请求上验证联合求界，并在调参前固定机制不同的留出配对及独立判据。顺位 03 先执行 W03 的正式入口直连，再在同一个 2207 请求上复核获选 YDK，并用冻结五副及四档同预算对照报告正确可判、错误、未决与成本。[近期交付与方法检验](../../plans/2026-11-12-comprehensive-optimization-plan.md#p0-evidence)
 
 W00–W12 及 W07-B、W09-B 等是工作包。提交、回执和接续标题使用“工作包 W06（关联 W05）｜改动单元 16｜固定任务入口与旧批次恢复”的写法。以包内验收证据关闭工作包，以具体改动和定向结果关闭单元。历史目录沿原路径查阅，第 10 改动单元的旧回执只记录当时的一次 W10 集成验证。
 
@@ -191,7 +191,7 @@ W03 的规则事实获取发生在评分需要时，复用已有正常规则执�
 
 v37/b33 候选端三份源卡曾缺少 `allowed_summons`。v38/b34 已闭合结算后特召限制的一类用途，参考的 90 条全部保留。参考涉及的 44 条效果中，43 条的注册对应关系仍为 `unresolved`。余项从[参考逐条清单](../2026-11-21-frozen-reference-audit.csv)及四候选的实际用途选机制，依次检查原脚本注册、局面所需前提、库存约束和最终评分。已有库存实张、费用、保护和正常重放继续复用。[构筑消费者](../../../../worktrees/ygo-construction/_publish_20261030/src/ygo_kito/construction_layer_flow.py)
 
-目标文件：构筑树修改 effect_lua.py、effect_records.py、effect_blocks.py、construction_inventory.py、construction_relations.py、construction_layer_flow.py、construction_quality.py、effect_count_limits.py 中实际受影响部分；决斗树在 native.py、effect_duel.py、native_protocol.py 的现有执行/结果接口按具体缺口适配，必要时涉及 duel_effect_limits.py；统筹树接入确实受影响的 CI 字节审查。保留原 ABI 与响应保护。
+本段从构筑树的 `scripts/run_construction.py`、`period_runtime.py`、`construction_fill.py`、`construction_layer_flow.py` 和 `construction_inventory.py` 追正式输入与消费位置。复用时期资产和原生决策接口，先在实际丢失事实的位置接线。若原生消息确实缺必要字段，定位 `native.py` 或 `native_protocol.py` 的对应消息，按上游意义作最小暴露。使用现有 ABI 与响应保护。
 
 关键符号：NativeNormalEngine.next_decision / submit、run_effect_duel；MechanismCatalog.effect_records；InventoryDependencies.specs / processing_check / simultaneous_processing / summon_material_check / function_status；ConstructionLayerAdapter.evaluate_inventory；evaluate_functional_quality。
 
@@ -199,10 +199,10 @@ v37/b33 候选端三份源卡曾缺少 `allowed_summons`。v38/b34 已闭合结�
 
 具体动作：
 
-1. 从真实请求已定位的用途，追到时期资源、共用 helper 或核心查询及第一个丢失事实的现有接口。冻结不同主题的同机制卡、反例及相应状态变化作泛化检查。表中四卡只供旧牌表回归，相关规则或消费者变更后再复算受影响的原输入。
-2. W03-D 复用 next_decision/submit 或既有重放，执行原条件、费用、素材手续和结算。按该规则准备必要的合法前序动作与正反情境，不凭空设置召唤履历。先以现有接口取得结果，确有信息缺口再作最小暴露。此步骤不等待完整构筑的 S5 Gate。
-3. W03-B 将公共条件接入 `effect_records`。改变合法选择或实体分配的事实先交 `InventoryDependencies` 使用，再把同一结果送评分。需结合具体牌表的事实用 `ConstructionLayerAdapter` 的 `quality_evidence` 参数及 `_merge_function_evidence`，绑定版本、task_sha256、deck_sha256、asset_version 与证据来源，沿用冲突检查。参考从 `reference_inputs` 独立绑定。局面证据保留前提和持续时间，所有者、整数副本、消耗和共享次数随用途传递。
-4. 沿 `evaluate_inventory`、统一评价与 `construction_gate` 比较相同输入修复前后的用途、未知来源、S 或区间及实际 Gate 原因。核对缺配套或履历的反例，再用另一主题验证公共适配。消费正确后逐项迁移已被替代的 Python 分支，保留有效记录。如果只新增了字段或未知项改名，先修第一个未消费事实的位置。
+1. 以原 2207 CLI 请求及工作牌表为输入，从候选或独立参考选一个影响实际用途的动态问题，例如按给定前提能否发动、可选哪些目标。用现有效果身份和原生菜单定位动作，复用已有合法前序或由适配器准备该查询的可达情境。尚未对齐印刷序号或未匹配完整 Lua 时，仍可向内核查询。只把能明确归属的观测写回相应用途。
+2. 在正常的候选与参考评价中，用 `PeriodBuildAssets.engine_factory` 打开 `PeriodNativeEngine`，沿 `next_decision/submit` 提交合法选择，读取原卡片和公共 Lua 在对应席位实际产生的菜单与结算消息。已有匹配的回放可直接复用。逐种消息实现公共适配，卡号用于资源定位和样例断言。内核列出可发动、选到目标、费用支付与完成结算分别取证。一个未出现的菜单只说明该窗口，整副牌缺少必要资源的判断再由实张库存给出。
+3. `ConstructionLayerAdapter.evaluate_inventory` 与 `reference_inputs` 使用相同的查询能力，各绑本副牌。对会改变目标、费用或实张占用的答案，在 `normalize_function_uses` 的相应库存检查前提供给 `InventoryDependencies`。把该次分配连同证据交给统一评分。v49 可调用的 `quality_evidence` 在 `_bind_mandatory_impacts` 之后合并，只能直接补不影响此前分配的事实。沿用任务、资源、牌表与证据身份，复用时还须匹配会改变答案的局面前提、席位和用途。
+4. 用未预注入人工事实、清空对应派生缓存的正常请求验证。选取的动态问题须能沿回执追到新发生的原生查询、库存判断和 Evaluation。再次运行可读匹配证据，冷、热两次的事实、评分和 Gate 应一致。以已有四卡八窗口查共同发动前置，再以开发中留出的异主题正反例核对同一接口，确认无需新增卡号分支。换入一张配套或改动有效前提时，核对失效范围及库存变化。按原始卡组分别报告未决数、S、相对参考区间和实际 Gate。原生答案进入生产且相应回归通过后，删除被替代的重复规则。
 5. 以原 90 条的标识、效果引用及脚本摘要为对照，保留四候选自己的影响和实张分配。每批交付列出哪些原记录解决、哪些只是标识或证据改变、哪些仍需何种局面。优先处理能改变原用途、硬条件或差值界的机制。固定输入复算后接原请求 CLI。下游遇到缺失条件时，W03-D/B 按同一条记录接回原规则，再交 W04 验证。五份未完成的评分保留在当前交接中。
 6. 预算耗尽输出该规则查询的未决原因，真实引擎/资源错误保留错误。复用现有回执与恢复格式保存版本、前提、动作、结果和预算；缓存按资源及适用状态失效，原始任务和参考范围保持不变。
 
