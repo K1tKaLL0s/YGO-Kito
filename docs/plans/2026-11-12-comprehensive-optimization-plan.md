@@ -10,7 +10,7 @@
 | --- | --- | --- | --- | --- |
 | 01 | [时期原生规则进入库存与评价](#task-01) | 构筑／决斗 | 最高／高 | 专项已交付，构筑 `c262236` |
 | 02 | [候选与独立参考的联合评分](#task-02) | 构筑 | 最高／高 | 专项已交付，构筑 `a12ecc0` |
-| 03 | [五候选与参考计算复用、整副首次准入及反馈改牌分流](#task-03) | 构筑／统筹接课程、决斗接验证 | 最高／中高 | 进行中。修复召唤评分反例、反馈改牌和阻抗加分，复验原请求及留出 |
+| 03 | [五候选与参考计算复用、整副首次准入及反馈改牌分流](#task-03) | 构筑／统筹接课程、决斗接验证 | 最高／中高 | 进行中（待 GPT 接续）。三项召唤评分修复已过双入口实测（v69 WIP）；反馈改牌、v5 阻抗加分、正式测试、复跑与 W10 待完成 |
 | 04 | [固定任务入口与旧批次恢复](#task-04) | 构筑 | 高／中 | 待启动 |
 | 05 | [多语需求进入构筑硬约束](#task-05) | 统筹／构筑 | 高／中 | 待启动 |
 | 06 | [双构筑模型消费同任务真实偏好](#task-06) | 构筑 | 高／高 | 待启动 |
@@ -31,7 +31,7 @@
 
 ## 接续与授权
 
-- 同时推进一个大项。当前项通过后更新本表对应行、提交和受影响的技术卡，核对用量和下一项是否已派发，已派发的直接续用。下一项沿用户 2026-11-21 在「逐项审查设计与优化方案」的持续授权，由本机 YGO-Kito 项目的主进程使用 `gpt-6.2-sol`、`max` 创建，登记任务 ID。当前顺位 03 另有用户指定给 Gemini 的接续工作。共享实现按机制修复，具名卡用于复现与回归；仅在同机制检索和对照确认故障只影响单卡时作单卡处理。
+- 同时推进一个大项。当前项通过后更新本表对应行、提交和受影响的技术卡，核对用量和下一项是否已派发，已派发的直接续用。下一项沿用户 2026-11-21 在「逐项审查设计与优化方案」的持续授权，由本机 YGO-Kito 项目的主进程使用 `gpt-6.2-sol`、`max` 创建，登记任务 ID。顺位 03 的 Gemini 续作已因额度不足阶段性收尾（未作部分提交），现交回主进程／GPT 按第 03 项「接手位置」与实测回执继续完成。共享实现按机制修复，具名卡用于复现与回归；仅在同机制检索和对照确认故障只影响单卡时作单卡处理。
 - 整个系列原授权为周窗从已用 0% 起累计 50 个百分点。顺位 03 的额外授权在同一周窗已用 60% 起最多再用 10 个百分点，停止线为已用 70%，该窗于香港时间 2026-11-28 13:41 重置。派发、较长执行阶段前及收尾读取实际用量，跨窗口分段累计，到线前保存进度。额度扩展专属顺位 03。正式课程、原暂停构筑、基础 CB 实跑与 `run-007` 沿各自授权和暂停点管理。Google Decisions API 与原先另议的第 19 项搁置。
 - 按当前需求、实际调用入口和现有社区资产实施。代码变更遵循执行书要求。验收按本项的实测结果落档，只在本表维护当前状态。更新时替换过时的派工说明，旧文本由 Git 保留。需合入 main 的成果按[集成验收](#integration)办理。
 
@@ -55,7 +55,11 @@
 
 围绕原构筑目标，判断已投入的卡片能提供哪些有配套、能共存的功能。由时期内核、Lua 与公共 helper 给出规则，候选和独立参考各自分配本副实张。替代走法分别判断；只有明确要求共同成立的用途才争用同一资源。登记次数、脚本匹配和回放覆盖用于定位缺陷。是否能出分取决于影响本次功能、分数或硬性准入的条件。评分依据在[设计第 4 章](../current/design.md#4-构筑评分与扣分)。
 
-**接手位置。** 构筑提交 `b1f7c0b` 已接入多种召唤手续与出场收益。原冻结政策下，参考为 75.6128，四候选依次为 69.5798、64.0358、70.5058、59.7091。前三副过 80% 线，第四副低于线，程序 Gate 为 `pending`。参考常驻受支持用途的同口径基线为 6→48。构筑树中已有固定任务入口改动，当前评分修复与其分别提交。保全其他在途修改与训练暂停点。用[已复现的三个反例](../../../.cache/review-summon-v68-20261122/review-evidence.json)和[原五副输入](../../../.cache/construction-optimization-20261114/w02-effect-family-audit/historic-static-inputs.json)开始。
+**接手位置。** 构筑工作树 `N:\YGO-Kito\worktrees\ygo-construction\_publish_20261030`（`codex/construction`）当前在 `ba520f0`（父提交 `b1f7c0b`）。原 `b1f7c0b` 冻结政策基线为参考 `75.6128`、四候选 `69.5798 / 64.0358 / 70.5058 / 59.7091`（前三副过 80% 线，第四副 `pending`，参考常驻支持 `6→48`）。本次 Gemini 阶段性收尾未作部分提交，全部顺位 03 WIP 改动与既有固定任务入口（W16）改动保留在工作区（16 个已修改文件，`+931 / -228` 行），备份见 [wip-order03-wrapup-20261122.patch](../../../.cache/optimization-order-03-summon-scoring-20261122/scratch/wip-order03-wrapup-20261122.patch) 与 [w16-backup.patch](../../../.cache/optimization-order-03-summon-scoring-20261122/scratch/w16-backup.patch)，详情见[本次实测回执](../../../.cache/optimization-order-03-summon-scoring-20261122/receipt.md#6-顺位-03-续作阶段性收尾与交接v69-wip)第 6 节；原对照材料见[已复现的三个反例](../../../.cache/review-summon-v68-20261122/review-evidence.json)与[原五副输入](../../../.cache/construction-optimization-20261114/w02-effect-family-audit/historic-static-inputs.json)：
+- **已完成并实测（`v69`）**：三项召唤/素材评分错误修复（潜伏者多组 Lv4 素材可行性与通召竞争、仪式 ≥4 素材及预算耗尽 `unknown`、阿宙斯替代叠放战斗前提及实际剩余素材继承/消耗互斥）与 `_usage_needs` 缓存优化，已由 [verify_task1.py](../../../.cache/optimization-order-03-summon-scoring-20261122/scratch/verify_task1.py)（`exit 0`）验证双入口及原五副冻结 `v4` 复验（`reference 75.612752` / `22.08s` / 常驻支持 `48`，四候选 `69.579837` / `64.035846` / `70.505836` / `59.709084`）。当前工作区快检：`test_construction_functional_quality` / `test_construction_layer_flow` / `test_basic_cb_scope` 57 项通过（`40.622s`）；`test_construction_progress` / `test_construction_workflow` / `test_construction_selection` / `test_course_admission_policy` 实有 46 项通过（该命令另因误传两个不存在模块名报 2 条 `ModuleNotFoundError`）。
+- **已部分写入、未收口/未验收（WIP）**：① `v5` 阻抗独立加权（`+30% / +20%`，已改 `construction_static_rules.py` / `construction_quality.py` / `construction_score_bounds.py` / `construction_layer_flow.py` / `construction_learning.py` / `construction_progress.py` 中 `host_construction_quality` 与 `_quality_binding`，缺 `restore_progress` 兼容及 `v5` 单测与对照复跑）；② 准入后反馈改牌零静态评分路径（已改 `basic_cb_inference.py` / `build_feedback.py` / `course_admission_policy.py` 及 `construction_progress.py` 的 `feedback_hard_check`，缺 `construction_progress.py` 反馈状态恢复与记录、`construction_fill.py` 旁路及 `autonomous_construction.py` / `scenario_course.py` / `training_admission.py` 衔接）。
+- **待完成**：三套正式回归测试（含主流召唤矩阵与 D/D/D 跨召唤链、反馈边界、阻抗加分）、原五副与三组等张换牌的 `v4` / `v5` 双口径复跑（`eval/wrapup-v69.json`）、2207 CUDA CLI（冷算/缓存/中断恢复/YDK 读回）、神碑与随风旅鸟四档留出、剥离 W16 仅提交顺位 03 并恢复 W16、精确提交 W10 检查。
+- **保全状态**：构筑树既有固定任务入口（W16）改动、统筹树既有训练未提交改动、`native.py` / `native_response_guard.py` 及 `training.hold.json`（`formal_training_authorized_now: false`）均原样保全；正式训练与基础 CB 保持暂停。
 
 1. **修复三类共用错误。** 潜伏者有多组候选素材时，检查可同时成立的组合，保留已有合法组合，在等张替换一张无关卡后仍可出场并支付拔素材费用。仪式支持四只及以上素材，验证等级和支付规则，区分搜完无解与预算用尽。阿宙斯的替代叠放保留战斗条件，继承底座实际剩余素材，并按真实可取除数量判断对应收益。三个反例均通过正式候选及参考入口，固化为回归。
 2. **核对出场及收益。** 复用 `summon_stock`、实体分配与现有关系图。分别检查召唤手续的来源、可选实体、共享次数、可用区域及支付后留下的资源，再判断终点卡能否发挥相应用途。常驻、先攻换备、后攻换备独立分配。支持、已证缺件、相关事实未决分别输出。按下表覆盖同机制正反例。D/D/D 再验“连接怪安置刻度 → 灵摆提供两只 4 星 → 超量取得可取除素材”，把前置只放 Side 或撤掉唯一供给，检查对应分支的变化。[混合路线设计](2026-11-14-cognition-design-and-training-proposal.md#5-跨召唤路线的设计推演)
