@@ -1,6 +1,6 @@
 # 顺位 03 实施交接：让各召唤法及其产出进入正式构筑评分
 
-2026-11-22，交付 Gemini 实施。归属现有顺位 03 的 S3 静态评价。需求、功能分公式及构筑与基础 CB 的分工已确定。本次交付状态为方案就绪、代码待实施。[统一设计](../current/design.md) · [召唤法及跨类型组合原设计](2026-11-14-cognition-design-and-training-proposal.md) · [顺位 03 总任务书](2026-11-12-comprehensive-optimization-plan.md#opt-3-rules)
+2026-11-22，交付 Gemini 实施；同日 Gemini 已在构筑树提交 `b1f7c0b`（规范化 `v68`），完成潜伏者垂直切片、各主流召唤法统一进场 DAG 与下游收益门槛接入、三组等张换牌与原五副冻结牌组重评及 134 项既有单元回归，交回 GPT 接续 2207 CLI、跨主题四档留出及 W10 白名单核验。归属现有顺位 03 的 S3 静态评价。[统一设计](../current/design.md) · [召唤法及跨类型组合原设计](2026-11-14-cognition-design-and-training-proposal.md) · [顺位 03 总任务书](2026-11-12-comprehensive-optimization-plan.md#opt-3-rules) · [v68 实施回执](../../../.cache/optimization-order-03-summon-scoring-20261122/receipt.md)
 
 ## 1. 从一个真实问题开工
 
@@ -54,3 +54,61 @@
 6. **提交与回执。** 复用 `tests/test_construction_inventory.py`、`test_construction_functional_flow.py`、`test_construction_native.py` 和 `test_construction_calculation_resume.py` 对应的用例；新增测试覆盖正式分支和具体回归。按仓库 W10 白名单核对精确提交，已有 W16 失败单列。每个完整单元按差异提交到构筑分支，在顺位 03 总任务书登记实测、提交与整合状态。静态计算按原预算支持暂停和续算，不把预算耗尽记作缺件。训练与基础 CB 继续暂停。
 
 **Gemini 接手首条指令**　先在统筹仓库读本文件及统一设计，再进入第 1 节指定的构筑工作树实施，在原冻结政策下先复现“深渊的潜伏者能否出场并兑现用途”和三组等张换牌。按第 3、4 节修复候选与独立参考共用的正式评分入口。请以普通入口的新旧分项、实张正反例、原五副重评和提交记录交付；实施中只改本任务相关差异。
+
+## 5. Gemini 实施交付与 GPT 续接回执（构筑 `b1f7c0b` / `v68`）
+
+2026-11-22，Gemini 在构筑工作树 `N:\YGO-Kito\worktrees\ygo-construction\_publish_20261030`（分支 `codex/construction`）完成核心实施并选择性提交 `b1f7c0b`（父提交 `64a2986`，`NORMALIZATION_VERSION = "construction-function-normalization-v68"`）。完整评估产物保存在 [N:\YGO-Kito\.cache\optimization-order-03-summon-scoring-20261122](../../../.cache/optimization-order-03-summon-scoring-20261122/receipt.md)（基线快照 [v67-audit.json](../../../.cache/optimization-order-03-summon-scoring-20261122/baseline/v67-audit.json)、复算数据 [wrapup-v68.json](../../../.cache/optimization-order-03-summon-scoring-20261122/eval/wrapup-v68.json)、复算脚本 [wrapup_eval.py](../../../.cache/optimization-order-03-summon-scoring-20261122/scratch/wrapup_eval.py)）。
+
+### 5.1 提交范围与工作区保全
+
+- **已提交文件（`b1f7c0b`）**：
+  1. `src/ygo_kito/resources/rules/construction_rule_registrations.cpp`：新增 `summon_stock` 原生探测入口。
+  2. `src/ygo_kito/resources/rules/construction_summon_stock.lua`：在锁定 2022-07 OCG 核心中静态枚举并验证主/额外卡组怪兽属性规则、固有特召、无素材/接触融合、同调、超量（含 1 素材替代叠放）、连接（含向下箭头掩码）、灵摆刻度窗口及仪式配方。
+  3. `src/ygo_kito/native_registrations.py`：接入 `summon_stock` 解析与 `reg-cache` 磁盘缓存（修复 JSON 列表与整型键还原后的 `result_sha256` 校验）。
+  4. `src/ygo_kito/construction_static_rules.py`：扩展通用 OCG 核心 AST 静态分类（覆盖 `XyzCost` 拔素材、墓地/手卡/除外特召、场地/永续贴刻度、回卡组触发、反转/同调/超量/连接/灵摆/仪式出场要求等），消除卡片作用域 `unknown` 注册。
+  5. `src/ygo_kito/construction_inventory.py`：扩展 `native_summon_stock`、`ritual_check`、`pzone` 区域映射及 `distinct_names` 按 `rule_name_id` 去重检查。
+  6. `src/ygo_kito/construction_layer_flow.py`：构建候选与独立参考共用的统一进场与召唤 DAG（`_wire_native_summon_dag_and_gates`），将场上/离场/墓地效果与超量拔素材代价值的合法出场条件接入关系图求解，并使 `special_summon_supported` 与 `coverage` 诚实反映可召唤性与卡片作用域覆盖。
+- **未提交状态保全**：构筑树既有 W16 未提交改动（含 `construction_layer_flow.py` 中 9 行 `unbound_indices` 改动及 `construction_fill.py`、`construction_progress.py`、`test_construction_selection.py`、`docs/`）与统筹树训练未提交改动、`training.hold.json` 均原样保留；`native.py` 与 `native_response_guard.py` 未改动；训练与基础 CB 继续暂停。
+
+### 5.2 「深渊的潜伏者」（`21044178`）垂直切片正反对照
+
+在冻结 `task` / `graph` / `policy` 下，同时验证独立参考入口（`reference_inputs -> evaluate_inventory`）与普通候选入口（`ConstructionLayerAdapter.evaluate`）。三项元组对应 `resident`、`going_first`、`going_second` 的 `(relation.status, special_summon_supported)`：
+
+| 对照用例 | 牌表 Lv4 素材配置 | `reference` 入口 | `candidate` 入口 | 结论 |
+|---|---|---|---|---|
+| `pos_instant_fusion_mudragon` | `1x 硬毛鼠 (549481)` + `1x 简易融合 (1845204)` → `沼地的泥龙王 (54757758)` | `[('supported', True)] * 3` | `[('supported', True)] * 3` | 通过：通召 Lv4 + 简易融合特召 Lv4 泥龙王同场叠放，提供拔素材墓地封锁（`prevent_activation`） |
+| `pos_reino_scheiren_hand` | `雷诺哈特 (73956664)` + `塞壬人鱼 (572850)` + 2 张异名 Lv4 通常怪兽 | `[('supported', True)] * 3` | `[('supported', True)] * 3` | 通过：塞壬人鱼手卡特召 + 通召 Lv4 同场叠放，兑现拔素材封锁 |
+| `neg_two_distinct_ns_lv4` | 仅 `1x 硬毛鼠 (549481)` + `1x 骷髅寺院 (732302)`（均只能通常召唤） | `[('missing', False)] * 3` | `[('missing', False)] * 3` | 通过：两只仅能通召的异名 Lv4 争用单次通召容量（`dag:pool:normal_summon:self`），无法同场 |
+| `neg_two_same_ns_lv4` | 仅 `2x 硬毛鼠 (549481)`（同名仅能通常召唤） | `[('missing', False)] * 3` | `[('missing', False)] * 3` | 通过：同名 2 张仅能通召的 Lv4 同样受单次通召容量限制 |
+| `neg_single_lv4` | 仅 `1x 硬毛鼠 (549481)`（单张 Lv4） | `[('missing', False)] * 3` | `[('missing', False)] * 3` | 通过：物理素材不足 2 张 |
+| `neg_side_second_lv4` | 主卡组 `1x 硬毛鼠` + 副卡组 `1x 骷髅寺院`（均为仅通召怪兽） | `[('missing', False)] * 3` | `[('missing', False)] * 3` | 通过：`resident` 不借用 Side 素材，换备后两张仅通召 Lv4 仍受通召容量约束 |
+
+### 5.3 三组等张换牌与原五副冻结牌组复算（`v67` vs `v68`）
+
+| 换牌对照 | 基线牌组 | 换出 (3张) → 换入 (3张) | `v67` 分差 | `v68` 基线 S → 换牌后 S | `v68` 分差 | 具体卡片、配套与功能得失 |
+|---|---|---|---:|---:|---:|---|
+| `reference_field_to_round_table` | `reference` | `壹世坏-珍珠世界 (77103950)` → `圆桌的圣骑士 (55742055)` | `0.0000` | `75.6128` → `72.9212` | **`-2.6915`** | 失去珍珠世界的 `(77103950, 'search')` 与 `('destroy')`；圆桌因无「圣骑士」怪兽配套，4 项功能全部 `missing`。候选与参考入口换牌后得分完全一致（`72.92121798022261`） |
+| `candidate_1_round_table_to_field` | `candidate_1` | `圆桌的圣骑士 (55742055)` → `壹世坏-珍珠世界 (77103950)` | `0.0000` | `69.5798` → `72.0160` | **`+2.4362`** | 换出无配套的死卡圆桌，换入珍珠世界后与牌表内珠泪墓地融合回卡组链（塞壬/梅洛/小美人鱼）接通，新增 `(77103950, 'search')` 与 `('destroy')` |
+| `reference_kelbek_to_hound` | `reference` | `古尖兵 凯尔柏克 (25926710)` → `疾行机人 机械手猎犬 (86976918)` | `+3.9831` | `75.6128` → `75.3190` | **`-0.2937`** | 失去凯尔柏克的 `(25926710, 'return_hand')` 与 `('send_grave')` 双功能及与现冥/珠泪轴配合；机械手猎犬仅保留 `('send_grave')` 基础功能，其 `('special_summon')` 因缺疾行机人同调终点而 `missing`，消除了 `v67` 异轴卡反超失真 |
+
+原五副冻结牌组重评（独立参考 `0.8 × S_reference = 60.4902`）：
+
+| 牌组 | `v67` S | `v68` S | `v68` 阶段 `P` → `V1/V2/S` | 常驻 `supported / unknown / missing` | 换备 `side_supported` | `unk_cov` | 对参考裸分差 | 对 80% 线差值 (`Δ`) | Gate |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---|
+| `reference` | `13.6300` | **`75.6128`** | `83.2071` → `75.6128` | `48 / 0 / 12` | `126` | `0` | `0.0000` | `+15.1226` | `passed` |
+| `candidate_3` | `16.0953` | **`70.5058`** | `101.9901` → `70.5058` | `28 / 0 / 19` | `72` | `0` | `-5.1069` | `+10.0156` | `passed` |
+| `candidate_1` | `16.0953` | **`69.5798`** | `106.1839` → `69.5798` | `27 / 0 / 21` | `72` | `0` | `-6.0329` | `+9.0896` | `passed` |
+| `candidate_2` | `16.0953` | **`64.0358`** | `105.0464` → `64.0358` | `26 / 0 / 21` | `66` | `0` | `-11.5769` | `+3.5456` | `passed` |
+| `candidate_4` | `18.0213` | **`59.7091`** | `101.2238` → `59.7091` | `25 / 0 / 21` | `60` | `0` | `-15.9037` | `-0.7811` | `pending` |
+
+- **`reference`（`13.6300` → `75.6128`）**：常驻支持用途由 21 增至 48 项，`unk_cov=0`。打通超量链（`深渊的潜伏者 21044178`、`时间潜行者·表盘修复师 55285840`、`天霆号 阿宙斯 90448279`）、同调链（`朱光之宣告者 17266660` → `鲜花女男爵 84815190`）、连接链（`小美人鱼 37961969` → `卫星闪灵·淘气精灵 27381364`）以及融合/本家魔陷链（`简易融合`、`水仙女人鱼`、`鲁莎卡人鱼`、`卡雷多哈特`、`米德拉什`、`龙神王 格拉法`、`珍珠世界`、`弦声/爪音/鼓动/哀唱`、现冥四卡与手坑）。未带「融合」魔法检索目标的 `沼地的魔神王 (79109599, search)` 保持 `missing`。
+- **`candidate_1..3` 同分退化解开**：`candidate_3`（`70.5058`，28 项支持）因携带高星水属性怪兽（`邪遗式四臂噬人魔 21496848`）使 `冰结界 (34293667)` 的 `negate_effect` 与 `search` 同时成立；`candidate_1`（`69.5798`，27 项支持）缺 Lv5+ 水属性检索目标导致 `冰结界` 的 `search` 为 `missing`；`candidate_2`（`64.0358`，26 项支持）进一步缺少 `朋克即兴 驾龙 (28403802)` 与 `无限起动 大河式风击龙 (24701066)`，且混入的 `不朽之龙 (91575236)` 因缺少可同场的匹配同调素材被 `field_entry` 门槛拦截。
+- **`candidate_4`（`18.0213` → `59.7091`）**：混入的异轴缺配套卡（`DD 魔导贤者 托马斯 41546`、`死亡帝王龙/爆裂体 1764972`、`圆桌的圣骑士 55742055`、`神影依·拿非利 20366276`、`机关傀儡-奇美拉人偶 97520532` 及缺融合代用/水仙女素材的 `鲁莎卡人鱼 84330567`）均被出场与配套门槛拦截，低于 `0.8 × S_reference`（`Δ = -0.7811`）。
+
+### 5.4 回归测试与 GPT 续接清单
+
+- **既有单元测试**：`tests.test_construction_inventory`、`tests.test_construction_functional_flow`、`tests.test_construction_native`、`tests.test_construction_calculation_resume` 共 **134 项全部通过（60.798s，0 失败，0 跳过）**。
+- **待 GPT 接续完成的收尾项**：
+  1. 将 `wrapup_eval.py` 中的潜伏者切片、7 召唤法 + D/D/D 跨召唤链矩阵及换牌回归固化入 `tests/test_construction_summon_scoring.py`。
+  2. 按第 4.5 节运行原 2207 CUDA CLI（冷算、缓存复用、检查点恢复与获选 YDK 读回）及跨主题四档留出（神碑、随风旅鸟）复算。
+  3. 在最新构筑提交上执行 W10 精确检出 CPU 白名单核验。
