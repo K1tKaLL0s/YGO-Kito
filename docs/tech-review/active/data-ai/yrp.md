@@ -27,7 +27,7 @@
 - 已知局限与风险　头部时间重复、未知卡号、规则版本和帧对齐都会影响历史推断。仓库自身的 JSON 重放使用另一种格式。
 - 后继/替代技术　先核对版本与席位，再增加可独立回读的动作窗口。未能对齐的素材仍可按已证实字段使用。
 
-工作区补证　开发工作区读取器 `training/axis_generic/replay_sources.py`、`replay_supervision.py` 与 `docs/reports/2026-11-16-project-design-status-and-plan.md` 第 5.6 节记录了样本口径。
+工作区补证　开发工作区读取器 `training/axis_generic/replay_sources.py`、`replay_supervision.py` 与 [录像取材方案](../../../plans/2026-11-12-comprehensive-optimization-plan.md#task-09)记录了样本口径。
 
 ### 5. 变更日志
 

@@ -73,7 +73,7 @@
 
 现有 `effect_blocks.py` 已区分等级、阶级、LINK 与左右刻度。当前认知图入口另外将卡库 `level` 低位直接存为 `level`，`semantics.py` 的印刷连接素材候选分支将范围限制为 Link-1。融合快照的逐素材边由条件候选生成。改动应从统一事实记录接入准确投影，使用同一套素材分配和路线计算覆盖五种召唤。[已有数值分型](N:/YGO-Kito/_publish_20261030/src/ygo_kito/effect_blocks.py:622) · [现行认知卡特征](N:/YGO-Kito/_publish_20261030/src/ygo_kito/multifactor/semantics.py:187) · [现行素材候选](N:/YGO-Kito/_publish_20261030/src/ygo_kito/multifactor/semantics.py:679)
 
-复用项目锁定的卡库、规则核心、Lua 脚本与统一 `effect_records` 接口。社区开发文档和公开程序帮助核对费用、对象、效果及程序选择怎样分开。Project Ignis 连接过程在素材群确定后查询额外落点，灵摆过程分别取得两侧刻度、手牌容量与额外容量。这为设计提供参考，项目内的实际规则接口沿用当前锁定的资源与适配器。[社区 Lua 接入方案](N:/YGO-Kito/_publish_20261030/docs/plans/2026-11-12-comprehensive-optimization-plan.md:86) · [Project Ignis 脚本接口指南](https://projectignis.github.io/scrapi-book/getting-started/reading-card-scripts.html) · [Link 程序](https://github.com/ProjectIgnis/CardScripts/blob/master/proc_link.lua) · [Pendulum 程序](https://github.com/ProjectIgnis/CardScripts/blob/master/proc_pendulum.lua)
+复用项目锁定的卡库、规则核心、Lua 脚本与统一 `effect_records` 接口。社区开发文档和公开程序帮助核对费用、对象、效果及程序选择怎样分开。Project Ignis 连接过程在素材群确定后查询额外落点，灵摆过程分别取得两侧刻度、手牌容量与额外容量。这为设计提供参考，项目内的实际规则接口沿用当前锁定的资源与适配器。[社区 Lua 接入方案](2026-11-12-comprehensive-optimization-plan.md#rule-assets) · [Project Ignis 脚本接口指南](https://projectignis.github.io/scrapi-book/getting-started/reading-card-scripts.html) · [Link 程序](https://github.com/ProjectIgnis/CardScripts/blob/master/proc_link.lua) · [Pendulum 程序](https://github.com/ProjectIgnis/CardScripts/blob/master/proc_pendulum.lua)
 
 ## 4. 推理链与消费方式
 

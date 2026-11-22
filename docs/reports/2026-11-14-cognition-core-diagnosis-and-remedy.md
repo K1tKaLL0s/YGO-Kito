@@ -211,7 +211,7 @@ Macro/Veiler 则应保留正确的条件性说法：在送墓改为除外的效�
 
 优先复用项目现有 `FunctionalContract`、`minimum_member_branches`、`conditions.solve_requirements` 及 `MechanismCatalog.effect_records`；真正缺的是从现有卡效事实可靠地产生这些契约与组合关系。静态认知保留条件性结论，真实 CB/引擎继续负责具体局面执行，不把这轮改造成完整对局求解器重写。
 
-项目 11 月 12 日方案已经提出社区 Lua → AST → API 语义 → 统一效果记录的方向，应将认知层作为这条共享事实链的消费者，避免再造一套互不兼容的解析器。[现有方案](N:/YGO-Kito/_publish_20261030/docs/plans/2026-11-12-comprehensive-optimization-plan.md:127)
+项目 11 月 12 日方案已经提出社区 Lua → AST → API 语义 → 统一效果记录的方向，应将认知层作为这条共享事实链的消费者，避免再造一套互不兼容的解析器。[现有方案](../plans/2026-11-12-comprehensive-optimization-plan.md#rule-assets)
 
 Project Ignis 的官方开发文档明确区分 `SetCondition`、`SetCost`、`SetTarget`、`SetOperation`，以及合法性检查和实际执行调用。这是可复用的工程词汇与接口语义；不是只看 Lua AST 就自动获得完整卡效理解。[scrapi-book 开发文档](https://projectignis.github.io/scrapi-book/getting-started/reading-card-scripts.html)
 

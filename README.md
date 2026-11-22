@@ -2,7 +2,7 @@
 
 现行设计见 [YGO-Kito 统一设计书](docs/current/design.md)，覆盖构筑、认知、CB、决斗、统筹、接口、训练与上线前事项。运行记录及操作入口见 [项目资料索引](docs/current/README.md)。
 
-[技术审查索引](docs/tech-review/README.md)记录项目采用的技术、实际调用与运行证据，并保留已淘汰方案的演进历史。 2026-11-21 起按[18 项实施清单](docs/plans/2026-11-12-comprehensive-optimization-plan.md#order-18)查优先级、在办任务及验收结果。
+[技术审查索引](docs/tech-review/README.md)记录项目采用的技术、实际调用与运行证据，并保留已淘汰方案的演进历史。 按[18 项优化方案](docs/plans/2026-11-12-comprehensive-optimization-plan.md#order-18)查优先级、在办任务及验收结果。
 
 统一开发仓库为 N:\YGO-Kito\_publish_20261030；当前检出承担统筹与整合职责。决斗、构筑、统筹从同一基线分工，具体路径和提交见 [整合报告](docs/reports/2026-11-11-baseline-consolidation.md)。旧功能分支、旧CPU源码和监督WIP均以 archive 引用保留恢复，不再作为运行入口。
 
