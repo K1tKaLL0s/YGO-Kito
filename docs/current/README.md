@@ -2,7 +2,7 @@
 
 [统一设计书](design.md)是现行设计正文，包含产品与模型分工、规则和认知、构筑与评分、基础和进阶 CB、决斗、统筹、服务接口、训练与验收，以及上线前对接社区 YGOPro 的工作。
 
-[同版设计图谱数据](design-atlas.json)可用于[设计图谱工具](https://design-atlas-bai.qingxuanbai.chatgpt.site)。
+[2026-11-22 版设计图谱数据](design-atlas.json)可用于[设计图谱工具](https://design-atlas-bai.qingxuanbai.chatgpt.site)。
 
 项目和资源位置见[仓库入口](../../README.md)，实际运行入口见[软件操作说明](../development)和[本地 Agent 说明](../development/generic-agent-integration.md)。项目其他事项见[总工作清单](../plans/MASTER-CHECKLIST.md)。
 
