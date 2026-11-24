@@ -1,0 +1,60 @@
+{
+  "schema_version": "1.3.2",
+  "native_root": "/home/chaos/.local/share/ygo-kito/native",
+  "headless_batch_api_available": true,
+  "state_reconstruction_mode": "deterministic_seed_plus_response_replay_and_conditional_cb_opening",
+  "probe_results": [
+    {
+      "case_id": "e1_upstart_goblin_draw",
+      "level": "E1",
+      "expected_legal": true,
+      "status": "verified_success",
+      "succeeded": true,
+      "elapsed_ms": 2743.64,
+      "core_attempts": 1,
+      "unmet": []
+    },
+    {
+      "case_id": "e1_illegal_draw_missing_card_in_hand",
+      "level": "E1_negative",
+      "expected_legal": false,
+      "status": "not_found_within_budget",
+      "succeeded": false,
+      "elapsed_ms": 8493.63,
+      "core_attempts": 1,
+      "unmet": [
+        "bounded actual-core action exploration exhausted; not impossibility"
+      ]
+    },
+    {
+      "case_id": "e2_link_spider_from_normal_monster",
+      "level": "E2",
+      "expected_legal": true,
+      "status": "verified_success",
+      "succeeded": true,
+      "elapsed_ms": 1971.91,
+      "core_attempts": 1,
+      "unmet": []
+    }
+  ],
+  "cb_positive_total": 2,
+  "cb_positive_succeeded": 2,
+  "cb_positive_rate": 1.0,
+  "illegal_passes": 0,
+  "p50_ms": 2743.64,
+  "p95_ms": 8493.63,
+  "e1_direct_probe": {
+    "runs": 3,
+    "succeeded": 3,
+    "latencies_ms": [
+      2094.3,
+      1931.01,
+      1850.8
+    ]
+  },
+  "admission_decision": {
+    "e1_single_step": "PASS",
+    "e2_short_chain": "PASS",
+    "e3_full_cb": "CONDITIONAL_LOW_FREQ"
+  }
+}

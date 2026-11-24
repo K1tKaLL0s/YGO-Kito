@@ -1,0 +1,972 @@
+{
+  "complete": true,
+  "learned_tasks": [
+    "legacy:large_axis",
+    "legacy:small_axis",
+    "legacy:strategic_core",
+    "legacy:support_role",
+    "legacy:generic_utility",
+    "legacy:compatibility",
+    "legacy:pairs",
+    "mechanism",
+    "axis_membership",
+    "axis_function",
+    "function_role",
+    "contribution",
+    "pair_relation",
+    "axis_position",
+    "axis_origin",
+    "transferability",
+    "receiver_compatibility",
+    "copy_preference"
+  ],
+  "missing": [],
+  "rule_state_in_primary": false,
+  "tasks": {
+    "axis_function": [
+      {
+        "class_counts": {
+          "0": 7,
+          "1": 2
+        },
+        "class_source_groups": {
+          "0": 5,
+          "1": 2
+        },
+        "coordinate": "negate_activation",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 6,
+          "1": 3
+        },
+        "class_source_groups": {
+          "0": 5,
+          "1": 2
+        },
+        "coordinate": "destroy",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 8,
+          "1": 1
+        },
+        "class_source_groups": {
+          "0": 6,
+          "1": 1
+        },
+        "coordinate": "draw",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 5,
+          "1": 4
+        },
+        "class_source_groups": {
+          "0": 3,
+          "1": 3
+        },
+        "coordinate": "search",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 1,
+          "1": 7
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 5
+        },
+        "coordinate": "recover",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 2,
+          "1": 5
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 3
+        },
+        "coordinate": "send_grave",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 7,
+          "1": 2
+        },
+        "class_source_groups": {
+          "0": 5,
+          "1": 1
+        },
+        "coordinate": "mill",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 1,
+          "1": 8
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 5
+        },
+        "coordinate": "special_summon",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 1,
+          "1": 8
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 5
+        },
+        "coordinate": "starter",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 1,
+          "1": 8
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 5
+        },
+        "coordinate": "follow_up",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 1,
+          "1": 1
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 1
+        },
+        "coordinate": "tribute",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 7,
+          "1": 2
+        },
+        "class_source_groups": {
+          "0": 5,
+          "1": 2
+        },
+        "coordinate": "fusion_summon",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 5,
+          "1": 3
+        },
+        "class_source_groups": {
+          "0": 4,
+          "1": 3
+        },
+        "coordinate": "return_cards_to_deck",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 2,
+          "1": 2
+        },
+        "class_source_groups": {
+          "0": 2,
+          "1": 2
+        },
+        "coordinate": "banish",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 8,
+          "1": 1
+        },
+        "class_source_groups": {
+          "0": 5,
+          "1": 1
+        },
+        "coordinate": "ritual",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 5,
+          "1": 3
+        },
+        "class_source_groups": {
+          "0": 4,
+          "1": 2
+        },
+        "coordinate": "synchro",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 8,
+          "1": 1
+        },
+        "class_source_groups": {
+          "0": 6,
+          "1": 1
+        },
+        "coordinate": "xyz",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 7,
+          "1": 2
+        },
+        "class_source_groups": {
+          "0": 5,
+          "1": 2
+        },
+        "coordinate": "link",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 7,
+          "1": 2
+        },
+        "class_source_groups": {
+          "0": 5,
+          "1": 2
+        },
+        "coordinate": "protect",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 2,
+          "1": 7
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 5
+        },
+        "coordinate": "interfere",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 1,
+          "1": 8
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 5
+        },
+        "coordinate": "resource_supply",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 1,
+          "1": 7
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 5
+        },
+        "coordinate": "resource_conversion",
+        "missing_classes": []
+      }
+    ],
+    "axis_membership": [
+      {
+        "class_counts": {
+          "0": 7,
+          "1": 32
+        },
+        "class_source_groups": {
+          "0": 5,
+          "1": 6
+        },
+        "coordinate": "member",
+        "missing_classes": []
+      }
+    ],
+    "axis_origin": [
+      {
+        "class_counts": {
+          "external": 1,
+          "intrinsic": 7,
+          "mixed": 1
+        },
+        "class_source_groups": {
+          "external": 1,
+          "intrinsic": 4,
+          "mixed": 1
+        },
+        "coordinate": "origin",
+        "missing_classes": []
+      }
+    ],
+    "axis_position": [
+      {
+        "class_counts": {
+          "main": 6,
+          "secondary": 2,
+          "support": 1
+        },
+        "class_source_groups": {
+          "main": 4,
+          "secondary": 2,
+          "support": 1
+        },
+        "coordinate": "position",
+        "missing_classes": []
+      }
+    ],
+    "contribution": [
+      {
+        "class_counts": {
+          "0": 2,
+          "1": 16
+        },
+        "class_source_groups": {
+          "0": 2,
+          "1": 6
+        },
+        "coordinate": "carrier",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 16,
+          "1": 2
+        },
+        "class_source_groups": {
+          "0": 6,
+          "1": 2
+        },
+        "coordinate": "enhancer",
+        "missing_classes": []
+      }
+    ],
+    "copy_preference": [
+      {
+        "class_counts": {
+          "equal": 3,
+          "left": 3,
+          "right": 3
+        },
+        "class_source_groups": {
+          "equal": 2,
+          "left": 2,
+          "right": 2
+        },
+        "coordinate": "preference",
+        "missing_classes": []
+      }
+    ],
+    "function_role": [
+      {
+        "class_counts": {
+          "0": 3,
+          "1": 9
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 6
+        },
+        "coordinate": "starter",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 3,
+          "1": 7
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 5
+        },
+        "coordinate": "extender",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 4,
+          "1": 8
+        },
+        "class_source_groups": {
+          "0": 3,
+          "1": 5
+        },
+        "coordinate": "terminal",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 3,
+          "1": 10
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 6
+        },
+        "coordinate": "recovery",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 4,
+          "1": 8
+        },
+        "class_source_groups": {
+          "0": 3,
+          "1": 5
+        },
+        "coordinate": "interaction",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 2,
+          "1": 12
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 7
+        },
+        "coordinate": "resource",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 3,
+          "1": 8
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 6
+        },
+        "coordinate": "bridge",
+        "missing_classes": []
+      }
+    ],
+    "legacy:compatibility": [
+      {
+        "class_counts": {
+          "0": 1,
+          "1": 7
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 6
+        },
+        "coordinate": "value",
+        "missing_classes": []
+      }
+    ],
+    "legacy:generic_utility": [
+      {
+        "class_counts": {
+          "0": 1,
+          "1": 2
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 1
+        },
+        "coordinate": "value",
+        "missing_classes": []
+      }
+    ],
+    "legacy:large_axis": [
+      {
+        "class_counts": {
+          "0": 1,
+          "1": 1
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 1
+        },
+        "coordinate": "value",
+        "missing_classes": []
+      }
+    ],
+    "legacy:pairs": [
+      {
+        "class_counts": {
+          "0": 1,
+          "1": 6
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 4
+        },
+        "coordinate": "value",
+        "missing_classes": []
+      }
+    ],
+    "legacy:small_axis": [
+      {
+        "class_counts": {
+          "0": 1,
+          "1": 1
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 1
+        },
+        "coordinate": "value",
+        "missing_classes": []
+      }
+    ],
+    "legacy:strategic_core": [
+      {
+        "class_counts": {
+          "0": 1,
+          "1": 3
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 3
+        },
+        "coordinate": "value",
+        "missing_classes": []
+      }
+    ],
+    "legacy:support_role": [
+      {
+        "class_counts": {
+          "0": 3,
+          "1": 3
+        },
+        "class_source_groups": {
+          "0": 3,
+          "1": 3
+        },
+        "coordinate": "value",
+        "missing_classes": []
+      }
+    ],
+    "mechanism": [
+      {
+        "class_counts": {
+          "0": 32,
+          "1": 2
+        },
+        "class_source_groups": {
+          "0": 7,
+          "1": 2
+        },
+        "coordinate": "negate_activation",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 30,
+          "1": 5
+        },
+        "class_source_groups": {
+          "0": 7,
+          "1": 4
+        },
+        "coordinate": "destroy",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 32,
+          "1": 3
+        },
+        "class_source_groups": {
+          "0": 7,
+          "1": 3
+        },
+        "coordinate": "draw",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 27,
+          "1": 6
+        },
+        "class_source_groups": {
+          "0": 7,
+          "1": 3
+        },
+        "coordinate": "search",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 3,
+          "1": 12
+        },
+        "class_source_groups": {
+          "0": 2,
+          "1": 5
+        },
+        "coordinate": "recover",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 22,
+          "1": 7
+        },
+        "class_source_groups": {
+          "0": 7,
+          "1": 3
+        },
+        "coordinate": "send_grave",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 30,
+          "1": 5
+        },
+        "class_source_groups": {
+          "0": 7,
+          "1": 1
+        },
+        "coordinate": "mill",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 6,
+          "1": 19
+        },
+        "class_source_groups": {
+          "0": 3,
+          "1": 6
+        },
+        "coordinate": "special_summon",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 4,
+          "1": 4
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 3
+        },
+        "coordinate": "starter",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 4,
+          "1": 10
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 4
+        },
+        "coordinate": "follow_up",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 2,
+          "1": 1
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 1
+        },
+        "coordinate": "tribute",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 8,
+          "1": 4
+        },
+        "class_source_groups": {
+          "0": 2,
+          "1": 3
+        },
+        "coordinate": "fusion_summon",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 7,
+          "1": 4
+        },
+        "class_source_groups": {
+          "0": 2,
+          "1": 3
+        },
+        "coordinate": "return_cards_to_deck",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 11,
+          "1": 4
+        },
+        "class_source_groups": {
+          "0": 4,
+          "1": 2
+        },
+        "coordinate": "banish",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 8,
+          "1": 1
+        },
+        "class_source_groups": {
+          "0": 2,
+          "1": 1
+        },
+        "coordinate": "ritual",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 5,
+          "1": 3
+        },
+        "class_source_groups": {
+          "0": 2,
+          "1": 2
+        },
+        "coordinate": "synchro",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 7,
+          "1": 2
+        },
+        "class_source_groups": {
+          "0": 2,
+          "1": 2
+        },
+        "coordinate": "xyz",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 8,
+          "1": 1
+        },
+        "class_source_groups": {
+          "0": 2,
+          "1": 1
+        },
+        "coordinate": "link",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 9,
+          "1": 3
+        },
+        "class_source_groups": {
+          "0": 3,
+          "1": 3
+        },
+        "coordinate": "protect",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 1,
+          "1": 7
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 4
+        },
+        "coordinate": "interfere",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 3,
+          "1": 22
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 7
+        },
+        "coordinate": "resource_supply",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 2,
+          "1": 3
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 2
+        },
+        "coordinate": "resource_conversion",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 4,
+          "1": 28
+        },
+        "class_source_groups": {
+          "0": 3,
+          "1": 8
+        },
+        "coordinate": "once_per_turn",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 3,
+          "1": 6
+        },
+        "class_source_groups": {
+          "0": 2,
+          "1": 3
+        },
+        "coordinate": "summon_lock",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 18,
+          "1": 17
+        },
+        "class_source_groups": {
+          "0": 7,
+          "1": 6
+        },
+        "coordinate": "cost",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 15,
+          "1": 20
+        },
+        "class_source_groups": {
+          "0": 6,
+          "1": 6
+        },
+        "coordinate": "target",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 3,
+          "1": 4
+        },
+        "class_source_groups": {
+          "0": 2,
+          "1": 3
+        },
+        "coordinate": "recycle",
+        "missing_classes": []
+      }
+    ],
+    "pair_relation": [
+      {
+        "class_counts": {
+          "0": 2,
+          "1": 3
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 1
+        },
+        "coordinate": "dependency",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 8,
+          "1": 1
+        },
+        "class_source_groups": {
+          "0": 6,
+          "1": 1
+        },
+        "coordinate": "substitute",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 1,
+          "1": 8
+        },
+        "class_source_groups": {
+          "0": 1,
+          "1": 6
+        },
+        "coordinate": "support",
+        "missing_classes": []
+      },
+      {
+        "class_counts": {
+          "0": 6,
+          "1": 1
+        },
+        "class_source_groups": {
+          "0": 4,
+          "1": 1
+        },
+        "coordinate": "conflict",
+        "missing_classes": []
+      }
+    ],
+    "receiver_compatibility": [
+      {
+        "class_counts": {
+          "compatible": 7,
+          "conflict": 1
+        },
+        "class_source_groups": {
+          "compatible": 6,
+          "conflict": 1
+        },
+        "coordinate": "compatibility",
+        "missing_classes": []
+      }
+    ],
+    "transferability": [
+      {
+        "class_counts": {
+          "closed": 1,
+          "conditional": 10,
+          "open": 2
+        },
+        "class_source_groups": {
+          "closed": 1,
+          "conditional": 7,
+          "open": 1
+        },
+        "coordinate": "portability",
+        "missing_classes": []
+      }
+    ]
+  },
+  "version": "axis-learned18-label-coverage-v1"
+}

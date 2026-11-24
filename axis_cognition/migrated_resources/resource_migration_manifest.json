@@ -1,0 +1,245 @@
+{
+  "schema_version": "1.3.2",
+  "worktree_root": "N:\\YGO-Kito\\worktrees\\ygo-axis-cognition\\_publish_20261030",
+  "module_root": "N:\\YGO-Kito\\worktrees\\ygo-axis-cognition\\_publish_20261030\\axis_cognition",
+  "migrated_count": 34,
+  "migrated_total_bytes": 165631580,
+  "migrated_files": [
+    {
+      "source": "c:\\Users\\27499\\Desktop\\YGO-Kito_轴与泛用认知模块工程执行规范_v1.3.2.md",
+      "destination": "docs/YGO-Kito_轴与泛用认知模块工程执行规范_v1.3.2.md",
+      "bytes": 48218,
+      "sha256": "3d772d0ce76054e3b7cb7aafcca1c2c1a994962198231bc0c03430aa7757e49a"
+    },
+    {
+      "source": "N:\\YGO-Kito\\data\\axis_generic\\v3\\base-full18-20261111-b19-001\\checkpoint-e0018-b0000000-s000000540-f0.pt",
+      "destination": "migrated_resources/b19_baseline/checkpoint-e0018-b0000000-s000000540-f0.pt",
+      "bytes": 1853486,
+      "sha256": "05af192197187c051b52b6b61695b31ad507fe3bbb2a3ce835fe949b63a1a52d"
+    },
+    {
+      "source": "N:\\YGO-Kito\\data\\axis_generic\\v3\\base-full18-20261111-b19-001\\best-development.json",
+      "destination": "migrated_resources/b19_baseline/best-development.json",
+      "bytes": 944,
+      "sha256": "c0f220884f7d67b82a476afc654919bc52ff3d7126ed7011ecf51683538af816"
+    },
+    {
+      "source": "N:\\YGO-Kito\\data\\axis_generic\\v3\\base-full18-20261111-b19-001\\recipe.json",
+      "destination": "migrated_resources/b19_baseline/recipe.json",
+      "bytes": 2219,
+      "sha256": "43bda6ed3f8a3f8bf03a250c44814e630d5e4611addfa0ef9ca8a45edb1dbb16"
+    },
+    {
+      "source": "N:\\YGO-Kito\\data\\axis_generic\\v3\\base-full18-20261111-b19-001\\partitions.json",
+      "destination": "migrated_resources/b19_baseline/partitions.json",
+      "bytes": 9424,
+      "sha256": "004d534e60ea4b6c8549ec0433d5766772d14007f608e0775e035772df9ce535"
+    },
+    {
+      "source": "N:\\YGO-Kito\\data\\axis_generic\\v3\\base-full18-20261111-b19-001\\experiment.json",
+      "destination": "migrated_resources/b19_baseline/experiment.json",
+      "bytes": 721,
+      "sha256": "999ff1b0edbafc69bd9a834979d6047cfcd84426e61380e629cf8ad085099c8b"
+    },
+    {
+      "source": "N:\\YGO-Kito\\data\\axis_generic\\v3\\automatic-full18-20261111-b19-001\\summary.json",
+      "destination": "migrated_resources/b19_baseline/automatic_summary.json",
+      "bytes": 13559,
+      "sha256": "030326ca116bece86fb7c17136398ad51f84863dcd5dd33a3cf9c68cff677709"
+    },
+    {
+      "source": "N:\\YGO-Kito\\data\\axis_generic\\v3\\automatic-full18-20261111-b19-001\\postprocess\\calibration.json",
+      "destination": "migrated_resources/b19_baseline/calibration.json",
+      "bytes": 15585,
+      "sha256": "fa2f38f7969dfc700e6c1b52a3e607786a8bf8f1a223ccb192b6b860386f6c08"
+    },
+    {
+      "source": "N:\\YGO-Kito\\data\\axis_generic\\v3\\independent-coverage-20261114-003\\verification-final.json",
+      "destination": "migrated_resources/b19_baseline/verification-final.json",
+      "bytes": 7055,
+      "sha256": "4d7b66ad4c879e7b18cb93093ee4dc6441a9f76f51b08e927783fed9713f738c"
+    },
+    {
+      "source": "N:\\YGO-Kito\\data\\axis_generic\\v3\\independent-coverage-20261114-003\\result-index.json",
+      "destination": "migrated_resources/b19_baseline/result-index.json",
+      "bytes": 1083,
+      "sha256": "ac1b0e881f21e42e1f0bd55db39204b38765dd8d69538a21baf7c744344b2bb4"
+    },
+    {
+      "source": "N:\\YGO-Kito\\data\\axis_generic\\v3\\independent-coverage-20261114-003\\cumulative-test\\summary.json",
+      "destination": "migrated_resources/b19_baseline/cumulative_summary.json",
+      "bytes": 4437,
+      "sha256": "c0eebc6c1b9be52bc9e5fef1f8375f33ec0f879a9f9dfd7dd31968c540b2310d"
+    },
+    {
+      "source": "N:\\YGO-Kito\\data\\axis_generic\\v3\\independent-coverage-20261114-003\\cumulative-test\\coverage.json",
+      "destination": "migrated_resources/b19_baseline/cumulative_coverage.json",
+      "bytes": 19893,
+      "sha256": "bba03957f79531bd0868e85956ed67cac3450b0a27c753cf4be51011ce59cfc2"
+    },
+    {
+      "source": "N:\\YGO-Kito\\data\\axis_generic\\v3\\independent-coverage-20261114-003\\cumulative-test\\component-manifest.json",
+      "destination": "migrated_resources/b19_baseline/cumulative_component-manifest.json",
+      "bytes": 21020,
+      "sha256": "802323bd1fe99e8ecb6007057cebd462c9bdb4d899290476436f17c5b22cfa8e"
+    },
+    {
+      "source": "N:\\YGO-Kito\\worktrees\\ygo-axis-cognition\\_publish_20261030\\training\\axis_generic\\full18_annotations.json",
+      "destination": "migrated_resources/protocols_and_annotations/full18_annotations.json",
+      "bytes": 22647,
+      "sha256": "d2c0621b24fd4bbd5f7e1b1b719444b39c056d9de211a35c1d6b49165aa5a886"
+    },
+    {
+      "source": "N:\\YGO-Kito\\worktrees\\ygo-axis-cognition\\_publish_20261030\\training\\axis_generic\\original_labels.json",
+      "destination": "migrated_resources/protocols_and_annotations/original_labels.json",
+      "bytes": 223755,
+      "sha256": "d3f374377ea6d1e6095e3851fa518d1423f56643fe05f569528724d1f2844923"
+    },
+    {
+      "source": "N:\\YGO-Kito\\worktrees\\ygo-axis-cognition\\_publish_20261030\\training\\axis_generic\\existing_cases.json",
+      "destination": "migrated_resources/protocols_and_annotations/existing_cases.json",
+      "bytes": 631386,
+      "sha256": "4b06d15f90f69a132c375dbfbe5ac1b0b962259c2d1019f65b2f4572afc72c97"
+    },
+    {
+      "source": "N:\\YGO-Kito\\worktrees\\ygo-axis-cognition\\_publish_20261030\\training\\axis_generic\\goal_intake.json",
+      "destination": "migrated_resources/protocols_and_annotations/goal_intake.json",
+      "bytes": 84762,
+      "sha256": "2d160d4c177f733abf7dbc256fb7d7e769af84b94111a1232306ab4f22189dac"
+    },
+    {
+      "source": "N:\\YGO-Kito\\worktrees\\ygo-axis-cognition\\_publish_20261030\\training\\axis_generic\\mechanism_annotations.json",
+      "destination": "migrated_resources/protocols_and_annotations/mechanism_annotations.json",
+      "bytes": 2116,
+      "sha256": "bc7288a704e4febdce32d6edb717c3897e19e0047ff0bbcaab06fc1642e3543c"
+    },
+    {
+      "source": "N:\\YGO-Kito\\worktrees\\ygo-axis-cognition\\_publish_20261030\\training\\axis_generic\\reference_audit_intake.json",
+      "destination": "migrated_resources/protocols_and_annotations/reference_audit_intake.json",
+      "bytes": 369643,
+      "sha256": "5fc099d8fbd6e0fd289cdfa46b8ea459e41ab1b8010ef2361f4116e4e49ecee2"
+    },
+    {
+      "source": "N:\\YGO-Kito\\worktrees\\ygo-axis-cognition\\_publish_20261030\\training\\axis_generic\\concentrated_diagnosis.json",
+      "destination": "migrated_resources/protocols_and_annotations/concentrated_diagnosis.json",
+      "bytes": 20156,
+      "sha256": "7db2467f5ce0836ec9f2ee0470793c195a047645cd2ad99eb9a4d6f6e8e3309d"
+    },
+    {
+      "source": "N:\\YGO-Kito\\worktrees\\ygo-axis-cognition\\_publish_20261030\\training\\axis_generic\\ASSESSMENT_PROTOCOL.v3.json",
+      "destination": "migrated_resources/protocols_and_annotations/ASSESSMENT_PROTOCOL.v3.json",
+      "bytes": 1237,
+      "sha256": "6c20555e6d1033fed5299ea5edfcbd43956a8922e67256b140fa8b699ff38235"
+    },
+    {
+      "source": "N:\\YGO-Kito\\worktrees\\ygo-axis-cognition\\_publish_20261030\\training\\axis_generic\\ASSESSMENT_PROTOCOL.learned18.v3.json",
+      "destination": "migrated_resources/protocols_and_annotations/ASSESSMENT_PROTOCOL.learned18.v3.json",
+      "bytes": 2106,
+      "sha256": "28099ff6d6824a9cc7f825d81688280c9b178023c2f292594ce708696f5bf293"
+    },
+    {
+      "source": "N:\\YGO-Kito\\worktrees\\ygo-axis-cognition\\_publish_20261030\\training\\axis_generic\\config.v3.json",
+      "destination": "migrated_resources/protocols_and_annotations/config.v3.json",
+      "bytes": 1180,
+      "sha256": "b76cc684b95177ecf4e3b0d8748d37713b0d575d2e2f98c2554e4a4ed47331a2"
+    },
+    {
+      "source": "N:\\YGO-Kito\\worktrees\\ygo-axis-cognition\\_publish_20261030\\training\\axis_generic\\config.train.v3.json",
+      "destination": "migrated_resources/protocols_and_annotations/config.train.v3.json",
+      "bytes": 2006,
+      "sha256": "5a4733a44d8e1db3480414c0ffb3eebab0011ecac3bcd89553178de246a373f0"
+    },
+    {
+      "source": "N:\\YGO-Kito\\worktrees\\ygo-axis-cognition\\_publish_20261030\\training\\axis_generic\\config.automatic.v3.json",
+      "destination": "migrated_resources/protocols_and_annotations/config.automatic.v3.json",
+      "bytes": 599,
+      "sha256": "9f78fd959359ad44af03ba07c381c7f37639e21a2fc7ce1ba9c2b36d7cc3facb"
+    },
+    {
+      "source": "N:\\YGO-Kito\\worktrees\\ygo-axis-cognition\\_publish_20261030\\training\\axis_generic\\config.environment.v3.json",
+      "destination": "migrated_resources/protocols_and_annotations/config.environment.v3.json",
+      "bytes": 810,
+      "sha256": "6fc8e28f4e100cfc42d5181d36ad897ccca729cceb93cc8bbe579e235827d9a6"
+    },
+    {
+      "source": "N:\\YGO-Kito\\data\\axis_generic\\v3\\full18-20261111-b19-001\\full18-protocol.json",
+      "destination": "migrated_resources/protocols_and_annotations/b19_full18-protocol.json",
+      "bytes": 13782,
+      "sha256": "a3750f53624e8fe07c742a835186d809ad2efebce2ffcf79a6c97e09918ea6eb"
+    },
+    {
+      "source": "N:\\YGO-Kito\\data\\axis_generic\\v3\\full18-20261111-b19-001\\source-partitions.json",
+      "destination": "migrated_resources/protocols_and_annotations/b19_source-partitions.json",
+      "bytes": 10454,
+      "sha256": "6916f9a77c34289c359ff548644bf84940f5b23c1cefcd134dafa7a8eecff61f"
+    },
+    {
+      "source": "N:\\YGO-Kito\\data\\axis_generic\\v3\\full18-20261111-b19-001\\source-summary.json",
+      "destination": "migrated_resources/protocols_and_annotations/b19_source-summary.json",
+      "bytes": 11379,
+      "sha256": "9621d47ad128fbd69b020eda927885b4930756c728c5d4b2e688062f50594022"
+    },
+    {
+      "source": "N:\\YGO-Kito\\data\\axis_generic\\v3\\full18-20261111-b19-001\\config.v3.json",
+      "destination": "migrated_resources/protocols_and_annotations/b19_config.v3.json",
+      "bytes": 1563,
+      "sha256": "da9a805025c343789738146b277318bf0ed9397d3afa71b7a3336ab00ab644b9"
+    },
+    {
+      "source": "N:\\YGO-Kito\\data\\axis_generic\\v3\\full18-20261111-b19-001\\config.train.v3.json",
+      "destination": "migrated_resources/protocols_and_annotations/b19_config.train.v3.json",
+      "bytes": 2220,
+      "sha256": "8fe6b8c3d2ed153143b8a134b2f29091df6725199e46bf8be0b8291bd67d963e"
+    },
+    {
+      "source": "N:\\YGO-Kito\\_local_cpu_20261027\\assets\\effect-blocks\\effect-blocks-v1.sqlite3",
+      "destination": "migrated_resources/databases/effect-blocks-v1.sqlite3",
+      "bytes": 153391104,
+      "sha256": "c08d700b6ec781ed5ddd11d4547298acd4e1d53c366231a2e60f57bd08e9dd3e"
+    },
+    {
+      "source": "N:\\YGO-Kito\\data\\axis_generic\\source\\cards.cdb",
+      "destination": "migrated_resources/databases/cards.cdb",
+      "bytes": 8164352,
+      "sha256": "ff52f585de24a762a4e613ac37654b1a7fb15a58990c14f5eada85f28c3be152"
+    },
+    {
+      "source": "/home/chaos/.local/share/ygo-kito/native/engine-src/client/lflist.conf",
+      "destination": "migrated_resources/databases/lflist.conf",
+      "bytes": 676679,
+      "sha256": "e30363a3e2091cf13c158ffb747e28ac8babcc0e60af920aa516f42147432769"
+    }
+  ],
+  "external_read_only_references": [
+    {
+      "name": "prepared.sqlite3",
+      "path": "N:\\YGO-Kito\\data\\axis_generic\\source\\prepared.sqlite3",
+      "purpose": "103,722 decks / 598,443 historical static queries"
+    },
+    {
+      "name": "replays",
+      "path": "N:\\YGO-Kito\\Replay\\replays",
+      "purpose": "YRP/YRP2 practical replay files"
+    },
+    {
+      "name": "wsl_native_engine",
+      "path": "/home/chaos/.local/share/ygo-kito/native",
+      "purpose": "libocgcore.so + pinned YGOPro C++ sources + 13,579 Lua scripts"
+    },
+    {
+      "name": "cumulative_records",
+      "path": "N:\\YGO-Kito\\data\\axis_generic\\v3\\independent-coverage-20261114-003\\cumulative-test\\records.json",
+      "purpose": "45MB frozen independent coverage test records (incl. Gravekeeper counterfactual & 1/9 natural candidates)"
+    },
+    {
+      "name": "cumulative_assessment",
+      "path": "N:\\YGO-Kito\\data\\axis_generic\\v3\\independent-coverage-20261114-003\\cumulative-test\\assessment.json",
+      "purpose": "b19 assessment details"
+    },
+    {
+      "name": "b19_source_records",
+      "path": "N:\\YGO-Kito\\data\\axis_generic\\v3\\full18-20261111-b19-001\\source-records.json",
+      "purpose": "73MB b19 full18 source records"
+    }
+  ]
+}

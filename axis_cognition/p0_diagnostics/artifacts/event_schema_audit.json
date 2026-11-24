@@ -1,0 +1,224 @@
+{
+  "schema_version": "1.3.2",
+  "native_root": "/home/chaos/.local/share/ygo-kito/native",
+  "field_cpp_audit": {
+    "field_cpp_path": "/home/chaos/.local/share/ygo-kito/native/engine-src/core/field.cpp",
+    "msg_move_emit_sites": 9,
+    "sample_sites": [
+      {
+        "line": 265,
+        "snippet": "\t\t\t\t\tpduel->write_buffer8(MSG_MOVE);\n\t\t\t\t\tpduel->write_buffer32(pcard->data.code);\n\t\t\t\t\tpduel->write_buffer32(pcard->get_info_location());\n\t\t\t\t\tplayer[preplayer].list_main.erase(player[preplayer].list_main.begin() + pcard->current.sequence);\n\t\t\t\t\tif (sequence == SEQ_DECKTOP) {\n\t\t\t\t\t\tplayer[playerid].list_main.push_back(pcard);\n\t\t\t\t\t} else if (sequence == SEQ_DECKBOTTOM) {\n\t\t\t\t\t\tplayer[playerid].list_main.insert(player[playerid].list_main.begin(), pcard);\n\t\t\t\t\t} else { // SEQ_DECKSHUFFLE\n\t\t\t\t\t\tif(core.duel_options & DUEL_RETURN_DECK_TOP)\n\t\t\t\t\t\t\tplayer[playerid].list_main.push_back(pcard);\n\t\t\t\t\t\telse\n\t\t\t\t\t\t\tplayer[playerid].list_main.insert(player[playerid].list_main.begin(), pcard);\n\t\t\t\t\t\tif(!core.shuffle_check_disabled)\n\t\t\t\t\t\t\tcore.shuffle_deck_check[playerid] = TRUE;\n\t\t\t\t\t}\n\t\t\t\t\treset_sequence(playerid, LOCATION_DECK);\n\t\t\t\t\tpcard->previous.controler = preplayer;"
+      },
+      {
+        "line": 300,
+        "snippet": "\t\t\t\t\tpduel->write_buffer8(MSG_MOVE);\n\t\t\t\t\tpduel->write_buffer32(pcard->data.code);\n\t\t\t\t\tpduel->write_buffer32(pcard->get_info_location());\n\t\t\t\t}\n\t\t\t\tpcard->previous.controler = pcard->current.controler;\n\t\t\t\tpcard->previous.location = pcard->current.location;\n\t\t\t\tpcard->previous.sequence = pcard->current.sequence;\n\t\t\t\tpcard->previous.position = pcard->current.position;\n\t\t\t\tpcard->previous.pzone = pcard->current.pzone;\n\t\t\t\tif (location == LOCATION_MZONE) {\n\t\t\t\t\tplayer[preplayer].list_mzone[presequence] = 0;\n\t\t\t\t\tplayer[playerid].list_mzone[sequence] = pcard;\n\t\t\t\t\tpcard->current.controler = playerid;\n\t\t\t\t\tpcard->current.sequence = sequence;\n\t\t\t\t} else {\n\t\t\t\t\tplayer[preplayer].list_szone[presequence] = 0;\n\t\t\t\t\tplayer[playerid].list_szone[sequence] = pcard;\n\t\t\t\t\tpcard->current.controler = playerid;"
+      },
+      {
+        "line": 340,
+        "snippet": "\t\t\t\t\tpduel->write_buffer8(MSG_MOVE);\n\t\t\t\t\tpduel->write_buffer32(pcard->data.code);\n\t\t\t\t\tpduel->write_buffer32(pcard->get_info_location());\n\t\t\t\t\tplayer[pcard->current.controler].list_grave.erase(player[pcard->current.controler].list_grave.begin() + pcard->current.sequence);\n\t\t\t\t\tplayer[pcard->current.controler].list_grave.push_back(pcard);\n\t\t\t\t\treset_sequence(pcard->current.controler, LOCATION_GRAVE);\n\t\t\t\t\tpduel->write_buffer32(pcard->get_info_location());\n\t\t\t\t\tpduel->write_buffer32(pcard->current.reason);\n\t\t\t\t} else if(location == LOCATION_REMOVED) {\n\t\t\t\t\tif(pcard->current.sequence == player[pcard->current.controler].list_remove.size() - 1)\n\t\t\t\t\t\treturn;\n\t\t\t\t\tpduel->write_buffer8(MSG_MOVE);\n\t\t\t\t\tpduel->write_buffer32(pcard->data.code);\n\t\t\t\t\tpduel->write_buffer32(pcard->get_info_location());\n\t\t\t\t\tplayer[pcard->current.controler].list_remove.erase(player[pcard->current.controler].list_remove.begin() + pcard->current.sequence);\n\t\t\t\t\tplayer[pcard->current.controler].list_remove.push_back(pcard);\n\t\t\t\t\treset_sequence(pcard->current.controler, LOCATION_REMOVED);\n\t\t\t\t\tpduel->write_buffer32(pcard->get_info_location());"
+      }
+    ],
+    "msg_move_carries_reason_effect": false,
+    "msg_move_32bit_fields_expected": 4,
+    "notes": "Raw MSG_MOVE writes card code, previous location, current location, and reason mask (4x 32-bit fields); reason_effect pointer is not serialized."
+  },
+  "scoped_probes": {
+    "normal": {
+      "steps": 25,
+      "elapsed_ms": 2094.28,
+      "total_events": 56,
+      "event_kind_counts": {
+        "90": 3,
+        "40": 2,
+        "41": 8,
+        "2": 9,
+        "11": 6,
+        "18": 2,
+        "50": 2,
+        "60": 2,
+        "16": 15,
+        "61": 2,
+        "33": 2,
+        "10": 1,
+        "15": 1,
+        "110": 1
+      },
+      "sample_move_events": [
+        {
+          "card": null,
+          "from_zone": 2,
+          "to_zone": 4,
+          "reason": null,
+          "has_reason_effect": false
+        },
+        {
+          "card": null,
+          "from_zone": 2,
+          "to_zone": 4,
+          "reason": null,
+          "has_reason_effect": false
+        }
+      ],
+      "sample_chain_events": [],
+      "loaded_scripts_count": 3
+    },
+    "effects-counter": {
+      "steps": 25,
+      "elapsed_ms": 1964.56,
+      "total_events": 56,
+      "event_kind_counts": {
+        "90": 3,
+        "40": 2,
+        "41": 8,
+        "2": 9,
+        "11": 6,
+        "18": 2,
+        "50": 2,
+        "60": 2,
+        "16": 15,
+        "61": 2,
+        "33": 2,
+        "10": 1,
+        "15": 1,
+        "110": 1
+      },
+      "sample_move_events": [
+        {
+          "card": 1784619,
+          "from_zone": 2,
+          "to_zone": 4,
+          "reason": 33555456,
+          "has_reason_effect": false
+        },
+        {
+          "card": 2863439,
+          "from_zone": 2,
+          "to_zone": 4,
+          "reason": 33555456,
+          "has_reason_effect": false
+        }
+      ],
+      "sample_chain_events": [],
+      "loaded_scripts_count": 6
+    },
+    "search-trigger": {
+      "steps": 25,
+      "elapsed_ms": 1911.63,
+      "total_events": 56,
+      "event_kind_counts": {
+        "90": 3,
+        "40": 2,
+        "41": 8,
+        "2": 9,
+        "11": 6,
+        "18": 2,
+        "50": 2,
+        "60": 2,
+        "16": 15,
+        "61": 2,
+        "33": 2,
+        "10": 1,
+        "15": 1,
+        "110": 1
+      },
+      "sample_move_events": [
+        {
+          "card": 1784619,
+          "from_zone": 2,
+          "to_zone": 4,
+          "reason": 33555456,
+          "has_reason_effect": false
+        },
+        {
+          "card": 2863439,
+          "from_zone": 2,
+          "to_zone": 4,
+          "reason": 33555456,
+          "has_reason_effect": false
+        }
+      ],
+      "sample_chain_events": [],
+      "loaded_scripts_count": 6
+    },
+    "count-reset": {
+      "steps": 25,
+      "elapsed_ms": 1956.86,
+      "total_events": 56,
+      "event_kind_counts": {
+        "90": 3,
+        "40": 2,
+        "41": 8,
+        "2": 9,
+        "11": 6,
+        "18": 2,
+        "50": 2,
+        "60": 2,
+        "16": 15,
+        "61": 2,
+        "33": 2,
+        "10": 1,
+        "15": 1,
+        "110": 1
+      },
+      "sample_move_events": [
+        {
+          "card": 1784619,
+          "from_zone": 2,
+          "to_zone": 4,
+          "reason": 33555456,
+          "has_reason_effect": false
+        },
+        {
+          "card": 2863439,
+          "from_zone": 2,
+          "to_zone": 4,
+          "reason": 33555456,
+          "has_reason_effect": false
+        }
+      ],
+      "sample_chain_events": [],
+      "loaded_scripts_count": 5
+    },
+    "search-lock": {
+      "steps": 25,
+      "elapsed_ms": 2010.12,
+      "total_events": 56,
+      "event_kind_counts": {
+        "90": 3,
+        "40": 2,
+        "41": 8,
+        "2": 9,
+        "11": 6,
+        "18": 2,
+        "50": 2,
+        "60": 2,
+        "16": 15,
+        "61": 2,
+        "33": 2,
+        "10": 1,
+        "15": 1,
+        "110": 1
+      },
+      "sample_move_events": [
+        {
+          "card": 1784619,
+          "from_zone": 2,
+          "to_zone": 4,
+          "reason": 33555456,
+          "has_reason_effect": false
+        },
+        {
+          "card": 2863439,
+          "from_zone": 2,
+          "to_zone": 4,
+          "reason": 33555456,
+          "has_reason_effect": false
+        }
+      ],
+      "sample_chain_events": [],
+      "loaded_scripts_count": 7
+    }
+  },
+  "mode_a_feasibility": "feasible_with_chain_window_and_seq_id_binding",
+  "mode_b_status": "requires_cpp_bypass_if_direct_reason_effect_needed; currently_mode_a_and_python_adapter_only"
+}

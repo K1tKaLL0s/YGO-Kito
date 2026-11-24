@@ -1,0 +1,34 @@
+{
+  "schema_version": "1.3.2",
+  "assets": {
+    "prepared_sqlite3_decks": 103722,
+    "prepared_sqlite3_queries": 598443,
+    "prepared_query_sample_size": 1000,
+    "recoverable_natural_input_ratio": 1.0,
+    "sample_with_unit_dependencies_ratio": 0.295,
+    "effect_blocks_cards": 14299,
+    "effect_blocks_tags": 118379,
+    "effect_blocks_connectors": 32573,
+    "axis_cognition_module_mb": 158.19,
+    "existing_data_axis_generic_mb": 15650.98
+  },
+  "gpu": {
+    "cuda_available": true,
+    "device_name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "vram_limit_gb": 7.0
+  },
+  "budgets_v1_3_2": {
+    "total_gpu_hours_cap": 100.0,
+    "m1_gpu_hours_cap": 35.0,
+    "p0_gpu_hours_used": 0.0,
+    "m1_cpu_core_hours_cap": 120.0,
+    "asset_storage_soft_cap_gb": 27.0,
+    "asset_storage_hard_cap_gb": 30.0
+  },
+  "channel_admissions": {
+    "replay_decode": "PASS",
+    "wsl_event_schema": "READY",
+    "wsl_e1_e2_cb_solver": "READY",
+    "local_formal_training": "PROHIBITED_BY_USER_AND_TRAINING_HOLD_FOR_COLAB_OFFLOAD"
+  }
+}

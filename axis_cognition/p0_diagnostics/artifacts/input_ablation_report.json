@@ -1,0 +1,100 @@
+{
+  "schema_version": "1.3.2",
+  "model": "b19_epoch18_step540",
+  "sample_count": 29,
+  "matrix": {
+    "natural_candidates__original_hint": {
+      "constructible": true,
+      "candidate_recall": "1/9 (0.1111)",
+      "conditional_classification": {
+        "evaluated_cells": 734,
+        "correct_cells": 469,
+        "overall_accuracy": 0.639,
+        "mean_task_accuracy": 0.6122,
+        "per_task_accuracy": {
+          "axis_function": 0.6111,
+          "axis_membership": 1.0,
+          "axis_origin": 1.0,
+          "axis_position": 0.0,
+          "contribution": 0.7222,
+          "function_role": 0.7381,
+          "legacy:compatibility": 0.875,
+          "legacy:generic_utility": 0.6667,
+          "legacy:large_axis": 0.5,
+          "legacy:pairs": 0.4286,
+          "legacy:small_axis": 0.5,
+          "legacy:strategic_core": 0.0,
+          "legacy:support_role": 0.3333,
+          "mechanism": 0.6114,
+          "pair_relation": 0.7,
+          "receiver_compatibility": 0.875,
+          "transferability": 0.8462
+        }
+      }
+    },
+    "natural_candidates__no_hint": {
+      "constructible": true,
+      "candidate_recall": "1/9 (0.1111)",
+      "conditional_classification": {
+        "evaluated_cells": 734,
+        "correct_cells": 474,
+        "overall_accuracy": 0.6458,
+        "mean_task_accuracy": 0.6527,
+        "per_task_accuracy": {
+          "axis_function": 0.6111,
+          "axis_membership": 1.0,
+          "axis_origin": 1.0,
+          "axis_position": 0.0,
+          "contribution": 0.6389,
+          "function_role": 0.7738,
+          "legacy:compatibility": 0.875,
+          "legacy:generic_utility": 0.6667,
+          "legacy:large_axis": 0.5,
+          "legacy:pairs": 0.7143,
+          "legacy:small_axis": 0.5,
+          "legacy:strategic_core": 0.25,
+          "legacy:support_role": 0.5,
+          "mechanism": 0.6114,
+          "pair_relation": 0.7333,
+          "receiver_compatibility": 0.875,
+          "transferability": 0.8462
+        }
+      },
+      "note": "Context intent observations and input unit spec cleared; graph & physical deck preserved."
+    },
+    "injected_target_candidate__original_hint": {
+      "constructible": "partial_via_v3_training_domain_virtual_query",
+      "candidate_recall": "not_counted_as_autonomous_discovery",
+      "conditional_classification": {
+        "evaluated_cells": 734,
+        "correct_cells": 469,
+        "overall_accuracy": 0.639,
+        "mean_task_accuracy": 0.6122,
+        "per_task_accuracy": {
+          "axis_function": 0.6111,
+          "axis_membership": 1.0,
+          "axis_origin": 1.0,
+          "axis_position": 0.0,
+          "contribution": 0.7222,
+          "function_role": 0.7381,
+          "legacy:compatibility": 0.875,
+          "legacy:generic_utility": 0.6667,
+          "legacy:large_axis": 0.5,
+          "legacy:pairs": 0.4286,
+          "legacy:small_axis": 0.5,
+          "legacy:strategic_core": 0.0,
+          "legacy:support_role": 0.3333,
+          "mechanism": 0.6114,
+          "pair_relation": 0.7,
+          "receiver_compatibility": 0.875,
+          "transferability": 0.8462
+        }
+      },
+      "note": "v3 evaluation mode forbids gold injection; constructed diagnostically via training=True virtual query_domain."
+    },
+    "injected_target_candidate__no_hint": {
+      "constructible": false,
+      "reason": "v3 evaluation contract forbids injected target candidates outside training_queries; combined with no-hint query stripping it cannot form a valid gold-free evaluation input."
+    }
+  }
+}

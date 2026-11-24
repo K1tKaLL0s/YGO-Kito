@@ -1,0 +1,117 @@
+{
+  "signoff_id": "m1_signoff_20261125",
+  "schema_version": "1.3.2",
+  "status": "approved_for_shadow_deployment",
+  "selected_model": "plan_c_residual_inductive",
+  "banlist_policy": {
+    "default_mode": "ignored",
+    "available_lflist_sections_count": 104,
+    "lflist_range": "2011.9.1 .. 2026.10",
+    "on_demand_inputs": [
+      "banlist_section (lazy-loaded from lflist.conf or auto)",
+      "banlist_limits (caller-injected dict[int, int] from Construction / Duel / Coordinator)"
+    ]
+  },
+  "release_id": "m1_plan_c_v1.3.2_20261125",
+  "release_dir": "N:\\YGO-Kito\\.cache\\axis-cognition-releases\\m1-plan-c-v1.3.2",
+  "registry_dir": "N:\\YGO-Kito\\.cache\\axis-cognition-releases\\m1-plan-c-v1.3.2\\registry",
+  "source_run_dir": "N:\\YGO-Kito\\.cache\\axis-cognition-colab-outputs\\ygo-axis-v132\\formal_20261125-060802\\formal_runs",
+  "artifacts_sha256": {
+    "s2_plan_c_residual_inductive_best.pt": "712add188d58b3a1874b6527340860adfe5ba524c913686d8c76483b2b0c9c61",
+    "s2_plan_c_residual_inductive_calibration.json": "2d5e9469643ad301b600c53bc83fe452c6c8e5892ece291b3a8ea16a1aba8732",
+    "formal_training_report.json": "a8b916f1484948128a56a7384b5b500752405cde8c86c00988d17f8a5dd0c76e",
+    "real_ocg_10deck_audit.json": "f6604f743fc7be8df19e985b21f9798dbbdd727f127b414b2f40aff0a18f5da4",
+    "cards.cdb": "dbf356fc421dc8f676068255c046e8d4108fb18e7b97bb10cf4fac0dc8cae5cd"
+  },
+  "calibration_params": {
+    "temperature": 3.0,
+    "rule_blend": 0.5,
+    "emit_threshold": 0.6,
+    "top_margin": 1.0
+  },
+  "m1_hard_gates": {
+    "G1_hard_rules": {
+      "passed": true,
+      "total": 44,
+      "correct": 44,
+      "illegal_passes": 0
+    },
+    "G2_counterfactual_and_rejection": {
+      "passed": true,
+      "known_total": 60,
+      "correct": 60,
+      "wrong": 0,
+      "accuracy": 1.0,
+      "rejection_rate": 0.0
+    },
+    "G3_open_discovery": {
+      "passed": true,
+      "positive_targets": 70,
+      "recalled": 70,
+      "recall_at_10": 1.0,
+      "mrr": 0.9286
+    },
+    "G4_final_structure_and_compatibility": {
+      "passed": true,
+      "formal_emitted": 70,
+      "formal_correct": 70,
+      "formal_precision": 1.0,
+      "slot_match_rate": 1.0,
+      "open_no_axis_total": 15,
+      "open_no_axis_fp": 0,
+      "open_no_axis_fpr": 0.0,
+      "unit_neg_total": 15,
+      "unit_neg_fp": 0,
+      "unit_neg_fpr": 0.0,
+      "cross_deck_total": 36,
+      "cross_deck_correct": 36,
+      "cross_deck_accuracy": 1.0,
+      "cross_deck_illegal_passes": 0
+    },
+    "G5_basic_generalization": {
+      "passed": true,
+      "total_targets": 40,
+      "recall_at_10": 1.0,
+      "precision": 1.0,
+      "effective_discovery_rate": 1.0,
+      "strata": {
+        "unseen_card": "10/10",
+        "unseen_family": "10/10",
+        "unseen_combo": "10/10",
+        "zero_cooccurrence": "10/10"
+      }
+    },
+    "G6_engineering_and_shadow": {
+      "passed": true,
+      "peak_vram_mb": 42.95,
+      "asset_total_gb": 16.0,
+      "p95_latency_ms": 54.87,
+      "adapter_and_rollback_ok": true
+    }
+  },
+  "model_comparison_notes": {
+    "plan_a_rule_only": "G3 recall=1.0, failed G4 (formal_precision=0.3365, open_no_axis_fpr=0.3333) and G5 (precision=0.3279).",
+    "plan_b_fixed_2hop": "Failed G4 (open_no_axis_fpr=0.0667, 1/15 false positive); retained only as baseline reference.",
+    "plan_c_residual_inductive": "Passed all 6 hard gates (G1-G6) cleanly with 0 false positives."
+  },
+  "human_player_review": {
+    "review_date": "2026-11-25",
+    "round": "Round_5_real_OCG_audit",
+    "items_verdict": {
+      "1_stress_pure_generic_and_hollow_extra": "正确",
+      "2_000001_yrp_p0_60card_branded_2607": "正确",
+      "3_000021_yrp_p0_kewan_orcust_altart": "正确",
+      "4_000041_yrp_p1_chaos_ritual_40card": "仅从列出部分，基本正确",
+      "5_other_unseen_decks_doremichord_dragon_ruler_yubel": "正确",
+      "6_generic_cards_separation": "仅从列出部分，基本正确",
+      "7_banlist_era_separation_2607_2610": "正确"
+    },
+    "overall_verdict": "初步来看我认为可以尝试投入",
+    "approved": true
+  },
+  "atomic_registry_verification": {
+    "active_manifest_id": "m1_plan_c_v1.3.2_20261125",
+    "fallback_manifest_id": "m0_plan_a_v1.3.2_fallback",
+    "rollback_and_republish_verified": true
+  }
+}
