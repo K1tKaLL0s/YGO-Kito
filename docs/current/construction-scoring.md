@@ -149,3 +149,103 @@ Side 不能支持 R 的必要条件。计算 X 时建立隔离的方向情境，
 `unknown` 是本次静态范围内语义未确认或完整资料尚未被正确消费；`deferred` 是应评但本轮没评；`not_applicable` 必须来自任务范围。完整性检查覆盖规定的语义与硬条件，不由分数端点是否相等决定。当前手卡、场上状态、具体堆墓结果、对方当前对象和实际操作序列不属于构筑输入要求，不能因未提供这些状态而阻断计分或完整性。已定义为只记录的 unpriced_effect 也不被重新变成未知币值门槛。
 
 候选与参考相对判断使用同一口径的 `Δ=S_candidate−0.8 S_reference`。能够共享未知事实时联合计算 Δ；没有共享约束信息时，`[L_c−0.8U_r, U_c−0.8L_r]` 是保守外界。下界≥0 表示分数条件已满足，上界<0 表示已确认低于门槛，其余待补信息；任一必要界缺失则相应结论保持未定。分数条件已满足不代替完整静态阶段。
+## 9 Side 分、召唤路线与死位惩罚（v10）
+
+本节记录 v10 政策增补，不改变 P、V1、V2 的既有定义；政策键为 `side_scoring`、`side_weight`、`dead_penalty`，均须显式给出，缺省不推断。
+
+### 9.1 Side 逐卡计分
+
+Side 按每个实卡副本计分，基本分为 1：
+
+| 条件 | 分值 |
+| --- | --- |
+| 至少一个效果可在 Main+Extra+Side 既有配套下成立，或具备阻抗 | 基本分 1.0 |
+| 全部已识别效果都可适用 | 额外 +30% |
+| 具备硬/软阻抗且无自身负面效果 | 额外 +30% |
+| 既无阻抗也无法与主卡配合 | −200% |
+| 未读或未解析 | 记基本分 1.0，不按负面处理 |
+
+阻抗口径与常驻评价共用 `interruption_class`：硬阻抗（无效/禁止/封锁、效果替换或夺取）与软阻抗（破坏、除外、弹手/回卡组、翻面、控制权、丢弃/削手、解放、攻击力降低或攻击无效）分别判定；抽卡、检索、回收、召唤等属收益，不算阻抗，只通过“效果可适用”取得基本分。自身负面指支付 LP、自毁、自我限制；亏卡暂不计入负面。Side 分乘以 `side_weight` 后计入 S，`side_weight` 取 0.75。
+
+### 9.2 死位惩罚
+
+死位指账本中 `proven_no_contribution` 的 Main/Extra 实卡副本，按张数 D 采用两段式：
+
+- D=1…5：逐张递增，依次扣 1.0、2.5、4.5、7.0、10.0；
+- D≥6：直接扣 40.0。
+
+Side 中的未决不影响死位计数；Side 分与死位惩罚分别计算后并入 S。
+
+### 9.3 召唤路线与素材贡献
+
+召唤路线由原生 stock 与锁定 Lua 生成，覆盖融合（含 `EFFECT_FUSION_SUBSTITUTE` 代用素材）、同调、超量、连接、仪式、灵摆与上级召唤。规则：
+
+- 线路成立时，终端与线路素材都记贡献；素材即使自身效果无贡献，也可因线路成立取得贡献；
+- 融合/同调/超量/连接/仪式/灵摆线路生成对应的功能用途并计入 P/V1，替代用途不重复计数；
+- 上级召唤只为通常召唤可能的 Main 怪兽生成（仪式、融合、同调、超量、连接怪兽排除，灵摆怪兽保留，并尊重“不能通常召唤”的限制）；其证据用于死位与素材贡献，不单独以 `normal_summon` 功能族进入 P/V1，避免重上级召唤牌组的搜索膨胀；祭品为通用代价，不作为具体素材贡献；
+- 路线证据只来自原生 stock 与 Lua，不使用卡文文本、卡名或主题分支；证据不足时保持未决，不伪造成立。
+
+## 10 牌组容量边际效用、通常召唤入口与全池通用提取（v11）
+
+本节记录 v11 增补规则，全部基于原生卡表字段、召唤 stock 与锁定 Lua 语义分类，不使用卡名、卡号或主题分支；旧版回归仅在显式配置 `volume_utility` 时启用新容量曲线，未传入时维持既有 $\log_2(1+x)$ 口径以保对照可比。
+
+### 10.1 抽卡、盲堆与盲除的 60% 主卡组容量曲线（`volume_utility`）
+
+以下三类效果族（由 `utility_curve_for_semantics` 从语义字段统一判定）启用分段线性-对数饱和曲线 `deck_volume_utility`：
+
+| 语义类别 | 判定条件 | 说明 |
+| --- | --- | --- |
+| 抽卡 | `kind == "draw"` 且 `owner in (None, "self", "both")` | 仅自己抽卡或双方抽卡计正收益；仅对方抽卡（如《黄金之雫的神碑》）归入 `unpriced_effects` 且不计分、不挂载主题奖励 |
+| 盲堆（卡组顶送墓） | `kind == "send_grave"`、`from_zones` 含 `"deck"` 且 `selection == "random"` | 定向精确堆墓（《愚蠢的埋葬》等 `selection == "targeted"`）继续使用 $\log_2(1+x)$ |
+| 盲除（卡组顶除外） | `kind == "banish"`、`from_zones` 含 `"deck"` 且 `selection == "random"` | 含双方卡组顶盲除（如神碑速攻与自我卡组顶盲除）；定向除外继续使用 $\log_2(1+x)$ |
+
+设按 40 张主卡规模折算后的通道等效投入为 $x$（主卡首张 1.0、后续同名 0.9 并乘 $40/N_{\text{main}}$），拐点设为参考主卡数的 60%（默认 `knee_ratio = 0.60`，即 $K = 24.0$）：
+
+$$u_{\text{vol}}(x) = \begin{cases} s \cdot x, & 0 \le x \le K \\ s \cdot K + t \cdot \log_2\bigl(1 + (x - K)\bigr), & x > K \end{cases}$$
+
+默认参数为 `linear_slope = 1.0`（$s=1.0$）、`tail_scale = 0.25`（$t=0.25 < s$）；在 60% 之前收益快速线性累积，越过 60% 后增量收窄为对数慢增长，其余效果种类继续使用传统递减边际 $\log_2(1+x)$。政策键 `volume_utility` 由主机通过 `volume_utility_defaults()` 显式提供，并纳入功能家族定价缓存键。
+
+### 10.2 通常召唤进场容量与不可特召限制区分
+
+`EFFECT_SPSUMMON_CONDITION` 在原生 `monster_rules` 中会标记 `nomi_restricted = true`，但其语义仅限制特殊召唤，并不禁止通常召唤（例如灵魂怪兽《天岩户》）；而不能通常召唤的特殊召唤怪兽由卡表类型位 `TYPE_SPSUMMON`（`0x2000000`）与 `cannot_normal_summon` 共同判定：
+
+- `is_normal_summonable(row, rule)` 仅排除非怪兽、额外卡组怪兽（融合/同调/超量/连接）、仪式怪兽、`TYPE_SPSUMMON` 怪兽以及明确带有 `cannot_normal_summon` 的怪兽；
+- 在通常召唤 DAG 入口连线与额外通召供给（`extra_normal_summon_supply`）中，使用 `is_normal_summonable(row, rule)` 而非 `not rule.get("nomi_restricted")`；`nomi_restricted` 仍仅作用于特召路径与灵摆召唤路径；
+- 当原生召唤 stock 缺失（例如部分留出资产或最小构筑图）时，按相同 `_NON_NORMAL_SUMMON_TYPES` 回退为可用 Main 怪兽生成通常召唤入口，避免正常通召怪兽的永续干扰/限制效果出现 `capacity_upper = 0`。
+
+### 10.3 全池通用 Lua 提取、代价、对象与召唤解放机制
+
+全池静态提取（`construction_static_rules.py`）按共享 Lua 回调与常量机制统一补齐，覆盖全部脚本而不作单卡特判：
+
+- **代价（Cost）提取**：修正 `Duel.SelectMatchingCard` 实参索引（`args[1]` 过滤函数、`args[3..5]` 为己/彼位置与下限）并按实际支付调用区分 `banish`/`return_deck`/`return_hand`/`release`/`send_grave`；支持 `REASON_COST` 位掩码组合（`REASON_COST|REASON_DISCARD`）、局部句柄别名（`local c=e:GetHandler()`）、`Duel.SelectReleaseGroupCost`/`Ex`、己方 `Duel.DiscardDeck`、动态 `Duel.PayLPCost`；去重键纳入 `subject`，避免同一卡片先送墓自身再丢弃手卡时丢失第二代价；将代价起源区间中的 `spell_trap`/`pzone` 规范化为 `field` 以通过库存需求校验；
+- **伴生操作（Derived Ops）**：为 `GetDecktopGroup + Remove` 正确标注 `random=True` 并支持变量张数；补齐伴生敌方转防/表示变更、`Duel.NegateAttack`、敌方回卡组（不与费用重叠、不误把自回当干扰）、己方 `Duel.Draw`（跳过 `CATEGORY_NEGATE`）、以及敌方场地解放；
+- **破坏与对象追踪（`_destroy_recipient`）**：沿局部绑定与 `:Filter`/`:GetFirst()`/`:GetNext()` 解包对象；支持 `CHAININFO_TARGET_CARDS` 多对象、`Duel.GetFieldGroup`、战斗对象（`GetAttacker`/`GetAttackTarget`/`GetBattleMonster`、`SetTargetCard`）、事件组 `eg` 及选择集合兜底；同一技能同时波及己方与对方时合并为 `both`；
+- **主提取分支（`_extract_general_operations`）**：区分目标型 `CATEGORY_DISABLE` + (`EFFECT_DISABLE` 或 `Duel.NegateRelatedChain`) 与纯保护卡，并保留伴生己方送墓/除外；支持双方同堆 `Duel.DiscardDeck`；区分 `ConfirmDecktop + SendtoHand` 的检索与 `REASON_RULE`/`REASON_EFFECT` 盲堆；支持 `GetDecktopGroup + Duel.Overlay` 超量素材吸取、`Duel.Draw` 目标玩家追踪与 `N - GetFieldGroupCount`（`quantity_binding="draw_until"`）、伴生自由选发与自跳特召不因 `own_sel` 被遮蔽；区分卡组顶盲除与自身自回卡组，并补齐 `Duel.Release`、`Duel.NegateAttack`、`Duel.SynchroSummon`、`Duel.XyzSummon`、`Duel.Equip`（敌方控制权 vs 自身装备）、非灵摆区 `Duel.MoveToField`、延后 `RegisterEffect` 封锁与纯增益效用分类；
+- **召唤解放（`_summon_release_record`）**：联合扫描 `operation`/`target`/`condition` 回调，在 `Duel.Release` 配对 `1-tp` 或 `s == 0 & o == LOCATION_MZONE` 选场解放怪兽的召唤手续（`SelectTribute`/`SelectMatchingCard`/`SelectReleaseGroup` 等）中记录敌方解放，不误收仅解放己方的普通上级召唤手续。
+
+## 11 库级审计、失败关闭安全阀与未来卡入库
+
+为避免静态规则提取只针对少数样板卡修补或在新卡加入后静默漏算，全库静态审计工具 [`scripts/audit_static_rules.py`](file:///N:/YGO-Kito/worktrees/ygo-construction/_publish_20261030/scripts/audit_static_rules.py) 在运行时直接扫描引擎脚本目录（而非仅读取某单一时期卡池子集），并配合评分账本的失败关闭安全阀与机制级工作清单闭环运转。
+
+### 11.1 未来卡与全库入库流程
+
+```
+新增脚本 (c<id>.lua) ─▶ 运行库级审计 (audit_static_rules.py)
+                              │
+                              ├─ 不在当前期间 DB ─▶ pending_period_db（绝不静默丢弃；评分侧失败关闭）
+                              │
+                              └─ 在当前期间 DB ───▶ static_rule_specs 评估
+                                                        ├─ 已覆盖：function / continuous_utility / summon_* / restriction / activation_*
+                                                        └─ 仍为 unknown ─▶ 按真实回调 AST 调用聚类
+                                                                              ├─ open:<api> ─▶ 补共享 Lua/常量机制 + 正反例单测 ─▶ 重跑审计
+                                                                              └─ 显式机制白名单（动态 CopyEffect / GetOperation 等）─▶ 保持 fail-closed
+```
+
+1. **目录枚举与 `pending_period_db` 分流**：`script_inventory` 枚举脚本目录下全部 `c*.lua`，凡未进入当前时期 `cards.cdb` 的卡片统一记入 `pending_period_db` 并保留样本 ID；一旦时期 DB 更新录入对应卡号，下次审计与构筑评估即自动转为可评并入打分。
+2. **失败关闭安全阀（Fail-Closed）**：在 [`normalize_function_uses`](file:///N:/YGO-Kito/worktrees/ygo-construction/_publish_20261030/src/ygo_kito/construction_layer_flow.py) 中，凡包含 `scope == "card"` 未知静态注册（`has_unknown_reg`）或缺少脚本源码的卡，`coverage` 标记为 `"unknown"`（原因记录 `unknown_static_registration` 或 `native_registration_unavailable`）；在 [`slot_ledger`](file:///N:/YGO-Kito/worktrees/ygo-construction/_publish_20261030/src/ygo_kito/construction_quality.py) 中，即使其已解析用途全部 `missing`，只要 `coverage != "evaluated"` 就归为 `"undetermined"`，绝不记作 `"proven_no_contribution"` 而触发死位扣分；在 [`side_card_scores`](file:///N:/YGO-Kito/worktrees/ygo-construction/_publish_20261030/src/ygo_kito/construction_quality.py) 中，未读、未知或 `pending_period_db` 的 Side 卡片统一回落为 `"undetermined"` 并按基本分 `1.0` 计价，既不扣 `-200%` 死卡惩罚，也不误发 `+30%` 全适用加分。
+3. **禁止单卡特判**：所有机制修复（包括核心库闭包解析、`EFFECT_TYPE_TARGET`、卡片级 `:RegisterEffect`、灵摆/场地延时 `Duel.RegisterEffect`、动态 `Duel.Destroy` 追踪、`Duel.SwapControl`、`Duel.DiscardHand`、`Duel.SendtoExtraP`、`Duel.CreateToken`、阶段跳过/禁除外/强制解放等）均通过共享 AST 与核心常量规则覆盖，并逐项配套正例与反例单元测试。
+
+### 11.2 全库审计实测覆盖（2022-07 时期 DB）
+
+- **脚本与回调规模**：共扫描 `13,572` 个脚本（`evaluable = 13,572`，`pending_period_db = 0`），覆盖 `72,307` 个回调、`36,454` 条 `card` 级注册与 `853` 条非阻塞 `field` 辅助注册，`exception_count = 0`。
+- **机制修补前后对照**：`unknown` 卡片级注册由修补前的 **`1,461`** 条降至 **`122`** 条（下降 **`91.6%`**，覆盖率达 **`99.67%`**），`open_worklist_count = 0`。剩余 `122` 条全部归入 5 类机制级白名单（运行时 `:GetOperation`/`:CopyEffect` 动态借效 52 条、不可静态回溯的动态 `Duel.Destroy` 47 条、缺少静态 `operation` 回调的可发动效果 17 条、纯提示/改玩家/自定分岔 `Hint`/`SelectOption`/`ChangeTargetPlayer`/`PayLPCost` 5 条、运行时向他卡授予主动触发效果 1 条）并严格失败关闭。

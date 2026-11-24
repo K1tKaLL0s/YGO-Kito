@@ -5,6 +5,7 @@ Archived scalar records are handled by continuation migration, never by an
 alternative evaluator or a legacy scoring record type.
 """
 
+import os
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass
@@ -17,6 +18,131 @@ from .validation import ContractError, integer, member, text
 FUNCTIONAL_QUALITY_VERSION = "construction-quality-evaluation-v4-functional-log2"
 FUNCTIONAL_QUALITY_VERSION_V5 = "construction-quality-evaluation-v5-interruption-log2"
 SUPPORTED_FUNCTIONAL_QUALITY_VERSIONS = (FUNCTIONAL_QUALITY_VERSION, FUNCTIONAL_QUALITY_VERSION_V5)
+SIDE_SCORING_VERSION = "construction-side-scoring-v1"
+SIDE_BASE_SCORE = 1.0
+SIDE_ALL_EFFECTS_BONUS = 0.30
+SIDE_INTERRUPTION_BONUS = 0.30
+SIDE_DEAD_PENALTY = 2.0
+INTERRUPTION_HARD = frozenset({
+    "negate_activation", "negate_effect", "negate_summon",
+    "prevent_activation", "prevent_summon", "prevent_special_summon",
+    "prevent_effect", "prevent_draw", "prevent_search",
+    "special_summon_limit", "banish_replacement", "effect_change", "change_effect",
+})
+INTERRUPTION_SOFT = frozenset({
+    "destroy", "banish", "send_grave", "return_hand", "return_deck",
+    "change_position", "control_change", "take_control", "attach_xyz_material",
+    "discard", "hand_rip", "flip_facedown", "shuffle_deck", "release", "tribute",
+    "change_atk", "reduce_atk", "negate_attack", "attack_negate", "atk_change",
+})
+INTERRUPTION_ADVANTAGE = frozenset({
+    "draw", "search", "recover", "add_hand", "summon", "special_summon",
+    "fusion_summon", "ritual_summon", "synchro_summon", "xyz_summon",
+    "link_summon", "pendulum_summon", "set", "counter_change",
+})
+# Compatibility aliases for the earlier Side-only naming.
+SIDE_INTERRUPTION_ALWAYS = INTERRUPTION_HARD
+SIDE_INTERRUPTION_SOFT = INTERRUPTION_SOFT
+UTILITY_CURVE_LOG2 = "log2"
+UTILITY_CURVE_DECK_VOLUME = "deck_volume"
+VOLUME_UTILITY_VERSION = "construction-volume-utility-v1"
+VOLUME_UTILITY_MODE = "piecewise_linear_log"
+VOLUME_UTILITY_KNEE_RATIO = 0.60
+VOLUME_UTILITY_LINEAR_SLOPE = 1.0
+VOLUME_UTILITY_TAIL_SCALE = 0.25
+VOLUME_UTILITY_REFERENCE_MAIN = 40.0
+
+
+def interruption_class(kind, owner):
+    """Canonical interruption taxonomy shared by resident and Side scoring.
+
+    Hard negation/lock counts unless the effect belongs to the owner itself;
+    soft removal counts only against the opponent. Advantage kinds never count.
+    """
+    if not isinstance(kind, str):
+        return None
+    if kind in INTERRUPTION_HARD or kind.startswith(("negate_", "prevent_", "disable_")):
+        return "hard" if owner in (None, "opponent", "both") else None
+    if kind in INTERRUPTION_SOFT and owner in ("opponent", "both"):
+        return "soft"
+    return None
+
+
+def volume_utility_defaults():
+    """Host defaults for the dedicated draw / blind-mill / blind-banish curve."""
+    return dict(
+        version=VOLUME_UTILITY_VERSION,
+        mode=VOLUME_UTILITY_MODE,
+        knee_ratio=VOLUME_UTILITY_KNEE_RATIO,
+        linear_slope=VOLUME_UTILITY_LINEAR_SLOPE,
+        tail_scale=VOLUME_UTILITY_TAIL_SCALE,
+    )
+
+
+def volume_utility_config(value):
+    """Validate optional host-owned deck-volume marginal utility parameters."""
+    if value is None:
+        return None
+    required = {"version", "mode", "knee_ratio", "linear_slope", "tail_scale"}
+    if not isinstance(value, dict) or set(value) != required:
+        raise ContractError("volume utility configuration fields differ")
+    if value["version"] != VOLUME_UTILITY_VERSION or value["mode"] != VOLUME_UTILITY_MODE:
+        raise ContractError("volume utility version or mode differs")
+    for key in ("knee_ratio", "linear_slope", "tail_scale"):
+        num = value[key]
+        if type(num) not in (int, float) or not isfinite(num) or num <= 0:
+            raise ContractError(f"volume utility {key} must be a positive finite number")
+    if not 0 < float(value["knee_ratio"]) <= 1.0:
+        raise ContractError("volume utility knee_ratio must lie in (0, 1]")
+    if float(value["tail_scale"]) >= float(value["linear_slope"]):
+        raise ContractError("volume utility tail_scale must be smaller than linear_slope")
+    return deepcopy(value)
+
+
+def utility_curve_for_semantics(semantics):
+    """Classify which effect families use the 60% Main-deck volume curve.
+
+    Strictly semantic (zero card-name/ID/theme branching):
+    - draw (self / both)
+    - blind decktop mill (random send_grave from deck)
+    - blind decktop banish (random banish from deck)
+    """
+    if not isinstance(semantics, dict):
+        return UTILITY_CURVE_LOG2
+    kind = semantics.get("kind")
+    from_zones = semantics.get("from_zones") or ()
+    owner = semantics.get("owner")
+    selection = semantics.get("selection")
+    if kind == "draw" and owner in (None, "self", "both"):
+        return UTILITY_CURVE_DECK_VOLUME
+    if kind == "send_grave" and "deck" in from_zones and selection == "random":
+        return UTILITY_CURVE_DECK_VOLUME
+    if kind == "banish" and "deck" in from_zones and selection == "random":
+        return UTILITY_CURVE_DECK_VOLUME
+    return UTILITY_CURVE_LOG2
+
+
+def deck_volume_utility(amount, config, *, reference_main=VOLUME_UTILITY_REFERENCE_MAIN):
+    """Fast growth up to ~60% of Main Deck, then heavily damped log saturation."""
+    from math import log2
+    if amount <= 0:
+        return 0.0
+    if config is None:
+        return log2(1.0 + amount)
+    knee = float(config["knee_ratio"]) * float(reference_main)
+    slope = float(config["linear_slope"])
+    tail = float(config["tail_scale"])
+    if amount <= knee:
+        return slope * amount
+    return slope * knee + tail * log2(1.0 + (amount - knee))
+
+
+def family_channel_utility(amount, curve, volume_config):
+    """Evaluate per-channel utility using either deck-volume or standard log2."""
+    from math import log2
+    if curve == UTILITY_CURVE_DECK_VOLUME and volume_config is not None:
+        return deck_volume_utility(amount, volume_config)
+    return log2(1.0 + amount)
 FUNCTION_DICTIONARY_VERSION = "construction-functions-v1"
 FUNCTIONAL_SCOPE = ("functions", "self", "joint", "impacts", "generic", "side")
 INTERRUPTION_HAS_WEIGHT = 0.30
@@ -29,7 +155,7 @@ def functional_quality_config(value):
         raise ContractError("explicit functional quality configuration required")
     required = {"evaluator_version", "function_dictionary_version", "theme_rules",
                 "side_directions", "required_scope"}
-    optional = {"completion_budget", "theme_profile", "interruption_bonus"}
+    optional = {"completion_budget", "theme_profile", "interruption_bonus", "side_scoring", "side_weight", "dead_penalty", "volume_utility"}
     if set(value) - required - optional or required - set(value):
         raise ContractError("functional quality configuration fields differ")
     eval_version = value["evaluator_version"]
@@ -46,6 +172,16 @@ def functional_quality_config(value):
                 or abs(bonus["has_interruption_weight"] - INTERRUPTION_HAS_WEIGHT) > 1e-12
                 or abs(bonus["supported_interruption_weight"] - INTERRUPTION_SUPPORTED_WEIGHT) > 1e-12):
             raise ContractError("v5 interruption bonus requires fixed 0.30/0.20 weights")
+    if "side_scoring" in value:
+        side_scoring_config(value["side_scoring"])
+    if "side_weight" in value:
+        weight = value["side_weight"]
+        if type(weight) not in (int, float) or not isfinite(weight) or not 0 <= weight <= 1:
+            raise ContractError("side weight must be a finite fraction between 0 and 1")
+    if "dead_penalty" in value:
+        dead_penalty_config(value["dead_penalty"])
+    if "volume_utility" in value:
+        volume_utility_config(value["volume_utility"])
     if value["function_dictionary_version"] != FUNCTION_DICTIONARY_VERSION:
         raise ContractError("functional dictionary version differs")
     rules = value["theme_rules"]
@@ -270,6 +406,7 @@ class FunctionalUse:
     contributes: bool = True
     theme_joint_conditions: tuple = ()
     is_interruption: bool = False
+    utility_curve: str = UTILITY_CURVE_LOG2
 
     def __post_init__(self):
         for key in ("use_id", "effect_id", "function_id", "score_family_id", "scope_id"):
@@ -277,6 +414,7 @@ class FunctionalUse:
         object.__setattr__(self, "source_ids", _texts(self.source_ids, "functional sources"))
         object.__setattr__(self, "evidence_refs", _texts(self.evidence_refs, "functional evidence"))
         member(self.valuation_mode, "valuation mode", ("main_density", "called"))
+        member(self.utility_curve, "utility curve", (UTILITY_CURVE_LOG2, UTILITY_CURVE_DECK_VOLUME))
         validate_support(self.self_condition)
         validate_support(self.joint_condition)
         if type(self.required) is not bool or (self.required and not self.requirement_origin):
@@ -488,6 +626,281 @@ def slot_ledger(facts, inventory):
                 zones["main"]["proven_no_contribution"] + zones["main"]["undetermined"]]}
 
 
+DEAD_PENALTY_SLOT = "slot_lambda"
+DEAD_PENALTY_FLAT = "flat_300"
+DEAD_PENALTY_PROGRESSIVE = "progressive"
+DEAD_PENALTY_STAGED = "staged"
+DEAD_PENALTY_THEN_FLAT = "progressive_then_flat"
+DEAD_PENALTY_TWO_BAND = "two_band"
+
+
+def dead_penalty_config(value):
+    if value is None:
+        return None
+    if not isinstance(value, dict) or value.get("mode") not in (
+            DEAD_PENALTY_SLOT, DEAD_PENALTY_FLAT, DEAD_PENALTY_PROGRESSIVE, DEAD_PENALTY_STAGED,
+            DEAD_PENALTY_THEN_FLAT, DEAD_PENALTY_TWO_BAND):
+        raise ContractError("dead-slot penalty mode differs")
+    if value["mode"] == DEAD_PENALTY_SLOT:
+        if set(value) != {"mode", "main", "extra"}:
+            raise ContractError("slot penalty requires explicit main and extra weights")
+        for key in ("main", "extra"):
+            weight = value[key]
+            if type(weight) not in (int, float) or not isfinite(weight) or weight < 0:
+                raise ContractError("slot penalty weights must be finite nonnegative numbers")
+    elif value["mode"] == DEAD_PENALTY_FLAT:
+        if set(value) != {"mode", "per_copy"}:
+            raise ContractError("flat dead penalty requires one per-copy weight")
+        if (type(value["per_copy"]) not in (int, float) or not isfinite(value["per_copy"])
+                or value["per_copy"] < 0):
+            raise ContractError("flat dead penalty weight must be finite and nonnegative")
+    elif value["mode"] == DEAD_PENALTY_PROGRESSIVE:
+        if set(value) != {"mode", "start", "step", "cap"}:
+            raise ContractError("progressive penalty requires start, step and cap")
+        for key in ("start", "step", "cap"):
+            weight = value[key]
+            if type(weight) not in (int, float) or not isfinite(weight) or weight < 0:
+                raise ContractError("progressive penalty weights must be finite nonnegative numbers")
+        if value["cap"] < value["start"]:
+            raise ContractError("progressive penalty cap must not be below its start")
+    elif value["mode"] == DEAD_PENALTY_TWO_BAND:
+        if set(value) != {"mode", "start", "step", "threshold", "high"}:
+            raise ContractError("two-band penalty requires start, step, threshold and high")
+        for key in ("start", "step", "high"):
+            weight = value[key]
+            if type(weight) not in (int, float) or not isfinite(weight) or weight < 0:
+                raise ContractError("two-band penalty weights must be finite nonnegative numbers")
+        if type(value["threshold"]) is not int or value["threshold"] < 1:
+            raise ContractError("two-band threshold must be a positive integer")
+    elif value["mode"] == DEAD_PENALTY_THEN_FLAT:
+        if set(value) != {"mode", "start", "step", "max", "threshold"}:
+            raise ContractError("graduated penalty requires start, step, max and threshold")
+        for key in ("start", "step", "max"):
+            weight = value[key]
+            if type(weight) not in (int, float) or not isfinite(weight) or weight < 0:
+                raise ContractError("graduated penalty weights must be finite nonnegative numbers")
+        if type(value["threshold"]) is not int or value["threshold"] < 1:
+            raise ContractError("graduated penalty threshold must be a positive integer")
+        if value["max"] < value["start"]:
+            raise ContractError("graduated penalty max must not be below its start")
+    else:
+        stages = value.get("stages")
+        if set(value) != {"mode", "stages"} or not isinstance(stages, list) or not stages:
+            raise ContractError("staged penalty requires a nonempty stages list")
+        previous = 0
+        for stage in stages:
+            if (not isinstance(stage, dict) or set(stage) != {"up_to", "penalty"}
+                    or type(stage["up_to"]) is not int or stage["up_to"] <= previous
+                    or type(stage["penalty"]) not in (int, float) or not isfinite(stage["penalty"])
+                    or stage["penalty"] < 0):
+                raise ContractError("invalid staged penalty row")
+            previous = stage["up_to"]
+    return deepcopy(value)
+
+
+def dead_penalty_value(config, ledger):
+    """Penalty for fully no-contribution physical copies, by host-selected mode."""
+    config = dead_penalty_config(config)
+    if config is None:
+        return 0.0
+    zones = ledger.get("zones") or {}
+    main_dead = int((zones.get("main") or {}).get("proven_no_contribution") or 0)
+    extra_dead = int((zones.get("extra") or {}).get("proven_no_contribution") or 0)
+    dead = main_dead + extra_dead
+    if dead <= 0:
+        return 0.0
+    if config["mode"] == DEAD_PENALTY_SLOT:
+        return main_dead * float(config["main"]) + extra_dead * float(config["extra"])
+    if config["mode"] == DEAD_PENALTY_PROGRESSIVE:
+        total, per_copy = 0.0, float(config["start"])
+        for _ in range(dead):
+            total += min(float(config["cap"]), per_copy)
+            per_copy += float(config["step"])
+        return total
+    if config["mode"] == DEAD_PENALTY_TWO_BAND:
+        if dead > int(config["threshold"]):
+            return float(config["high"])
+        total, per_copy = 0.0, float(config["start"])
+        for _ in range(dead):
+            total += per_copy
+            per_copy += float(config["step"])
+        return total
+    if config["mode"] == DEAD_PENALTY_THEN_FLAT:
+        total, per_copy = 0.0, float(config["start"])
+        for _ in range(min(dead, int(config["threshold"]))):
+            total += per_copy
+            per_copy += float(config["step"])
+        if dead > int(config["threshold"]):
+            total += (dead - int(config["threshold"])) * float(config["max"])
+        return total
+    if config["mode"] == DEAD_PENALTY_STAGED:
+        for stage in config["stages"]:
+            if dead <= stage["up_to"]:
+                return float(stage["penalty"])
+        return float(config["stages"][-1]["penalty"])
+    return dead * float(config["per_copy"])
+
+
+def credit_route_materials(ledger, routes):
+    """Credit cards that enable a present summon route (material role)."""
+    if not routes or not isinstance(ledger, dict):
+        return ledger
+    credited = set()
+    for route in routes:
+        if not isinstance(route, dict) or route.get("status") != "present":
+            continue
+        credited.update(route.get("materials") or ())
+        if route.get("card_id"):
+            # A present route means the card itself can enter the field.
+            credited.add(route["card_id"])
+    if not credited:
+        return ledger
+    cards = ledger.get("cards")
+    zones = ledger.get("zones")
+    if not isinstance(cards, dict) or not isinstance(zones, dict):
+        return ledger
+    for key, entry in cards.items():
+        if not isinstance(entry, dict) or entry.get("status") != "proven_no_contribution":
+            continue
+        if entry.get("card_id") not in credited:
+            continue
+        zone = key.split(":", 1)[0]
+        entry["status"] = "contributed"
+        entry["reasons"] = ["material_route"]
+        counts = zones.get(zone)
+        if isinstance(counts, dict):
+            counts["proven_no_contribution"] = max(0, int(counts.get("proven_no_contribution") or 0) - 1)
+            counts["contributed"] = int(counts.get("contributed") or 0) + 1
+    return ledger
+
+
+def side_scoring_config(value):
+    """Validate the optional Side component; it is never inferred."""
+    if value is None:
+        return None
+    required = {"version", "base_score", "all_effects_bonus", "interruption_bonus", "dead_penalty"}
+    if not isinstance(value, dict) or set(value) != required:
+        raise ContractError("side scoring configuration fields differ")
+    if value["version"] != SIDE_SCORING_VERSION:
+        raise ContractError("side scoring version differs")
+    for key in ("base_score", "all_effects_bonus", "interruption_bonus", "dead_penalty"):
+        weight = value[key]
+        if type(weight) not in (int, float) or not isfinite(weight) or weight < 0:
+            raise ContractError("side scoring weights must be finite nonnegative numbers")
+    if value["base_score"] <= 0:
+        raise ContractError("side scoring base score must be positive")
+    return deepcopy(value)
+
+
+def side_scoring_defaults():
+    return dict(version=SIDE_SCORING_VERSION, base_score=SIDE_BASE_SCORE,
+                all_effects_bonus=SIDE_ALL_EFFECTS_BONUS,
+                interruption_bonus=SIDE_INTERRUPTION_BONUS, dead_penalty=SIDE_DEAD_PENALTY)
+
+
+def _operation_interruption(operation):
+    return interruption_class(operation.get("kind"), operation.get("owner"))
+
+
+def side_card_scores(side_codes, *, records, specs, inventory, rows, config, coverage=None):
+    """Score each Side copy by the user's two Side rules.
+
+    Base score applies when at least one of the card's effects can work with the
+    existing Main/Extra/Side supply, or when it provides interruption. All
+    effects applicable adds 30%; interruption without a self-negative effect adds
+    another 30%. A card with neither interruption nor any workable effect costs
+    200%. Unread, unknown, or pending-DB Side cards fail closed to base score,
+    never as a penalty.
+    """
+    from .construction_inventory import matches, query_supported
+    config = side_scoring_config(config)
+    base = float(config["base_score"])
+    support = Counter(inventory.get("main", ())) + Counter(inventory.get("extra", ())) + Counter(inventory.get("side", ()))
+    support_codes = sorted(support)
+
+    def requirements_met(requirements, owner_code):
+        for need in requirements or ():
+            query = need.get("query")
+            if not query or not query_supported(query):
+                return False
+            pool = [owner_code] if need.get("category") == "source" else [
+                code for code in support_codes if code != owner_code]
+            if not any(code in rows and matches(rows[code], query) for code in pool):
+                return False
+        return True
+
+    def interruption_class(operations):
+        classes = [_operation_interruption(operation) for operation in operations]
+        if "hard" in classes:
+            return "hard"
+        return "soft" if "soft" in classes else None
+
+    def self_negative(record):
+        return (any(cost.get("resource") == "lp" for cost in (record.get("costs") or ()))
+                or any(operation.get("own_destruction") is True for operation in record.get("operations", ()))
+                or any(restriction.get("owner") == "self" for restriction in (record.get("restrictions") or ())))
+
+    cards, total = [], 0.0
+    counts = dict(qualified=0, interruption=0, all_effects=0, penalized=0, undetermined=0)
+    for code in side_codes:
+        entries = specs.get(code)
+        cov_state = coverage.get(f"side:{code}") if isinstance(coverage, dict) else None
+        if entries is None or code not in rows:
+            # Fail closed: unread, missing rule source, or absent from period DB (pending_period_db).
+            item = dict(card_id=code, status="undetermined", effects=0, applicable_effects=0,
+                        all_effects_applicable=False, interruption=False, self_negative=False,
+                        qualifies=False, score=base)
+            if code not in rows:
+                item["reason"] = "pending_period_db"
+            cards.append(item)
+            counts["undetermined"] += 1
+            total += base
+            continue
+        effects = [entry for entry in (entries[0] or ())
+                   if (entry.get("record") or {}).get("operations")]
+        applicable = [entry for entry in effects if requirements_met(entry.get("requirements"), code)]
+        any_applicable = bool(applicable)
+        cov_known = cov_state in (None, "evaluated")
+        all_applicable = bool(effects) and len(applicable) == len(effects) and cov_known
+        card_records = [entry.get("record") or {} for entry in effects]
+        operations = [operation for record in card_records for operation in record.get("operations", ())]
+        interruption_kind = interruption_class(operations)
+        has_interruption = interruption_kind is not None
+        negative = any(self_negative(record) for record in card_records)
+        qualifies = any_applicable or has_interruption
+        if not qualifies and not cov_known:
+            # Card has unresolved/unknown static registrations or deferred coverage: fail closed.
+            cards.append(dict(card_id=code, status="undetermined",
+                              interruption_kind=interruption_kind,
+                              effects=len(effects), applicable_effects=len(applicable),
+                              all_effects_applicable=False, interruption=has_interruption,
+                              self_negative=negative, qualifies=False, score=base,
+                              reason="coverage_" + str(cov_state)))
+            counts["undetermined"] += 1
+            total += base
+            continue
+        if qualifies:
+            score = base
+            counts["qualified"] += 1
+        else:
+            score = -base * float(config["dead_penalty"])
+            counts["penalized"] += 1
+        if any_applicable and all_applicable:
+            score += base * float(config["all_effects_bonus"])
+            counts["all_effects"] += 1
+        if has_interruption:
+            counts["interruption"] += 1
+            if not negative:
+                score += base * float(config["interruption_bonus"])
+        cards.append(dict(card_id=code, status="qualified" if qualifies else "penalized",
+                          interruption_kind=interruption_kind,
+                          effects=len(effects), applicable_effects=len(applicable),
+                          all_effects_applicable=all_applicable, interruption=has_interruption,
+                          self_negative=negative, qualifies=qualifies, score=round(score, 6)))
+        total += score
+    return dict(version=SIDE_SCORING_VERSION, base=base, total=round(total, 6),
+                counts=counts, cards=cards)
+
 def _interruption_B(count, destination, main_size, capacity=None):
     """Compute h(x)=log2(1+x) on same-name interruption investment matching Main/Extra curves."""
     from math import fsum, log2
@@ -500,8 +913,8 @@ def _interruption_B(count, destination, main_size, capacity=None):
     return log2(1.0 + fsum(sorted(increments, reverse=True)[:limit]))
 
 
-def _price_family(bins, capacity, main_size, rules):
-    from math import fsum, log2
+def _price_family(bins, capacity, main_size, rules, *, curve=UTILITY_CURVE_LOG2, volume_config=None):
+    from math import fsum
 
     candidates, channels = {}, {}
     for (channel, _, destination, mode), count in bins:
@@ -511,7 +924,8 @@ def _price_family(bins, capacity, main_size, rules):
     for (channel, destination), increments in sorted(candidates.items()):
         limit = capacity.get(destination, len(increments)) if capacity is not None else len(increments)
         channels[channel] = channels.get(channel, 0.) + fsum(sorted(increments, reverse=True)[:limit])
-    value = fsum((1 if channel == 'base' else rules[channel]) * log2(1 + amount)
+    value = fsum((1 if channel == 'base' else rules[channel])
+                 * family_channel_utility(amount, curve, volume_config)
                  for channel, amount in sorted(channels.items()))
     return channels, value
 
@@ -528,7 +942,7 @@ def _functional_inputs(uses, sources, config, completion, stage, scenario, impac
     if scenario in config.get('_kept_scopes', ()):
         scenario = 'resident'
         overrides = set()
-    active, modes = {}, {}
+    active, modes, family_curves = {}, {}, {}
     rules = {r["rule_id"]: r["increment"] for r in config["theme_rules"]}
     automatic = {r['rule_id'] for r in config['theme_rules'] if 'task_goal' in r['predicate']}
     if overrides is None:
@@ -552,6 +966,8 @@ def _functional_inputs(uses, sources, config, completion, stage, scenario, impac
     for use in scoped:
         if not use.contributes:
             continue
+        if family_curves.get(use.score_family_id) != UTILITY_CURVE_DECK_VOLUME:
+            family_curves[use.score_family_id] = use.utility_curve
         if stage >= 1 and not supports(use.self_condition):
             continue
         if stage >= 2 and not supports(use.joint_condition):
@@ -631,13 +1047,18 @@ def _functional_inputs(uses, sources, config, completion, stage, scenario, impac
     channels, values = {}, {}
     capacity = config['_capacity'] if scenario != 'resident' else None
     main_size = config['_main_size']
-    pricing = main_size, tuple(sorted(capacity.items())) if capacity is not None else None, tuple(sorted(rules.items()))
+    volume_cfg = config.get("volume_utility")
+    volume_key = tuple(sorted(volume_cfg.items())) if volume_cfg is not None else None
+    pricing = main_size, tuple(sorted(capacity.items())) if capacity is not None else None, tuple(sorted(rules.items())), volume_key
     for family, entries in family_bins.items():
+        curve = family_curves.get(family, UTILITY_CURVE_LOG2)
         if family_prices is None:
-            channels[family], values[family] = _price_family(entries, capacity, main_size, rules)
+            channels[family], values[family] = _price_family(
+                entries, capacity, main_size, rules, curve=curve, volume_config=volume_cfg)
         else:
-            inputs, values[family] = _remember(family_prices, (pricing, tuple(entries)),
-                lambda: _price_family(entries, capacity, main_size, rules), limit=128)
+            inputs, values[family] = _remember(family_prices, (pricing, curve, tuple(entries)),
+                lambda c=curve, ent=entries: _price_family(
+                    ent, capacity, main_size, rules, curve=c, volume_config=volume_cfg), limit=128)
             channels[family] = dict(inputs)
     interruption_groups, interruption_details = {}, {}
     bonus_cfg = config.get("interruption_bonus")
@@ -680,7 +1101,7 @@ def _functional_inputs(uses, sources, config, completion, stage, scenario, impac
     surviving = set().union(*active.values()) if active else set()
     surviving.update(uid for uid, retained in adoptions.items() if retained)
     return dict(value=fsum(values.values()) + fsum(interruption_groups.values()),
-                functions=values, inputs=channels,
+                functions=values, inputs=channels, family_curves=family_curves,
                 interruption_groups=interruption_groups, interruption_details=interruption_details,
                 benefits=[dict(benefit_id=digest((f, s)), family=f, channel=c, source_id=s,
                                use_ids=sorted(proofs)) for (f, c, s), proofs in sorted(active.items()) if proofs],
@@ -774,9 +1195,9 @@ def _record_loss_use_diagnostics(row, uid, source_id, channel, stage, direction,
                 row["repair_conditions"][impact.impact_id] = {"not": impact.condition}
 
 
-def _accumulate_functional_losses(outcome, by_id, impacts, facts, directions, weights, records):
+def _accumulate_functional_losses(outcome, by_id, impacts, facts, directions, weights, records,
+                                  *, volume_config=None):
     """Explain one consistent completion using the original effective inputs."""
-    from math import log2
     for stage, name in enumerate(("self", "joint", "mandatory_impact"), 1):
         for direction, weight in directions.items():
             before = outcome["stages"][stage-1]["contexts"][direction]
@@ -791,7 +1212,13 @@ def _accumulate_functional_losses(outcome, by_id, impacts, facts, directions, we
                     input_before=None, input_after=None, count=0))
                 x = before["inputs"].get(family, {}).get(channel, 0.)
                 y = after["inputs"].get(family, {}).get(channel, 0.)
-                amount = weight * weights[channel] * (log2(1+x)-log2(1+y))
+                curve = (before.get("family_curves", {}).get(family)
+                         or after.get("family_curves", {}).get(family)
+                         or UTILITY_CURVE_LOG2)
+                amount = weight * weights[channel] * (
+                    family_channel_utility(x, curve, volume_config)
+                    - family_channel_utility(y, curve, volume_config)
+                )
                 row["amounts"] = _extend_bound(row["amounts"], amount)
                 row["input_before"] = _extend_bound(row["input_before"], x)
                 row["input_after"] = _extend_bound(row["input_after"], y)
@@ -885,7 +1312,8 @@ def evaluate_functional_quality(evaluation, *, policy, facts, should_stop=None, 
                 "variables", "constraints", "coverage", "scope_status"}
     optional = {"source_aliases", "extra_card_ids", "unpriced_effects", "unknown_scope",
                 "normalization_version", "coverage_details", "use_details", "fact_details", "hard_requirements", "side_contexts",
-                "theme_witnesses", "native_rule_evidence", "static_rules", "rule_source_error", "inventory_binding"}
+                "theme_witnesses", "native_rule_evidence", "static_rules", "rule_source_error", "inventory_binding",
+                "side_scoring", "summon_routes"}
     if required - set(facts) or set(facts) - required - optional or facts["version"] != "construction-quality-facts-v1":
         raise ContractError("functional facts contract differs")
     axis = evaluation["axis"]
@@ -1028,6 +1456,10 @@ def evaluate_functional_quality(evaluation, *, policy, facts, should_stop=None, 
     runtime['_exchanged_scopes'] = {d for d, view in facts.get('side_contexts', {}).items() if 'swaps' in view}
     runtime['_kept_scopes'] = {d for d, view in facts.get('side_contexts', {}).items() if view.get('swaps') == []}
     directions = config["side_directions"] if "side" in config["required_scope"] else {"resident": 1.}
+    if config.get("side_scoring") is not None:
+        # Side copies are priced directly by their own component; the swap
+        # deltas would count the same Side twice.
+        directions = {"resident": 1.}
     budget = config["completion_budget"]
     full_count = 1 << len(unknown)
     upper_unknown = bool(facts.get("unknown_scope") or unknown_coverage or deferred)
@@ -1080,12 +1512,14 @@ def evaluate_functional_quality(evaluation, *, policy, facts, should_stop=None, 
 
                 def completion_losses():
                     records = {}
-                    _accumulate_functional_losses(outcome, by_id, impacts, facts, directions, weights, records)
+                    _accumulate_functional_losses(outcome, by_id, impacts, facts, directions, weights, records,
+                                                  volume_config=config.get("volume_utility"))
                     return records
 
                 _merge_completion_losses(work['loss_records'], _remember(loss_cache, signature, completion_losses))
             else:
-                _accumulate_functional_losses(outcome, by_id, impacts, facts, directions, weights, work['loss_records'])
+                _accumulate_functional_losses(outcome, by_id, impacts, facts, directions, weights, work['loss_records'],
+                                              volume_config=config.get("volume_utility"))
             work['next_loss'] += 1
             work['active_outcome'] = None
             continue
@@ -1177,6 +1611,39 @@ def evaluate_functional_quality(evaluation, *, policy, facts, should_stop=None, 
                  bound_kind="exact" if exact_score else "conservative")
     if exact_score and score["lower"] == score["upper"]:
         score["value"] = score["lower"]
+    if (os.environ.get("ORDER03_CARD_ATTRIBUTION") and not unknown and score["value"] is not None
+            and "completion" in locals()):
+        attribution, full_value = {}, score["value"]
+        cards = {}
+        for use in uses:
+            for source in use.source_ids:
+                info = sources.get(source)
+                if info:
+                    cards.setdefault(info["card_id"], None)
+        for card in cards:
+            kept = [use for use in uses
+                    if not any((sources.get(source) or {}).get("card_id") == card for source in use.source_ids)]
+            try:
+                without = _functional_inputs(kept, sources, runtime, completion, 3, "resident",
+                                             impacts, family_prices=family_prices)["value"]
+            except (KeyError, TypeError):
+                without = None
+            attribution[str(card)] = None if without is None else round(full_value - without, 6)
+        facts["_card_attribution"] = attribution
+    side = facts.get("side_scoring")
+    ledger = credit_route_materials(slot_ledger(facts, inventory), facts.get("summon_routes"))
+    side_weight = float(config.get("side_weight", 1.0))
+    adjustment = side_weight * (float(side["total"]) if side is not None else 0.0)
+    adjustment -= dead_penalty_value(config.get("dead_penalty"), ledger)
+    if adjustment:
+        stage_ranges[3] = dict(lower=stage_ranges[3]["lower"] + adjustment,
+                               upper=(None if stage_ranges[3]["upper"] is None
+                                      else stage_ranges[3]["upper"] + adjustment))
+        score["lower"] = score["lower"] + adjustment
+        if score["upper"] is not None:
+            score["upper"] = score["upper"] + adjustment
+        if score["value"] is not None:
+            score["value"] = score["value"] + adjustment
     complete = exact_bounds and not unknown
     hard = [dict(requirement_id=u.use_id, origin=u.requirement_origin) for u in uses
             if u.required and u.scope_id == 'resident'] + [
@@ -1226,10 +1693,13 @@ def evaluate_functional_quality(evaluation, *, policy, facts, should_stop=None, 
         coverage_details=deepcopy(facts.get("coverage_details", {})),
         use_details=deepcopy(facts.get("use_details", {})), fact_details=deepcopy(facts.get("fact_details", {})),
         unpriced_effects=deepcopy(facts.get("unpriced_effects", [])),
-        completion_results=completion_results, details=work['details'] if complete else None)
+        completion_results=completion_results, details=work['details'] if complete else None,
+        **({"side_scoring": deepcopy(side)} if side is not None else {}),
+        **({"card_attribution": dict(facts["_card_attribution"])} if facts.get("_card_attribution") else {}),
+        **({"summon_routes": deepcopy(facts["summon_routes"])} if facts.get("summon_routes") else {}))
     # One attribution shared by scoring, slot review and S2 feedback: the same
     # normalized use facts decide which actual copies contributed.
-    body["slot_ledger"] = slot_ledger(facts, inventory)
+    body["slot_ledger"] = ledger
     if eval_version == FUNCTIONAL_QUALITY_VERSION_V5:
         final_details = work['details'][-1] if (complete and work.get('details')) else None
         def _int_scope(ctx_row):

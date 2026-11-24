@@ -546,6 +546,73 @@ def _summon_recipe_assignment(fact, check, facts, pools, *, kind="fusion", lp_al
     return InputGroup("all", tuple(v for v in (fact.inputs, Need(fact.fact_id + ":recipe", resource, mode="presence")) if v is not None))
 
 
+_SUMMON_STOCK_KINDS = (("contact_fusion", "fusion_summon"), ("fusion", "fusion_summon"),
+                       ("xyz", "xyz_summon"), ("synchro", "synchro_summon"),
+                       ("link", "link_summon"))
+
+
+def _route_materials(option):
+    materials = option.get("materials") if isinstance(option, dict) else None
+    if not isinstance(materials, (list, tuple)):
+        return []
+    return [m.get("card_id") for m in materials if isinstance(m, dict) and m.get("card_id")]
+
+
+def summon_route_evidence(deck, available, dependencies, catalog):
+    """Present summon routes (stock-backed) plus Tribute Summon eligibility.
+
+    Routes are aggregated per (kind, card): a route needs at least one legal
+    material set, not every alternative the stock enumerates, and the ledger
+    only needs the union of materials. This keeps pathological stock
+    enumerations from inflating evaluation.
+    """
+    merged, order = {}, []
+
+    def add(scope, kind, code, materials):
+        key = (kind, code)
+        entry = merged.get(key)
+        if entry is None:
+            entry = merged[key] = dict(scope=scope, kind=kind, card_id=code,
+                                       materials=[], status="present")
+            order.append(key)
+        known = set(entry["materials"])
+        for material in materials:
+            if material not in known and len(entry["materials"]) < 32:
+                entry["materials"].append(material)
+                known.add(material)
+
+    def options_of(value):
+        if isinstance(value, list):
+            return value
+        if isinstance(value, dict) and isinstance(value.get("options"), list):
+            return value["options"]
+        if isinstance(value, dict) and (value.get("card_id") or value.get("target")):
+            return [value]
+        return []
+
+    scopes = [("resident", available["resident"])] if "resident" in available else list(available.items())[:1]
+    for scope, view in scopes:
+        identity = (tuple(view.main), tuple(view.extra))
+        for stock, default_kind in ((dependencies.native_summon_stock.get(identity) or {}, None),
+                                    (dependencies.native_fusion_stock.get(identity) or {}, "fusion")):
+            for key, value in (stock.items() if isinstance(stock, dict) else ()):
+                kind = {"contact_fusion": "fusion", "fusion": "fusion",
+                        "xyz": "xyz", "synchro": "synchro", "link": "link",
+                        "ritual": "ritual", "pendulum": "pendulum"}.get(key, default_kind)
+                if kind is None:
+                    continue
+                for option in options_of(value):
+                    code = option.get("target") or option.get("card_id")
+                    if code:
+                        add(scope, f"{kind}_summon", code, _route_materials(option))
+    for code in sorted(set(deck.main)):
+        row = catalog.assets.rows.get(code) or {}
+        level = int(row.get("level") or 0) & 0xFF
+        if level >= 5 and is_normal_summonable(row):
+            add("resident", "tribute_summon", code, [])
+    return [merged[key] for key in order]
+
+
 def _wire_native_summon_dag_and_gates(available, records, extra_ids, dependencies, aliases, rel_facts, rel_pools,
                                       rel_uses, operation_facts, static_facts_meta, effect_ready_facts,
                                       fusion_proofs, ritual_proofs):
@@ -554,6 +621,18 @@ def _wire_native_summon_dag_and_gates(available, records, extra_ids, dependencie
 
     identity = (tuple(available.main), tuple(available.extra))
     stock = dependencies.native_summon_stock.get(identity)
+    if not stock:
+        # No native summon stock (e.g. a holdout asset set): still model the
+        # Normal Summon entry of Normal-Summonable Main Deck monsters.
+        rows = getattr(dependencies, "rows", {}) or {}
+        rules = {}
+        for m in set(available.main):
+            row = rows.get(m) or {}
+            bits = int(row.get("type") or 0)
+            rules[m] = dict(card_id=m, section="main",
+                            cannot_normal_summon=bool(bits & _NON_NORMAL_SUMMON_TYPES),
+                            nomi_restricted=False, level=int(row.get("level") or 0) & 0xFF)
+        stock = {"monster_rules": rules} if rules else None
     if not stock:
         return
     monster_rules = stock.get("monster_rules", {})
@@ -634,12 +713,13 @@ def _wire_native_summon_dag_and_gates(available, records, extra_ids, dependencie
     tribute_summoners = []
     fodder_priority = []
     for m in sorted(main_set):
-        rule = monster_rules.get(m)
         row = dependencies.rows.get(m, {})
-        if not rule or not (row.get("type", 0) & 1):
+        if not (row.get("type", 0) & 1):
             continue
-        is_rit = bool(row["type"] & 0x80)
-        can_ns = (not rule.get("cannot_normal_summon")) and (not rule.get("nomi_restricted")) and (not is_rit)
+        rule = monster_rules.get(m) or {}
+        # EFFECT_SPSUMMON_CONDITION (`nomi_restricted`) restricts Special Summons,
+        # NOT Normal Summons (e.g. Spirit monsters like Amano-Iwato).
+        can_ns = is_normal_summonable(row, rule)
         lv = rule.get("level") or (row.get("level", 0) & 255) or 1
         has_flip = bool(rule.get("is_flip") or any(rec.get("trigger", {}).get("event") == "flip" for rec in records.get(m, ())))
         for slot in range(slot_cap[m]):
@@ -787,7 +867,7 @@ def _wire_native_summon_dag_and_gates(available, records, extra_ids, dependencie
                         for m in sorted(main_set):
                             rule = monster_rules.get(m, {})
                             row = dependencies.rows.get(m, {})
-                            if not (row.get("type", 0) & 1) or (row["type"] & 0x80) or rule.get("cannot_normal_summon") or rule.get("nomi_restricted"):
+                            if not is_normal_summonable(row, rule):
                                 continue
                             if m == src and counts["main", m] < 2 and trig.get("event") in ("normal_summon", "normal_or_special_summon", "special_summon", "ignition"):
                                 continue
@@ -2248,6 +2328,22 @@ def _side_joint_capacity(group, bound, facts, scope, relation, sources, *, requi
     return {**group,'status':'missing','gaps':[*group['gaps'],'swap_capacity']}
 
 
+# Ritual, Fusion, Synchro, Xyz, Link and Special-Summon-only (TYPE_SPSUMMON)
+# monsters cannot be Normal or Tribute Summoned. Pendulum monsters without
+# TYPE_SPSUMMON can be. Verified against the locked card types.
+_NON_NORMAL_SUMMON_TYPES = 0x80 | 0x40 | 0x2000 | 0x800000 | 0x4000000 | 0x2000000
+
+
+def is_normal_summonable(row, record=None):
+    """Whether a Main Deck monster can be Normal/Tribute Summoned by its type."""
+    type_bits = int((row or {}).get("type") or 0)
+    if not type_bits & 0x1 or type_bits & _NON_NORMAL_SUMMON_TYPES:
+        return False
+    if record and record.get("cannot_normal_summon"):
+        return False
+    return True
+
+
 _SPECIAL_SUMMONS = {"special_summon", "fusion_summon", "synchro_summon", "xyz_summon",
                     "link_summon", "pendulum_summon", "ritual_summon"}
 
@@ -2769,37 +2865,18 @@ def _function_semantics(record, operation):
         result={k: deepcopy(v) for k, v in operation.items() if k not in ignored})
 
 
-_ALWAYS_INTERRUPTION_KINDS = frozenset({
-    "negate_activation", "negate_effect", "negate_summon",
-    "prevent_activation", "prevent_summon", "prevent_special_summon",
-    "prevent_effect", "prevent_draw", "prevent_search",
-    "special_summon_limit", "banish_replacement", "effect_change", "change_effect",
-})
-_OPPONENT_DISRUPTION_KINDS = frozenset({
-    "destroy", "banish", "send_grave", "return_hand", "return_deck",
-    "change_position", "control_change", "take_control", "attach_xyz_material",
-    "discard", "hand_rip", "flip_facedown", "shuffle_deck", "release", "tribute",
-})
+from .construction_quality import INTERRUPTION_HARD as _ALWAYS_INTERRUPTION_KINDS
+from .construction_quality import INTERRUPTION_SOFT as _OPPONENT_DISRUPTION_KINDS
+from .construction_quality import interruption_class
 
 
 def _is_interruption_use(record, operation, semantics):
-    """Classify interruption uses strictly by mechanism/target/trigger, never by card ID or axis."""
+    """Classify interruption with the same canonical taxonomy as Side scoring."""
     if not operation:
         return False
     kind = (semantics or {}).get("kind") or operation.get("kind") or ""
     owner = (semantics or {}).get("owner") or operation.get("owner")
-    if kind in _ALWAYS_INTERRUPTION_KINDS or kind.startswith(("negate_", "prevent_", "disable_")):
-        return owner in (None, "opponent", "both")
-    if kind in _OPPONENT_DISRUPTION_KINDS:
-        return owner in ("opponent", "both")
-    if kind == "draw":
-        ev = operation.get("event_condition")
-        if isinstance(ev, dict) and ev.get("player") == "opponent":
-            return True
-        trig = (record or {}).get("trigger", {})
-        if isinstance(trig, dict) and trig.get("opponent_reactive") is True:
-            return True
-    return False
+    return interruption_class(kind, owner) is not None
 
 
 def _projected_side_swap(task, deck, assets, projection, extra_ids, specs, context):
@@ -2870,7 +2947,7 @@ def normalize_function_uses(task, deck, catalog, *, policy, budget=None, context
     """
     from .construction_inventory import InventoryDependencies
     from .construction_quality import (FUNCTIONAL_SCOPE, FunctionalUse, UseImpact,
-        functional_quality_config, physical_sources)
+        functional_quality_config, physical_sources, utility_curve_for_semantics)
     from .effect_mechanisms import EXTRA_TYPES
     config = functional_quality_config(policy.get("quality"))
     native_authority = getattr(catalog.assets, "rule_authority", None) == "locked_period_core"
@@ -2937,7 +3014,8 @@ def normalize_function_uses(task, deck, catalog, *, policy, budget=None, context
         reuse['asset_version'] = facts['asset_version']
         reuse['normalization_version'] = NORMALIZATION_VERSION
     shared_specs = reuse['specifications'] if reuse is not None else None
-    active_codes = codes if "side" in config["required_scope"] else sorted(set(deck.main + deck.extra))
+    side_active = "side" in config["required_scope"] or config.get("side_scoring") is not None
+    active_codes = codes if side_active else sorted(set(deck.main + deck.extra))
     if native_authority and "rule_sources" not in work:
         from .native_registrations import NativeRegistryError
         source = getattr(catalog.assets, "native_registration_source", None)
@@ -3119,6 +3197,7 @@ def normalize_function_uses(task, deck, catalog, *, policy, budget=None, context
                         work["rule_source_error"] = str(error)
                         cache[key] = {}
                 dependencies.native_fusion_stock[identity] = cache[key]
+    facts["summon_routes"] = summon_route_evidence(deck, available, dependencies, catalog)
     projections={}
     for scope,view in available.items():
         saved=work['projections'].get(scope)
@@ -3224,9 +3303,9 @@ def normalize_function_uses(task, deck, catalog, *, policy, budget=None, context
                     record=deepcopy(record), gaps=semantic_gaps))
                 if printed_groups[record.get("scope"), record["effect_index"]] > 1:
                     effect_details[-1]["diagnostics"] = ["repeated_effect_number_scope_unresolved"]
-                deferred_draws = (op for op in record["operations"]
-                    if op.get("phase") == "delayed" and op["kind"] == "draw" and op.get("owner") == "opponent")
-                for burden in (*record.get("costs", ()), *record.get("non_activation_costs", ()), *deferred_draws):
+                opponent_draws = (op for op in record["operations"]
+                    if op.get("kind") == "draw" and op.get("owner") == "opponent")
+                for burden in (*record.get("costs", ()), *record.get("non_activation_costs", ()), *opponent_draws):
                     facts["unpriced_effects"].append(dict(effect_id=eid, source_id=card_key,
                         kind="unpriced_effect", resource=deepcopy(burden), evidence_refs=[ref]))
                 for oi, operation in _record_outputs(record):
@@ -3325,8 +3404,13 @@ def normalize_function_uses(task, deck, catalog, *, policy, budget=None, context
                         if processing and processing['status'] == 'unknown':
                             self_condition = _all_support([self_condition,
                                 condition(key+':processing', None, processing['reason'], refs)])
+                        use_contributes = (
+                            operation is not None and (not native_authority or static_rule)
+                            and not (observed.get("own_destruction") and observed.get("owner") == "self")
+                            and not (use_semantics.get("kind") == "draw" and use_semantics.get("owner") == "opponent")
+                        )
                         themes, unknown_theme_predicates = [], []
-                        for rule in config["theme_rules"] if operation is not None else ():
+                        for rule in config["theme_rules"] if (operation is not None and use_contributes) else ():
                             if 'task_goal' in rule['predicate']:
                                 continue
                             fields = dict(kind=use_semantics["kind"], from_zone=use_semantics["from_zones"][0] if len(use_semantics["from_zones"]) == 1 else None,
@@ -3343,11 +3427,12 @@ def normalize_function_uses(task, deck, catalog, *, policy, budget=None, context
                             themes.append((rule["rule_id"], theme))
                         use = FunctionalUse(key, eid, family, family, source_ids,
                             "called" if code in extra_ids else "main_density", refs, self_condition,
-                            scope_id=scope, theme_conditions=tuple(themes), theme_eligible=tuple(k for k, _ in themes),
-                            contributes=(operation is not None and (not native_authority or static_rule)
-                                and not (observed.get("own_destruction") and observed.get("owner") == "self")),
+                            scope_id=scope, theme_conditions=tuple(themes) if use_contributes else (),
+                            theme_eligible=tuple(k for k, _ in themes) if use_contributes else (),
+                            contributes=use_contributes,
                             is_interruption=(operation is not None and (not native_authority or static_rule)
-                                             and _is_interruption_use(record, used_operation, use_semantics)))
+                                             and _is_interruption_use(record, used_operation, use_semantics)),
+                            utility_curve=utility_curve_for_semantics(use_semantics))
                         prior = next((u for u in facts["uses"] if u.use_id == key), None)
                         if prior is None:
                             facts["uses"].append(use)
@@ -3417,7 +3502,7 @@ def normalize_function_uses(task, deck, catalog, *, policy, budget=None, context
                                 facts['use_details'][key]['explicit_task_goal'] = primary_goal(
                                     config['theme_profile'],code,record,operation,dependencies)
             if native_authority:
-                active = zone != "side" or "side" in config["required_scope"]
+                active = zone != "side" or "side" in config["required_scope"] or config.get("side_scoring") is not None
                 declaration = static_rules.get(str(code))
                 source_available = missing_source is None and declaration is not None and not declaration["diagnostics"]
                 has_unknown_reg = bool(declaration and any(
@@ -3436,6 +3521,8 @@ def normalize_function_uses(task, deck, catalog, *, policy, budget=None, context
                 details["rule_source"] = dict(status="missing_rule_source", **missing_source)
             elif native_authority and active and not source_available:
                 details["reason"] = "native_registration_unavailable"
+            elif native_authority and active and has_unknown_reg:
+                details["reason"] = "unknown_static_registration"
             facts["coverage_details"][card_key] = details
     if "side" not in config["required_scope"]:
         facts["scope_status"]["side"] = "not_applicable"
@@ -3479,6 +3566,35 @@ def normalize_function_uses(task, deck, catalog, *, policy, budget=None, context
     _bind_mandatory_impacts(facts, context, condition, summon_choice=summon_choice)
     if work_state is not None:
         work_state.clear();work_state.update(work)
+    if facts.get("summon_routes"):
+        from .construction_quality import FunctionalUse
+        seen_routes = set()
+        for route in facts["summon_routes"]:
+            if route.get("status") != "present" or route.get("scope") != "resident":
+                continue
+            code, kind = route.get("card_id"), route.get("kind")
+            # Tribute Summon stays ledger evidence only: the normal_summon
+            # family inflates completion search on tribute-heavy decks.
+            if kind not in ("fusion_summon", "synchro_summon", "xyz_summon",
+                            "link_summon", "ritual_summon", "pendulum_summon"):
+                continue
+            key = f"route:{kind}:{code}"
+            if key in seen_routes:
+                continue
+            zone = "extra" if code in extra_ids else "main"
+            source_ids = tuple(source for source, item in sources.items()
+                               if item["card_id"] == code and item["zone"] == zone)
+            if not source_ids:
+                continue
+            seen_routes.add(key)
+            family = kind
+            facts["uses"].append(FunctionalUse(key, key, family, family, source_ids,
+                                               "called", ("summon-route",), True))
+    if config.get("side_scoring") is not None:
+        from .construction_quality import side_card_scores
+        facts["side_scoring"] = side_card_scores(deck.side, records=records, specs=specs,
+            inventory=deck.to_dict(), rows=catalog.assets.rows, config=config["side_scoring"],
+            coverage=coverage)
     facts.pop('inventory')
     facts.pop('card_properties')
     if quality_evidence is not None:

@@ -2304,6 +2304,9 @@ def _second_rule_codes(header):
     return result
 
 
+_CORE_LIBRARY_SCRIPTS = frozenset({"utility.lua", "procedure.lua"})
+
+
 class LuaEffectSource:
     """One receipt-bound byte snapshot shared by all catalogs for the asset instance."""
 
@@ -2433,22 +2436,51 @@ class LuaEffectSource:
         root = _parse(content)
         if root.has_error:
             return {}
-        libraries = {"Card", "Duel", "Effect", "Group"}
-        for node in _children(root):
-            targets = (node.child_by_field_name("name"),) if node.type == "function_declaration" else _assignment(node)[1]
-            if any(re.split(r"[.:\[]", _name(target) or "", maxsplit=1)[0] in libraries for target in targets):
-                return {}
+        if filename not in _CORE_LIBRARY_SCRIPTS:
+            libraries = {"Card", "Duel", "Effect", "Group"}
+            for node in _children(root):
+                targets = (node.child_by_field_name("name"),) if node.type == "function_declaration" else _assignment(node)[1]
+                if any(re.split(r"[.:\[]", _name(target) or "", maxsplit=1)[0] in libraries for target in targets):
+                    return {}
         return _functions(root)
 
+    @lru_cache(maxsize=256)
+    def _callback_closures(self, filename):
+        content, _ = self._scripts[filename]
+        root = _parse(content)
+        if root.has_error:
+            return {}
+        if filename not in _CORE_LIBRARY_SCRIPTS:
+            libraries = {"Card", "Duel", "Effect", "Group"}
+            for node in _children(root):
+                targets = (node.child_by_field_name("name"),) if node.type == "function_declaration" else _assignment(node)[1]
+                if any(re.split(r"[.:\[]", _name(target) or "", maxsplit=1)[0] in libraries for target in targets):
+                    return {}
+        by_lines = {}
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            if node.type == "function_definition":
+                span = (node.start_point.row + 1, node.end_point.row + 1)
+                by_lines.setdefault(span, []).append(node)
+            children = getattr(node, "named_children", ())
+            if children:
+                stack.extend(reversed(children))
+        return by_lines
+
     def registered_callback(self, source):
-        """Find a source function using the locked core's callback location."""
+        """Find a source function or closure using the locked core's callback location."""
         script = self._scripts.get(source["file"])
         if script is None or script[1] != source.get("sha256"):
             return None, {}
         functions = self._callback_functions(source["file"])
+        lines = source["lines"]
         matching = [node for node in functions.values()
-                    if [node.start_point.row + 1, node.end_point.row + 1] == source["lines"]]
-        return (matching[0], functions) if len(matching) == 1 else (None, {})
+                    if [node.start_point.row + 1, node.end_point.row + 1] == lines]
+        if len(matching) == 1:
+            return matching[0], functions
+        closures = self._callback_closures(source["file"]).get(tuple(lines), ())
+        return (closures[0], functions) if len(closures) == 1 else (None, {})
 
     @cached_property
     def _ritual_callbacks(self):

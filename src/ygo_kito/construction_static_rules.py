@@ -1,6 +1,8 @@
 """Project supported locked Lua callbacks into conditional construction uses."""
 
+import re
 from collections import Counter
+from copy import deepcopy
 
 from .build_contracts import digest
 from .construction_inventory import query_supported
@@ -33,11 +35,17 @@ _DEFAULT_CONSTANTS = {
     "EFFECT_FLAG_PLAYER_TARGET": 0x20000,
     "EFFECT_DISABLE": 0x2,
     "EFFECT_DISABLE_EFFECT": 0x3,
+    "EFFECT_SET_CONTROL": 0x4,
     "EFFECT_CANNOT_ACTIVATE": 0x6,
+    "EFFECT_CANNOT_TRIGGER": 0x7,
+    "EFFECT_CANNOT_CHANGE_POSITION": 0xe,
     "EFFECT_TRAP_ACT_IN_HAND": 0xf,
     "EFFECT_CANNOT_SUMMON": 0x14,
     "EFFECT_CANNOT_FLIP_SUMMON": 0x15,
     "EFFECT_CANNOT_SPECIAL_SUMMON": 0x16,
+    "EFFECT_SET_SUMMON_COUNT_LIMIT": 28,
+    "EFFECT_EXTRA_SUMMON_COUNT": 29,
+    "EFFECT_EXTRA_SET_COUNT": 35,
     "EFFECT_SPSUMMON_CONDITION": 0x1e,
     "EFFECT_SUMMON_PROC": 0x20,
     "EFFECT_LIMIT_SUMMON_PROC": 0x21,
@@ -54,6 +62,9 @@ _DEFAULT_CONSTANTS = {
     "EFFECT_CANNOT_BE_EFFECT_TARGET": 0x47,
     "EFFECT_IMMUNE_EFFECT": 0x49,
     "EFFECT_DIRECT_ATTACK": 0x4a,
+    "EFFECT_REVERSE_DAMAGE": 80,
+    "EFFECT_CHANGE_DAMAGE": 82,
+    "EFFECT_REFLECT_DAMAGE": 83,
     "EFFECT_CANNOT_ATTACK": 0x55,
     "EFFECT_CANNOT_ATTACK_ANNOUNCE": 0x56,
     "EFFECT_MUST_ATTACK": 0x59,
@@ -63,16 +74,45 @@ _DEFAULT_CONSTANTS = {
     "EFFECT_UPDATE_DEFENSE": 0x67,
     "EFFECT_SET_DEFENSE": 0x68,
     "EFFECT_SET_DEFENSE_FINAL": 0x69,
+    "EFFECT_SET_BASE_ATTACK": 103,
+    "EFFECT_SET_BASE_DEFENSE": 107,
+    "EFFECT_SWAP_AD": 109,
+    "EFFECT_SWAP_BASE_AD": 110,
+    "EFFECT_SET_BASE_ATTACK_FINAL": 111,
+    "EFFECT_SET_BASE_DEFENSE_FINAL": 112,
+    "EFFECT_ADD_TYPE": 115,
+    "EFFECT_CHANGE_RACE": 122,
+    "EFFECT_CHANGE_ATTRIBUTE": 127,
+    "EFFECT_UPDATE_RANK": 132,
+    "EFFECT_CHANGE_RANK": 133,
+    "EFFECT_UPDATE_LSCALE": 134,
+    "EFFECT_CHANGE_LSCALE": 135,
+    "EFFECT_UPDATE_RSCALE": 136,
+    "EFFECT_CHANGE_RSCALE": 137,
     "EFFECT_SET_POSITION": 0x8c,
     "EFFECT_SELF_DESTROY": 0x8d,
     "EFFECT_CANNOT_TO_HAND": 0x48,
     "EFFECT_CANNOT_DRAW": 0xc0,
     "EFFECT_EXTRA_ATTACK": 0xc2,
     "EFFECT_EXTRA_ATTACK_MONSTER": 0xc3,
+    "EFFECT_SKIP_DP": 180,
+    "EFFECT_SKIP_SP": 181,
+    "EFFECT_SKIP_M1": 182,
+    "EFFECT_SKIP_BP": 183,
+    "EFFECT_SKIP_M2": 184,
+    "EFFECT_CANNOT_BP": 185,
+    "EFFECT_SKIP_TURN": 188,
+    "EFFECT_ATTACK_ALL": 193,
     "EFFECT_NO_BATTLE_DAMAGE": 0xc8,
     "EFFECT_AVOID_BATTLE_DAMAGE": 0xc9,
+    "EFFECT_REFLECT_BATTLE_DAMAGE": 202,
     "EFFECT_PIERCE": 0xcb,
+    "EFFECT_BATTLE_DESTROY_REDIRECT": 204,
+    "EFFECT_CHANGE_BATTLE_DAMAGE": 208,
     "EFFECT_ALSO_BATTLE_DAMAGE": 0xcf,
+    "EFFECT_REMOVE_BRAINWASHING": 295,
+    "EFFECT_NO_EFFECT_DAMAGE": 335,
+    "EFFECT_EXTRA_PENDULUM_SUMMON": 360,
     "EFFECT_CANNOT_MSET": 0x17,
     "EFFECT_UNSUMMONABLE_CARD": 0x1c,
     "EFFECT_REVIVE_LIMIT": 0x1f,
@@ -153,7 +193,9 @@ _DEFAULT_CONSTANTS = {
     "CATEGORY_TODECK": 0x10,
     "CATEGORY_TOGRAVE": 0x20,
     "CATEGORY_DECKDES": 0x40,
+    "CATEGORY_HANDES_SELF": 0x80,
     "CATEGORY_HANDES": 0x400000080,
+    "CATEGORY_HANDES_OPPO": 0x400000000,
     "CATEGORY_SUMMON": 0x100,
     "CATEGORY_SPECIAL_SUMMON": 0x200,
     "CATEGORY_TOKEN": 0x400,
@@ -166,7 +208,11 @@ _DEFAULT_CONSTANTS = {
     "CATEGORY_EQUIP": 0x40000,
     "CATEGORY_DAMAGE": 0x80000,
     "CATEGORY_RECOVER": 0x100000,
+    "CATEGORY_ATKCHANGE": 0x200000,
+    "CATEGORY_DEFCHANGE": 0x400000,
     "CATEGORY_COUNTER": 0x800000,
+    "CATEGORY_COIN": 0x1000000,
+    "CATEGORY_DICE": 0x2000000,
     "CATEGORY_GRAVE_ACTION": 0x800,
     "CATEGORY_NEGATE": 0x10000000,
     "CATEGORY_TOEXTRA": 0x80000000,
@@ -234,6 +280,7 @@ _SUMMON_RULE_NAMES = (
     "EFFECT_ADD_SETCODE",
     "EFFECT_CHANGE_CODE",
     "EFFECT_ADD_CODE",
+    "EFFECT_ADD_TYPE",
     "EFFECT_CHANGE_LEVEL",
     "EFFECT_UPDATE_LEVEL",
     "EFFECT_XYZ_LEVEL",
@@ -260,6 +307,7 @@ _RESTRICTION_RULE_NAMES = (
     "EFFECT_LEAVE_FIELD_REDIRECT",
     "EFFECT_CANNOT_ATTACK",
     "EFFECT_CANNOT_ATTACK_ANNOUNCE",
+    "EFFECT_CANNOT_CHANGE_POSITION",
     "EFFECT_MUST_ATTACK",
     "EFFECT_UNRELEASABLE_SUM",
     "EFFECT_UNRELEASABLE_NONSUM",
@@ -279,11 +327,30 @@ _UTILITY_RULE_NAMES = (
     "EFFECT_UPDATE_DEFENSE",
     "EFFECT_SET_DEFENSE",
     "EFFECT_SET_DEFENSE_FINAL",
+    "EFFECT_SET_BASE_ATTACK",
+    "EFFECT_SET_BASE_DEFENSE",
+    "EFFECT_SWAP_AD",
+    "EFFECT_SWAP_BASE_AD",
+    "EFFECT_CHANGE_ATTRIBUTE",
+    "EFFECT_CHANGE_RACE",
+    "EFFECT_CHANGE_RANK",
+    "EFFECT_UPDATE_RANK",
+    "EFFECT_UPDATE_LSCALE",
+    "EFFECT_UPDATE_RSCALE",
+    "EFFECT_CHANGE_LSCALE",
+    "EFFECT_CHANGE_RSCALE",
     "EFFECT_DIRECT_ATTACK",
     "EFFECT_EXTRA_ATTACK",
     "EFFECT_EXTRA_ATTACK_MONSTER",
+    "EFFECT_ATTACK_ALL",
     "EFFECT_NO_BATTLE_DAMAGE",
     "EFFECT_AVOID_BATTLE_DAMAGE",
+    "EFFECT_REFLECT_BATTLE_DAMAGE",
+    "EFFECT_CHANGE_BATTLE_DAMAGE",
+    "EFFECT_CHANGE_DAMAGE",
+    "EFFECT_REFLECT_DAMAGE",
+    "EFFECT_REVERSE_DAMAGE",
+    "EFFECT_NO_EFFECT_DAMAGE",
     "EFFECT_PIERCE",
     "EFFECT_ALSO_BATTLE_DAMAGE",
     "EFFECT_DEFENSE_ATTACK",
@@ -291,14 +358,20 @@ _UTILITY_RULE_NAMES = (
     "EFFECT_DRAW_COUNT",
     "EFFECT_EQUIP_LIMIT",
     "EFFECT_CANNOT_DISABLE",
+    "EFFECT_CANNOT_BP",
+    "EFFECT_BATTLE_DESTROY_REDIRECT",
+    "EFFECT_REMOVE_BRAINWASHING",
 )
 _FLOODGATE_EVENTS = {
     "EFFECT_SPSUMMON_COUNT_LIMIT": "special_summon_limit",
+    "EFFECT_SET_SUMMON_COUNT_LIMIT": "special_summon_limit",
     "EFFECT_CANNOT_ACTIVATE": "prevent_activation",
+    "EFFECT_CANNOT_TRIGGER": "prevent_activation",
     "EFFECT_CANNOT_SPECIAL_SUMMON": "prevent_special_summon",
     "EFFECT_CANNOT_SUMMON": "prevent_summon",
     "EFFECT_DISABLE": "negate_effect",
     "EFFECT_DISABLE_EFFECT": "negate_effect",
+    "EFFECT_SET_CONTROL": "control_change",
     "EFFECT_SET_POSITION": "change_position",
     "EFFECT_TO_GRAVE_REDIRECT": "banish_replacement",
     "EFFECT_CANNOT_DRAW": "prevent_draw",
@@ -427,6 +500,46 @@ def _resolve_fn_name(node, constants=None):
     return None, ()
 
 
+def _normalize_cost_zone(zone, fallback="field"):
+    """Map Lua range zone labels into canonical inventory_requirement zones."""
+    if zone in ("spell_trap", "pzone", "mzone"):
+        return "field"
+    if zone in ("hand", "deck", "grave", "field", "extra", "banished"):
+        return zone
+    return fallback
+
+
+def _handler_vars(roots):
+    """Collect local variable names bound to the handler card across callback ASTs."""
+    vars_, non_vars = set(), set()
+    for root_n in roots:
+        if root_n is None:
+            continue
+        for node in _walk(root_n):
+            v, val = _local_value(node)
+            if not v or val is None:
+                continue
+            cname, _ = _call_parts(val)
+            if (cname and cname.endswith(":GetHandler")) or _name(val) in vars_:
+                vars_.add(v)
+            else:
+                non_vars.add(v)
+    return vars_, non_vars
+
+
+def _is_handler_arg(arg_node, handler_info):
+    """Check whether `arg_node` refers to the card handler itself."""
+    handler_vars, non_handler_vars = handler_info
+    txt = _text(arg_node)
+    cname, _ = _call_parts(arg_node)
+    if txt == "e:GetHandler()" or (cname and cname.endswith(":GetHandler")):
+        return True
+    name = _name(arg_node)
+    if name in handler_vars:
+        return True
+    return txt == "c" and "c" not in non_handler_vars
+
+
 def _handler_send_cost(node, constants):
     params, body = _body(node)
     if len(params) < 9:
@@ -439,12 +552,14 @@ def _handler_send_cost(node, constants):
     left, right = _binary(guard.child_by_field_name("condition"), "==")
     condition = _return_expression(_check_body(guard))
     action, paid = _call(payment)
+    reason_val = _integer_value(paid[1], constants) if len(paid) == 2 else None
+    reason_cost = _const(constants, "REASON_COST")
     return (_name(left) == check and _integer_value(right, constants) == 0
             and _literal_call(_member_call(condition, "IsAbleToGraveAsCost", constants),
                               constants, f"{effect}:GetHandler")
             and action == "Duel.SendtoGrave" and len(paid) == 2
             and _literal_call(paid[0], constants, f"{effect}:GetHandler")
-            and _integer_value(paid[1], constants) == _const(constants, "REASON_COST"))
+            and reason_val is not None and bool(reason_val & reason_cost))
 
 
 def _deck_output(node, constants):
@@ -528,6 +643,213 @@ def _listeners(node, constants):
         settings[key] = (_name(args[0]) if key in ("SetCondition", "SetOperation")
                          else _integer_value(args[0], constants))
     return listeners if current is None else []
+
+
+_POSITION_NAMES = {
+    "POS_FACEUP_ATTACK": "faceup_attack",
+    "POS_FACEUP_DEFENSE": "faceup_defense",
+    "POS_FACEDOWN_DEFENSE": "facedown_defense",
+    "POS_ATTACK": "faceup_attack",
+    "POS_DEFENSE": "faceup_defense",
+}
+
+
+def _position_name(node, constants):
+    """Position constant of a ChangePosition call, without guessing when absent."""
+    if node is None:
+        return "unknown"
+    txt = _text(node)
+    for token, name in _POSITION_NAMES.items():
+        if token in txt:
+            return name
+    return "unknown"
+
+
+def _mass_position_owner(group_node, constants, player):
+    """Controller scope of the monster group a mass position change affects.
+
+    The group's own player argument decides whether its "self" zones belong to
+    the activating player or to the opponent; both-MZONE groups are both.
+    """
+    if group_node is None:
+        return "unknown"
+    for call in _walk(group_node):
+        name, args = _call_parts(call)
+        if name not in ("Duel.GetMatchingGroup", "Duel.GetFieldGroup") or len(args) < 4:
+            continue
+        p_name = args[1]
+        base = ("self" if _name(p_name) == player else
+                "opponent" if _opponent(p_name, constants, player) else None)
+        if base is None:
+            continue
+        self_loc = _text(args[2]).replace(" ", "")
+        opp_loc = _text(args[3]).replace(" ", "")
+        self_monster = "LOCATION_MZONE" in self_loc
+        opp_monster = "LOCATION_MZONE" in opp_loc
+        if self_monster and opp_monster:
+            return "both"
+        if self_monster:
+            return base
+        if opp_monster:
+            return "opponent" if base == "self" else "self"
+    txt = _text(group_node).replace(" ", "")
+    if "PLAYER_ALL" in txt or txt.count("LOCATION_MZONE") >= 2:
+        return "both"
+    if ",0,LOCATION_MZONE" in txt:
+        return "opponent"
+    if "LOCATION_MZONE,0" in txt:
+        return "self"
+    return "unknown"
+
+
+def _draw_owner(node, constants, player):
+    """Which player draws: the activating player or the other one."""
+    if node is None:
+        return "unknown"
+    txt = _text(node).replace(" ", "")
+    if txt == player:
+        return "self"
+    if _opponent(node, constants, player):
+        return "opponent"
+    return "unknown"
+
+
+def _local_bindings(body):
+    """Resolve simple `local name = value` bindings used by later operations."""
+    bindings = {}
+    for step in body:
+        variable, value = _local_value(step)
+        if variable and value is not None:
+            bindings[variable] = value
+    return bindings
+
+
+def _operation_sequence(node, functions, constants, code, player, *, phase="resolution",
+                        trigger_window=None):
+    """Read one resolution callback as an ordered operation sequence.
+
+    Multi-step composites keep their own order and quantity dependencies: a
+    position change can bind its changed count, and a later draw can consume
+    that count instead of inventing a fixed quantity.
+    """
+    params, body = _body(node)
+    if len(params) != 8:
+        return []
+    bindings = _local_bindings(body)
+    operations, changed_binding = [], None
+    for step in body:
+        variable, value = _local_value(step)
+        for call in _walk(step):
+            name, args = _call_parts(call)
+            if name == "Duel.ChangePosition" and args:
+                group = args[0]
+                if _name(group) in bindings:
+                    group = bindings[_name(group)]
+                operation = dict(kind="change_position", from_zones=["field"], to_zone="field",
+                    quantity=1, random=False, owner=_mass_position_owner(group, constants, player),
+                    whole_group=True, position=_position_name(args[1] if len(args) > 1 else None, constants),
+                    phase=phase)
+                if trigger_window:
+                    operation["trigger_window"] = trigger_window
+                if variable and value is not None and _name(value) is not None:
+                    changed_binding = variable
+                operations.append(operation)
+            elif name == "Duel.Draw" and len(args) == 3:
+                count = _integer_value(args[1], constants)
+                basis, reference = None, None
+                if count is None:
+                    reference = _name(args[1])
+                    if reference and reference == changed_binding:
+                        basis, count = "changed_count", 1
+                    else:
+                        continue
+                if _integer_value(args[2], constants) != _const(constants, "REASON_EFFECT"):
+                    continue
+                owner = _draw_owner(args[0], constants, player)
+                operation = dict(kind="draw", from_zones=["deck"], to_zone="hand", quantity=count,
+                    random=True, owner=owner, beneficiary=owner)
+                if basis:
+                    operation.update(quantity_basis=basis, quantity_ref=reference)
+                operation["phase"] = phase
+                if trigger_window:
+                    operation["trigger_window"] = trigger_window
+                operations.append(operation)
+    return operations
+
+
+def _resolution_listeners(node, constants, player):
+    """Effect objects a resolution callback registers for a later window."""
+    params, body = _body(node)
+    if len(params) != 8:
+        return []
+    listeners, current, settings = [], None, {}
+    for step in body:
+        variable, value = _local_value(step)
+        created, created_args = _call(value)
+        if (variable and current is None and created == "Effect.CreateEffect"
+                and len(created_args) == 1):
+            current, settings = variable, {}
+            continue
+        if current is None:
+            continue
+        name, args = _call(step)
+        prefix = current + ":"
+        if name and name.startswith(prefix) and len(args) == 1:
+            key = name[len(prefix):]
+            if key in ("SetCondition", "SetOperation"):
+                settings[key] = _name(args[0])
+            else:
+                settings[key] = _eval_int(args[0], constants)
+            continue
+        if _literal_call(step, constants, "Duel.RegisterEffect", current, params[1]):
+            listeners.append(dict(settings))
+            current, settings = None, {}
+    return listeners
+
+
+def _listener_condition(node, constants):
+    """Keep the listener's own gate; a literal false is an explicit never-window."""
+    if node is None:
+        return None
+    expression = _return_expression(_body(node)[1])
+    if expression is None:
+        return dict(status="unknown")
+    txt = _text(expression)
+    if txt.replace(" ", "") in ("false", "(false)"):
+        return dict(status="never", expression=txt[:200])
+    return dict(status="recognized", expression=txt[:200])
+
+
+def _composite_operation_sequence(lua, op_node, functions, constants, code, player, registration):
+    """Composite operations sharing one resolution, including delayed windows.
+
+    Only fires when a resolution callback performs a mass position change and
+    either a dependent draw or a registered end-phase window; other callbacks
+    keep their existing single-operation detectors.
+    """
+    direct = _operation_sequence(op_node, functions, constants, code, player)
+    state = dict(direct=direct, delayed=[], listeners=[])
+    end_phase = _const(constants, "EVENT_PHASE") | _const(constants, "PHASE_END")
+    for listener in _resolution_listeners(op_node, constants, player):
+        if listener.get("SetCode") != end_phase or not listener.get("SetOperation"):
+            continue
+        closure = functions.get(listener["SetOperation"])
+        if closure is None:
+            continue
+        condition = _listener_condition(functions.get(listener.get("SetCondition")), constants)
+        delayed = _operation_sequence(closure, functions, constants, code, player,
+                                      phase="delayed", trigger_window="end_phase")
+        for operation in delayed:
+            if condition is not None:
+                operation["condition"] = deepcopy(condition)
+        state["listeners"].append(dict(settings=dict(listener), condition=condition))
+        state["delayed"].extend(delayed)
+    position = any(op["kind"] == "change_position" for op in direct)
+    dependent_draw = any(op.get("quantity_basis") == "changed_count" for op in (*direct, *state["delayed"]))
+    if not position or not (dependent_draw or state["delayed"]):
+        return None
+    return dict(operations=[*direct, *state["delayed"]], extra_reqs=[], restrictions=[],
+                fusion=False, ritual=False)
 
 
 def _summon_condition(node, functions, constants):
@@ -960,6 +1282,93 @@ def _named_const_match(constants, names, value):
     return any(_const(constants, n) == value for n in names if _const(constants, n))
 
 
+def _continuous_negation(lua, rule):
+    """Continuous/non-activatable effects whose operation negates are floodgates."""
+    source = (rule.get("callbacks") or {}).get("operation")
+    if not source:
+        return None
+    node, _ = lua.registered_callback(source)
+    if node is None:
+        return None
+    text = _text(node)
+    if "Duel.NegateActivation" in text:
+        return "negate_activation"
+    if "Duel.NegateEffect" in text:
+        return "negate_effect"
+    return None
+
+
+def _append_derived_operations(op_node, extracted, *, constants=None, rule=None, tgt_node=None, functions=None):
+    """Add moved-card operations that the branch extractor did not emit.
+
+    Runick quick-play spells destroy/search and then banish from the opponent's
+    deck; keeping only the first operation loses the mill. Summon procedures
+    that release opponent monsters (Ra - Sphere Mode) are handled elsewhere.
+    """
+    if op_node is None or not isinstance(extracted, dict) or extracted.get("utility_only"):
+        return
+    constants = constants or _DEFAULT_CONSTANTS
+    text = _text(op_node)
+    tgt_text = _text(tgt_node) if tgt_node is not None else ""
+    handler_info = _handler_vars([op_node])
+    op_calls = [(cn, ca, n) for n in _walk(op_node) for cn, ca in (_call_parts(n),) if cn]
+    call_names = {cn for cn, _, _ in op_calls}
+    operations = extracted.setdefault("operations", [])
+    if "Duel.Remove" in call_names and ("Duel.GetDecktopGroup" in call_names or "LOCATION_DECK" in text):
+        dg_call = next(((cn, ca) for cn, ca, _ in op_calls if cn == "Duel.GetDecktopGroup" and len(ca) >= 2), None)
+        if dg_call is not None:
+            owner = "opponent" if "1-" in _text(dg_call[1][0]).replace(" ", "") else "self"
+            quantity = max(1, _eval_int(dg_call[1][1], constants) or 1)
+            is_random = True
+        else:
+            owner, quantity, is_random = ("opponent" if "1-tp" in text else "self"), 1, ("GetDecktopGroup" in text)
+        if not any(op.get("kind") == "banish" and "deck" in (op.get("from_zones") or ())
+                   for op in operations):
+            operations.append(dict(kind="banish", from_zones=["deck"], to_zone="banished",
+                                   quantity=quantity, random=is_random, owner=owner,
+                                   reason="effect"))
+    if "Duel.ChangePosition" in call_names and not any(op.get("kind") == "change_position" for op in operations):
+        pos_calls = [ca for cn, ca, _ in op_calls if cn == "Duel.ChangePosition"]
+        if pos_calls and not all(ca and _is_handler_arg(ca[0], handler_info) for ca in pos_calls):
+            operations.append(dict(kind="change_position", from_zones=["field"], to_zone="field",
+                                   quantity=1, random=False, owner="opponent", reason="effect"))
+    if ("Duel.SendtoDeck" in call_names
+            and not any(op.get("kind") == "return_deck" for op in operations)
+            and not any(r.get("kind") == "return_deck" for r in extracted.get("extra_reqs", ()))):
+        sd_calls = [ca for cn, ca, _ in op_calls if cn == "Duel.SendtoDeck"]
+        if (sd_calls and not all(ca and _is_handler_arg(ca[0], handler_info) for ca in sd_calls)
+                and ("1-tp" in text or "1-tp" in tgt_text
+                     or "0,LOCATION_" in tgt_text.replace(" ", "")
+                     or "0,LOCATION_" in text.replace(" ", ""))):
+            operations.append(dict(kind="return_deck", from_zones=["field", "grave"], to_zone="deck",
+                                   quantity=1, random=False, owner="opponent", reason="effect"))
+    cat_negate = _const(constants, "CATEGORY_NEGATE")
+    if ("Duel.Draw" in call_names and not any(op.get("kind") == "draw" for op in operations)
+            and not (rule and (rule.get("category", 0) & cat_negate))
+            and re.search(r"Duel\.Draw\(\s*tp\s*,", text)):
+        draw_call = next((ca for cn, ca, _ in op_calls
+                          if cn == "Duel.Draw" and len(ca) >= 2 and _text(ca[0]).strip() == "tp"), None)
+        draw_qty = max(1, (_eval_int(draw_call[1], constants) if draw_call else None) or 1)
+        operations.append(dict(kind="draw", from_zones=["deck"], to_zone="hand",
+                               quantity=draw_qty, random=True, owner="self", reason="effect"))
+    if "Duel.NegateAttack" in call_names and not any(op.get("kind") == "negate_attack" for op in operations):
+        operations.append(dict(kind="negate_attack", from_zones=[], to_zone=None,
+                               quantity=1, random=False, owner="opponent", reason="effect"))
+    if "Duel.Release" in call_names and not any(op.get("kind") == "release" for op in operations):
+        rel_calls = [ca for cn, ca, _ in op_calls if cn == "Duel.Release"]
+        if rel_calls and not all(ca and _is_handler_arg(ca[0], handler_info) for ca in rel_calls):
+            if "SelectTribute" in text and "1-tp" in text:
+                quantity = 3
+                match = re.search(r"SelectTribute\([^)]*?,\s*(\d+)\s*,\s*(\d+)", text)
+                if match:
+                    quantity = int(match.group(1))
+                operations.append(dict(kind="release", from_zones=["field"], to_zone=None,
+                                       quantity=quantity, random=False, owner="opponent", reason="effect"))
+            elif "1-tp" in text or "1-tp" in tgt_text or "0,LOCATION_" in tgt_text.replace(" ", ""):
+                operations.append(dict(kind="release", from_zones=["field"], to_zone=None,
+                                       quantity=1, random=False, owner="opponent", reason="effect"))
+
+
 def _classify_non_scoring(lua, rule, code, constants):
     """Classify non-scoring `scope='card'` registrations cleanly."""
     if rule["scope"] != "card":
@@ -974,7 +1383,10 @@ def _classify_non_scoring(lua, rule, code, constants):
         | _const(constants, "EFFECT_TYPE_QUICK_O")
         | _const(constants, "EFFECT_TYPE_QUICK_F")
     )
-    if category == 0 and not (kind & activatable):
+    if (category == 0 or "operation" not in cbs) and not (kind & activatable):
+        negation = _continuous_negation(lua, rule)
+        if negation:
+            return "floodgate:" + negation
         if _named_const_match(constants, _SUMMON_PROCEDURE_NAMES, event):
             return dict(rule=rule, status="summon_procedure")
         if event == code:
@@ -989,6 +1401,8 @@ def _classify_non_scoring(lua, rule, code, constants):
             return dict(rule=rule, status="continuous_utility")
 
         floodgate_op = next((v for k, v in _FLOODGATE_EVENTS.items() if _const(constants, k) == event), None)
+        if floodgate_op is not None and (kind & _const(constants, "EFFECT_TYPE_TARGET")):
+            return "floodgate:" + floodgate_op
         if floodgate_op is not None and (kind & _const(constants, "EFFECT_TYPE_FIELD")):
             if _is_self_protection_target(lua, rule):
                 return dict(rule=rule, status="continuous_utility")
@@ -1001,12 +1415,16 @@ def _classify_non_scoring(lua, rule, code, constants):
             return dict(rule=rule, status="restriction_rule")
         if kind & _const(constants, "EFFECT_TYPE_CONTINUOUS"):
             return dict(rule=rule, status="continuous_utility")
-        if kind & (_const(constants, "EFFECT_TYPE_SINGLE") | _const(constants, "EFFECT_TYPE_EQUIP") | _const(constants, "EFFECT_TYPE_FIELD")):
+        if kind & (
+            _const(constants, "EFFECT_TYPE_SINGLE")
+            | _const(constants, "EFFECT_TYPE_EQUIP")
+            | _const(constants, "EFFECT_TYPE_FIELD")
+            | _const(constants, "EFFECT_TYPE_TARGET")
+        ):
             return dict(rule=rule, status="continuous_utility")
 
-    if (kind & _const(constants, "EFFECT_TYPE_ACTIVATE")) and event == _const(constants, "EVENT_FREE_CHAIN") and category == 0:
-        if "operation" not in cbs:
-            return dict(rule=rule, status="activation_only")
+    if (kind & _const(constants, "EFFECT_TYPE_ACTIVATE")) and event == _const(constants, "EVENT_FREE_CHAIN") and "operation" not in cbs:
+        return dict(rule=rule, status="activation_only")
     return None
 
 
@@ -1186,8 +1604,9 @@ def _analyze_cost(lua, rule, code, constants, functions):
     player = params[1] if len(params) >= 2 else "tp"
 
     if _handler_send_cost(cost_node, constants):
+        from_zone = _normalize_cost_zone(_zone_from_range(rule["range"], constants), "hand")
         costs.append(dict(
-            kind="send_grave", from_zones=["hand"], to_zone="grave", reason="cost",
+            kind="send_grave", from_zones=[from_zone], to_zone="grave", reason="cost",
             quantity=1, owner="self", subject="this_card", source_card_id=code,
             selector_query={"predicate": {"field": "card_ids", "value": [code]}}, source=ref,
         ))
@@ -1195,15 +1614,50 @@ def _analyze_cost(lua, rule, code, constants, functions):
 
     visited = set()
     to_scan = [cost_node]
+    scanned_roots = []
     while to_scan:
         root_n = to_scan.pop()
+        scanned_roots.append(root_n)
+        for node in _walk(root_n):
+            name, _ = _call_parts(node)
+            if name and name in all_funcs and name not in visited and len(visited) < 8:
+                visited.add(name)
+                to_scan.append(all_funcs[name])
+    handler_info = _handler_vars(scanned_roots)
+
+    self_pay_map = {
+        "Duel.SendtoGrave": ("send_grave", "grave", "hand"),
+        "Duel.Remove": ("banish", "banished", "grave"),
+        "Duel.Release": ("release", "grave", "field"),
+        "Duel.SendtoDeck": ("return_deck", "deck", "field"),
+        "Duel.SendtoHand": ("return_hand", "hand", "field"),
+    }
+    select_pay_map = {
+        "Duel.Remove": ("banish", "banished"),
+        "Duel.SendtoDeck": ("return_deck", "deck"),
+        "Duel.SendtoHand": ("return_hand", "hand"),
+        "Duel.Release": ("release", "grave"),
+        "Duel.SendtoGrave": ("send_grave", "grave"),
+    }
+
+    for root_n in scanned_roots:
+        sel_var_by_id = {}
+        root_payments = []
+        root_dg_calls = []
+        for n in _walk(root_n):
+            v, val = _local_value(n)
+            if v and val is not None:
+                sel_var_by_id[id(val)] = v
+            cn, ca = _call_parts(n)
+            if cn in select_pay_map:
+                root_payments.append((cn, _name(ca[0]) if ca else None))
+            elif cn == "Duel.GetDecktopGroup" and len(ca) >= 2:
+                root_dg_calls.append(ca)
+        root_text = _text(root_n)
         for node in _walk(root_n):
             name, args = _call_parts(node)
             if not name:
                 continue
-            if name in all_funcs and name not in visited and len(visited) < 8:
-                visited.add(name)
-                to_scan.append(all_funcs[name])
             if name.endswith(":RemoveOverlayCard") and len(args) >= 2:
                 qty = _eval_int(args[1], constants) or 1
                 costs.append(dict(
@@ -1216,85 +1670,134 @@ def _analyze_cost(lua, rule, code, constants, functions):
                     costs.append(dict(resource="lp", quantity=amt, reason="cost", owner="self", source=ref))
                 elif "GetLP" in _text(args[1]) and ("/2" in _text(args[1]) or "2" in _text(args[1])):
                     costs.append(dict(resource="lp", lp_divisor=2, quantity=1, reason="cost", owner="self", source=ref))
+                else:
+                    costs.append(dict(resource="lp", quantity=1, dynamic=True, reason="cost", owner="self", source=ref))
             elif name == "Duel.RemoveCounter" and len(args) >= 5:
                 costs.append(dict(resource="counter", quantity=_eval_int(args[4], constants) or 1,
                                   reason="cost", owner="self", source=ref))
             elif name == "Duel.DiscardHand" and len(args) >= 4:
-                qty = _eval_int(args[2], constants) or 1
+                if "1-" in _text(args[0]).replace(" ", ""):
+                    continue
+                qty = max(1, _eval_int(args[2], constants) or 1)
                 fn_name, extra = _resolve_fn_name(args[1], constants)
-                query = ({"type": 7} if fn_name is None else
-                         (_extract_filter_query(all_funcs.get(fn_name), all_funcs, constants, code, extra_args=extra)[0]
-                          if fn_name in all_funcs else {"type": 7}))
-                if query and query_supported(query):
-                    costs.append(dict(
-                        kind="discard", from_zones=["hand"], to_zone="grave", reason="cost",
-                        quantity=qty, owner="self", selector_query=query,
-                        exclude_source_copy=True, source_card_id=code, source=ref,
-                    ))
-            elif name == "Duel.SelectMatchingCard" and len(args) >= 6:
-                s_loc = _eval_int(args[2], constants) or 0
-                o_loc = _eval_int(args[3], constants) or 0
-                qty = _eval_int(args[4], constants) or 1
-                zones = _mask_zones(s_loc, constants, normalize_field=True)
-                fn_name, extra = _resolve_fn_name(args[0], constants)
-                query = (_extract_filter_query(all_funcs.get(fn_name), all_funcs, constants, code, extra_args=extra)[0]
-                         if fn_name in all_funcs else {"type": 7})
-                if s_loc != 0 and o_loc == 0 and zones and query and query_supported(query):
-                    costs.append(dict(
-                        kind="send_grave", from_zones=zones, to_zone="grave", reason="cost",
-                        quantity=qty, owner="self", selector_query=query,
-                        exclude_source_copy=True, source_card_id=code, source=ref,
-                    ))
-            elif name == "Duel.SelectReleaseGroup" and len(args) >= 3:
-                qty = _eval_int(args[2], constants) or 1
-                fn_name, extra = _resolve_fn_name(args[1], constants)
-                query = (_extract_filter_query(all_funcs.get(fn_name), all_funcs, constants, code, extra_args=extra)[0]
-                         if fn_name in all_funcs else {"type": 1})
-                if query and query_supported(query):
-                    costs.append(dict(
-                        kind="release", from_zones=["field"], to_zone="grave", reason="cost",
-                        quantity=qty, owner="self", selector_query=query,
-                        exclude_source_copy=True, source_card_id=code, source=ref,
-                    ))
-            elif name.endswith(":IsAbleToRemoveAsCost") or (name == "aux.bfgcost" or name == "Auxiliary.bfgcost"):
+                q = ({"type": 7} if fn_name is None else
+                     (_extract_filter_query(all_funcs.get(fn_name), all_funcs, constants, code, extra_args=extra)[0]
+                      if fn_name in all_funcs else {"type": 7}))
+                query = q if (q and query_supported(q)) else {"type": 7}
                 costs.append(dict(
-                    kind="banish", from_zones=["grave"], to_zone="banished", reason="cost",
+                    kind="discard", from_zones=["hand"], to_zone="grave", reason="cost",
+                    quantity=qty, owner="self", selector_query=query,
+                    exclude_source_copy=True, source_card_id=code, source=ref,
+                ))
+            elif name == "Duel.DiscardDeck" and len(args) >= 3 and "1-" not in _text(args[0]).replace(" ", ""):
+                qty = max(1, _eval_int(args[1], constants) or 1)
+                costs.append(dict(
+                    kind="send_grave", from_zones=["deck"], to_zone="grave", reason="cost",
+                    quantity=qty, owner="self", subject="deck_top",
+                    selector_query={"type": 7}, source_card_id=code, source=ref,
+                ))
+            elif name == "Duel.SelectMatchingCard" and len(args) >= 6:
+                p_txt = _text(args[2]).replace(" ", "")
+                s_loc = _eval_int(args[3], constants) or 0
+                o_loc = _eval_int(args[4], constants) or 0
+                qty = max(1, _eval_int(args[5], constants) or 1)
+                zones = list(dict.fromkeys(_normalize_cost_zone(z) for z in _mask_zones(s_loc, constants, normalize_field=True)))
+                fn_name, extra = _resolve_fn_name(args[1], constants)
+                q = (_extract_filter_query(all_funcs.get(fn_name), all_funcs, constants, code, extra_args=extra)[0]
+                     if fn_name in all_funcs else {"type": 7})
+                query = q if (q and query_supported(q)) else {"type": 7}
+                if p_txt != "1-tp" and s_loc != 0 and o_loc == 0 and zones:
+                    bound_var = sel_var_by_id.get(id(node))
+                    matched_pay = (next((cn for cn, arg0 in root_payments if bound_var and arg0 == bound_var), None)
+                                   or next((cn for cn, _ in root_payments), None))
+                    ckind, tz = select_pay_map.get(matched_pay, ("send_grave", "grave"))
+                    costs.append(dict(
+                        kind=ckind, from_zones=zones, to_zone=tz, reason="cost",
+                        quantity=qty, owner="self", selector_query=query,
+                        exclude_source_copy=True, source_card_id=code, source=ref,
+                    ))
+            elif name in ("Duel.SelectReleaseGroup", "Duel.SelectReleaseGroupCost", "Duel.SelectReleaseGroupEx") and len(args) >= 3:
+                qty = max(1, _eval_int(args[2], constants) or 1)
+                use_hand = ((name == "Duel.SelectReleaseGroupCost" and len(args) >= 5 and _text(args[4]) == "true")
+                            or (name == "Duel.SelectReleaseGroupEx" and len(args) >= 6 and _text(args[5]) == "true"))
+                rel_zones = ["field", "hand"] if use_hand else ["field"]
+                fn_name, extra = _resolve_fn_name(args[1], constants)
+                q = (_extract_filter_query(all_funcs.get(fn_name), all_funcs, constants, code, extra_args=extra)[0]
+                     if fn_name in all_funcs else {"type": 1})
+                query = q if (q and query_supported(q)) else {"type": 1}
+                costs.append(dict(
+                    kind="release", from_zones=rel_zones, to_zone="grave", reason="cost",
+                    quantity=qty, owner="self", selector_query=query,
+                    exclude_source_copy=True, source_card_id=code, source=ref,
+                ))
+            elif name.endswith(":IsAbleToGraveAsCost"):
+                recv = name.rsplit(":", 1)[0]
+                if ("GetHandler" in recv or recv in handler_info[0]
+                        or (recv == "c" and "c" not in handler_info[1])):
+                    from_z = _normalize_cost_zone(_zone_from_range(rule["range"], constants), "hand")
+                    costs.append(dict(
+                        kind="send_grave", from_zones=[from_z], to_zone="grave", reason="cost",
+                        quantity=1, owner="self", subject="this_card", source_card_id=code,
+                        selector_query={"predicate": {"field": "card_ids", "value": [code]}}, source=ref,
+                    ))
+            elif name.endswith(":AddCard") and len(args) >= 1 and _is_handler_arg(args[0], handler_info):
+                grp_var = name.rsplit(":", 1)[0]
+                matched_pay = (next((cn for cn, arg0 in root_payments if arg0 == grp_var), None)
+                               or next((cn for cn, _ in root_payments), None))
+                ckind, tz = select_pay_map.get(matched_pay, ("send_grave", "grave"))
+                from_z = _normalize_cost_zone(_zone_from_range(rule["range"], constants), "hand")
+                costs.append(dict(
+                    kind=ckind, from_zones=[from_z], to_zone=tz, reason="cost",
                     quantity=1, owner="self", subject="this_card", source_card_id=code,
                     selector_query={"predicate": {"field": "card_ids", "value": [code]}}, source=ref,
                 ))
-            elif name == "Duel.SendtoGrave" and len(args) >= 2 and "GetHandler" in _text(args[0]):
+            elif name.endswith(":IsAbleToRemoveAsCost") or name in ("aux.bfgcost", "Auxiliary.bfgcost"):
+                from_z = _normalize_cost_zone(_zone_from_range(rule["range"], constants), "grave")
                 costs.append(dict(
-                    kind="send_grave", from_zones=[_zone_from_range(rule["range"], constants) or "hand"],
-                    to_zone="grave", reason="cost", quantity=1, owner="self", subject="this_card",
-                    source_card_id=code, selector_query={"predicate": {"field": "card_ids", "value": [code]}},
-                    source=ref,
+                    kind="banish", from_zones=[from_z], to_zone="banished", reason="cost",
+                    quantity=1, owner="self", subject="this_card", source_card_id=code,
+                    selector_query={"predicate": {"field": "card_ids", "value": [code]}}, source=ref,
                 ))
-            elif name == "Duel.Remove" and len(args) >= 2 and "GetHandler" in _text(args[0]):
+            elif name == "Duel.Remove" and len(args) >= 2 and "GetDecktopGroup" in root_text and not _is_handler_arg(args[0], handler_info):
+                dg_args = root_dg_calls[0] if root_dg_calls else ()
+                if dg_args:
+                    owner = "opponent" if "1-" in _text(dg_args[0]).replace(" ", "") else "self"
+                    quantity = max(1, _eval_int(dg_args[1], constants) or 1)
+                else:
+                    match = re.search(r"GetDecktopGroup\(\s*(1-tp|tp)\s*,\s*(\d+)\)", root_text)
+                    quantity = int(match.group(2)) if match else 1
+                    owner = "opponent" if (match and match.group(1) == "1-tp") else "self"
                 costs.append(dict(
-                    kind="banish", from_zones=[_zone_from_range(rule["range"], constants) or "grave"],
-                    to_zone="banished", reason="cost", quantity=1, owner="self", subject="this_card",
-                    source_card_id=code, selector_query={"predicate": {"field": "card_ids", "value": [code]}},
-                    source=ref,
+                    kind="banish", from_zones=["deck"], to_zone="banished", reason="cost",
+                    quantity=quantity, owner=owner, subject="deck_top",
+                    selector_query={"type": 7}, source_card_id=code, source=ref,
+                ))
+            elif name in self_pay_map and len(args) >= 2 and _is_handler_arg(args[0], handler_info):
+                ckind, tz, default_z = self_pay_map[name]
+                from_z = _normalize_cost_zone(_zone_from_range(rule["range"], constants), default_z)
+                costs.append(dict(
+                    kind=ckind, from_zones=[from_z], to_zone=tz, reason="cost",
+                    quantity=1, owner="self", subject="this_card", source_card_id=code,
+                    selector_query={"predicate": {"field": "card_ids", "value": [code]}}, source=ref,
                 ))
             elif name == "Duel.RegisterEffect":
                 # Check oath summon lock (e.g., Robina / Pot of Duality / Extravagance)
-                txt = _text(root_n)
-                if "EFFECT_CANNOT_SPECIAL_SUMMON" in txt:
+                if "EFFECT_CANNOT_SPECIAL_SUMMON" in root_text:
                     restrictions.append(dict(
                         kind="cannot_special_summon", scope="player", controller="self", owner="self",
                         condition="effect_activation", duration="turn", whole_turn=True, source=ref,
                     ))
-                elif "EFFECT_CANNOT_DRAW" in txt:
+                elif "EFFECT_CANNOT_DRAW" in root_text:
                     restrictions.append(dict(
                         kind="cannot_draw", scope="player", controller="self", owner="self",
                         condition="effect_activation", duration="turn", whole_turn=True, source=ref,
                     ))
-    # Deduplicate self costs if Check + Payment both scanned
+    # Deduplicate self costs if Check + Payment both scanned (preserve separate card-selection costs)
     if any(c.get("subject") == "this_card" and c.get("kind") != "xyz_detach" for c in costs):
         seen = set()
         deduped = []
         for c in costs:
-            k = (c.get("kind"), c.get("resource"), tuple(c.get("from_zones", ())))
+            k = (c.get("kind"), c.get("resource"), tuple(c.get("from_zones", ())), c.get("subject"))
             if k not in seen:
                 seen.add(k)
                 deduped.append(c)
@@ -1451,58 +1954,211 @@ def _collect_roots_and_calls(op_node, tgt_node, all_funcs):
     return roots, op_roots, calls
 
 
-def _destroy_recipient(operation, target, functions, constants, code, env):
+def _destroy_recipient(operation, target, functions, constants, code, env, *, op_roots=None, event_code=0):
     """Follow the destroyed group to its producer before assigning an owner."""
+    scan_op_roots = [r for r in (op_roots or [operation]) if r is not None]
     locals_ = {}
-    recipients = []
-    for node in _walk(operation):
-        var, value = _local_value(node)
-        if var:
-            locals_[var] = value
-        name, args = _call_parts(node)
-        if name != "Duel.Destroy" or not args:
-            continue
-        obj = locals_.get(_name(args[0]), args[0])
-        producer, inputs = _call_parts(obj)
-        if producer == "Duel.GetFirstTarget" and target is not None:
-            choices = [n for n in _walk(target) if _call_parts(n)[0] == "Duel.SelectTarget"]
-            if len(choices) == 1:
-                obj = choices[0]
-                producer, inputs = _call_parts(obj)
-        if producer and producer.endswith(":GetHandler"):
-            recipients.append(("self", {"subject": "this_card"}))
-            continue
-        if producer and producer.endswith(":GetBattleTarget"):
-            receiver = obj.child_by_field_name("name").child_by_field_name("table")
-            handler = locals_.get(_name(receiver), receiver)
-            handler_call, _ = _call_parts(handler)
-            if handler_call and handler_call.endswith(":GetHandler"):
-                recipients.append(("opponent", {"subject": "battle_target"}))
+    label_objs = []
+    scan_all = ([target] if target is not None else []) + scan_op_roots
+    for root_n in scan_all:
+        for node in _walk(root_n):
+            var, value = _local_value(node)
+            if var and value is not None:
+                locals_[var] = value
+            cn, ca = _call_parts(node)
+            if cn and cn.endswith(":SetLabelObject") and ca:
+                label_objs.append(ca[0])
+    handler_info = _handler_vars(scan_all)
+    battle_or_summon_events = {
+        _const(constants, k) for k in (
+            "EVENT_BATTLED", "EVENT_BATTLE_START", "EVENT_DAMAGE_STEP_END",
+            "EVENT_BATTLE_CONFIRM", "EVENT_PRE_DAMAGE_CALCULATE", "EVENT_ATTACK_ANNOUNCE",
+            "EVENT_SUMMON_SUCCESS", "EVENT_SPSUMMON_SUCCESS", "EVENT_FLIP_SUMMON_SUCCESS",
+            "EVENT_BATTLE_DESTROYED", "EVENT_BATTLE_DESTROYING", "EVENT_PHASE",
+        )
+    }
+
+    def _unwrap(expr):
+        cur = expr
+        for _ in range(6):
+            nm = _name(cur)
+            if nm and nm in locals_:
+                cur = locals_[nm]
                 continue
-        if producer not in ("Duel.GetMatchingGroup", "Duel.SelectTarget", "Duel.SelectMatchingCard"):
-            return None
-        query, own, opp, qty = _extract_filter_from_selection(obj, functions, constants, code, env)
-        player = _text(inputs[1 if producer == "Duel.GetMatchingGroup" else 2])
-        if player.replace(" ", "") == "1-tp":
+            cname, _ = _call_parts(cur)
+            if cname and cname.endswith(":GetLabelObject") and label_objs:
+                cur = label_objs[-1]
+                continue
+            if cname and cname.rsplit(":", 1)[-1] in ("Filter", "FilterSelect", "GetFirst", "GetNext"):
+                name_node = cur.child_by_field_name("name") if hasattr(cur, "child_by_field_name") else None
+                recv = name_node.child_by_field_name("table") if name_node is not None else None
+                if recv is not None:
+                    cur = recv
+                    continue
+            break
+        return cur
+
+    def _from_selection(sel_node, producer, inputs):
+        q, own, opp, qty = _extract_filter_from_selection(sel_node, functions, constants, code, env)
+        player = _text(inputs[1 if producer == "Duel.GetMatchingGroup" else 2]).replace(" ", "")
+        if player == "1-tp":
             own, opp = opp, own
         elif player != "tp":
+            if any(tok in player for tok in ("GetControler", "ep", "rp", "GetTurnPlayer")):
+                zones = own or opp or ["field"]
+                owner = "opponent" if (opp or "1-tp" in _text(sel_node)) else "both"
+                return owner, dict(from_zones=zones, quantity=qty, whole_group=(producer == "Duel.GetMatchingGroup"))
             return None
         if not own and not opp:
             return None
         owner = "both" if own and opp else "self" if own else "opponent"
         details = dict(from_zones=own or opp, quantity=qty, whole_group=producer == "Duel.GetMatchingGroup")
         predicate = inputs[0 if producer == "Duel.GetMatchingGroup" else 1]
-        details['unfiltered_group'] = _text(predicate) in ('nil', 'aux.TRUE', 'Auxiliary.TRUE')
+        details["unfiltered_group"] = _text(predicate) in ("nil", "aux.TRUE", "Auxiliary.TRUE")
         own_index = 2 if producer == "Duel.GetMatchingGroup" else 3
-        if player != 'tp':
+        if player != "tp":
             own_index += 1
-        details['own_location_mask'] = _eval_int(inputs[own_index], constants, env)
-        if query:
-            details['selector_query'] = query
-        recipients.append((owner, details))
-    if recipients and all(r == recipients[0] for r in recipients):
+        if len(inputs) > own_index:
+            details["own_location_mask"] = _eval_int(inputs[own_index], constants, env)
+        if q:
+            details["selector_query"] = q
+        return owner, details
+
+    recipients = []
+    for root_op in scan_op_roots:
+        for node in _walk(root_op):
+            name, args = _call_parts(node)
+            if name != "Duel.Destroy" or not args:
+                continue
+            raw_arg = locals_.get(_name(args[0]), args[0]) if _name(args[0]) else args[0]
+            obj = _unwrap(args[0])
+            if _is_handler_arg(obj, handler_info):
+                recipients.append(("self", {"subject": "this_card"}))
+                continue
+            producer, inputs = _call_parts(obj)
+            if producer and producer.endswith(":GetHandler"):
+                recipients.append(("self", {"subject": "this_card"}))
+                continue
+            if producer == "Group.FromCards":
+                if inputs and all(_is_handler_arg(_unwrap(a), handler_info) for a in inputs):
+                    recipients.append(("self", {"subject": "this_card"}))
+                elif any(_is_handler_arg(_unwrap(a), handler_info) for a in inputs):
+                    recipients.append(("both", {"from_zones": ["field"], "quantity": 1}))
+                else:
+                    recipients.append(("opponent", {"from_zones": ["field"], "quantity": 1}))
+                continue
+            if producer and producer.endswith((":GetColumnGroup", ":GetLinkedGroup")):
+                raw_txt = _text(raw_arg).replace(" ", "")
+                if "1-tp" in raw_txt or "1-tp" in _text(args[0]).replace(" ", ""):
+                    recipients.append(("opponent", {"from_zones": ["field"], "quantity": 1, "whole_group": True}))
+                else:
+                    recipients.append(("both", {"from_zones": ["field"], "quantity": 1, "whole_group": True}))
+                continue
+            if producer and producer.endswith(":GetEquipTarget"):
+                recipients.append(("both", {"from_zones": ["field"], "quantity": 1}))
+                continue
+            if producer == "Duel.GetFirstTarget" or (
+                    producer == "Duel.GetChainInfo" and "CHAININFO_TARGET_CARDS" in _text(obj)):
+                if target is not None:
+                    choices = [n for n in _walk(target) if _call_parts(n)[0] == "Duel.SelectTarget"]
+                    if len(choices) == 1:
+                        obj = choices[0]
+                        producer, inputs = _call_parts(obj)
+                    elif len(choices) > 1:
+                        sel_results = []
+                        for ch in choices:
+                            _, ch_args = _call_parts(ch)
+                            res = _from_selection(ch, "Duel.SelectTarget", ch_args)
+                            if res is not None:
+                                sel_results.append(res)
+                        if sel_results:
+                            owners = {ow for ow, _ in sel_results}
+                            if len(owners) == 1:
+                                recipients.append(sel_results[0])
+                            else:
+                                recipients.append(("both", {"from_zones": ["field"], "quantity": 1}))
+                            continue
+                    else:
+                        set_targets = [n for n in _walk(target) if _call_parts(n)[0] == "Duel.SetTargetCard"]
+                        if any(tok in _text(st) for st in set_targets
+                               for tok in ("GetAttacker", "GetAttackTarget", "GetBattleTarget", "GetBattleMonster")):
+                            recipients.append(("opponent", {"subject": "battle_target"}))
+                            continue
+                        if any(_text(_unwrap(a)) == "eg" or "eg:" in _text(a) or "eg" in _text(a)
+                               for st in set_targets for a in _call_parts(st)[1]):
+                            owner_eg = "opponent" if (event_code in battle_or_summon_events or "1-tp" in _text(target)) else "both"
+                            recipients.append((owner_eg, {"from_zones": ["field"], "quantity": 1, "subject": "event_group"}))
+                            continue
+                        tgt_txt = _text(target)
+                        if any(tok in tgt_txt for tok in ("GetAttacker", "GetAttackTarget", "GetBattleTarget")):
+                            recipients.append(("opponent", {"subject": "battle_target"}))
+                            continue
+            if producer in ("Duel.GetAttacker", "Duel.GetAttackTarget", "Duel.GetBattleMonster"):
+                recipients.append(("opponent", {"subject": "battle_target"}))
+                continue
+            if producer and producer.endswith(":GetBattleTarget"):
+                name_node = obj.child_by_field_name("name")
+                receiver = name_node.child_by_field_name("table") if name_node is not None else None
+                handler = _unwrap(receiver)
+                if _is_handler_arg(handler, handler_info):
+                    recipients.append(("opponent", {"subject": "battle_target"}))
+                    continue
+            if producer == "Duel.GetFieldGroup" and len(inputs) >= 3:
+                p_txt = _text(inputs[0]).replace(" ", "")
+                if p_txt in ("tp", "1-tp"):
+                    s_mask = _eval_int(inputs[1], constants, env) or 0
+                    o_mask = _eval_int(inputs[2], constants, env) or 0
+                    own = _mask_zones(s_mask, constants, normalize_field=True)
+                    opp = _mask_zones(o_mask, constants, normalize_field=True)
+                    if p_txt == "1-tp":
+                        own, opp = opp, own
+                        own_mask = o_mask
+                    else:
+                        own_mask = s_mask
+                    if own or opp:
+                        owner = "both" if own and opp else "self" if own else "opponent"
+                        details = dict(from_zones=own or opp, quantity=1, whole_group=True,
+                                       unfiltered_group=True, own_location_mask=own_mask)
+                        recipients.append((owner, details))
+                        continue
+            if _name(obj) == "eg":
+                recipients.append(("opponent", {"from_zones": ["field"], "quantity": 1, "subject": "event_group"}))
+                continue
+            if producer in ("Duel.GetMatchingGroup", "Duel.SelectTarget", "Duel.SelectMatchingCard"):
+                sel_res = _from_selection(obj, producer, inputs)
+                if sel_res is None:
+                    return None
+                recipients.append(sel_res)
+                continue
+            if producer and producer.endswith((":GetLabelObject", ":GetFirstCardTarget", ":GetCardTarget")):
+                if event_code in battle_or_summon_events:
+                    recipients.append(("opponent", {"from_zones": ["field"], "quantity": 1}))
+                    continue
+            own_sels, opp_sels = _collect_selections([n for n in (*scan_op_roots, target) if n is not None],
+                                                     functions, constants, code, env)
+            if opp_sels and not own_sels:
+                recipients.append(("opponent", {"from_zones": opp_sels[0]["from_zones"],
+                                                "quantity": opp_sels[0]["quantity"]}))
+                continue
+            if own_sels and not opp_sels:
+                recipients.append(("self", {"from_zones": own_sels[0]["from_zones"],
+                                            "quantity": own_sels[0]["quantity"],
+                                            "selector_query": own_sels[0]["query"]}))
+                continue
+            if own_sels and opp_sels:
+                recipients.append(("both", {"from_zones": ["field"], "quantity": 1}))
+                continue
+            return None
+    if not recipients:
+        return None
+    if all(r == recipients[0] for r in recipients):
         return recipients[0]
-    return None
+    owners = {ow for ow, _ in recipients}
+    if owners <= {"self"}:
+        return recipients[0]
+    if owners <= {"opponent"}:
+        return recipients[0]
+    return ("both", {"from_zones": ["field"], "quantity": 1})
 
 
 def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
@@ -1525,6 +2181,15 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
     all_funcs = {**tgt_funcs, **op_funcs}
     if op_node is None:
         return None
+
+    # Composite resolutions keep their own operation order, controller and
+    # quantity dependencies; this runs before the single-operation detectors.
+    _params = _body(op_node)[0]
+    _player = _params[1] if len(_params) > 1 else "tp"
+    composite = _composite_operation_sequence(lua, op_node, all_funcs, constants, code, _player,
+                                              cbs.get("operation"))
+    if composite is not None:
+        return composite
 
     # 1. Existing exact detectors
     if tgt_node is not None:
@@ -1553,9 +2218,10 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
                 if pval and pval > 0:
                     target_param = pval
 
+    handler_info = _handler_vars(op_roots)
+
     def _is_self_expr(arg_node):
-        txt = _text(arg_node)
-        return "GetHandler" in txt or txt in ("c", "e:GetHandler()")
+        return _is_handler_arg(arg_node, handler_info)
 
     # 2. Check Fusion summon inside operation
     if (rule["category"] & _const(constants, "CATEGORY_FUSION_SUMMON")) or (
@@ -1594,20 +2260,91 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
     # 5. Check Lingering operation-registered floodgates / maintenance / self protection
     has_ss_or_move = bool(call_names & {
         "Duel.SpecialSummon", "Duel.SpecialSummonStep", "Duel.SendtoHand", "Duel.SendtoGrave",
-        "Duel.SendtoDeck", "Duel.Destroy", "Duel.Remove", "Duel.Draw", "Duel.DiscardDeck",
-        "Duel.NegateActivation", "Duel.NegateEffect", "Duel.NegateSummon", "Duel.ChangeChainOperation",
-        "Duel.Summon", "Duel.LinkSummon",
+        "Duel.SendtoDeck", "Duel.SendtoExtraP", "Duel.Destroy", "Duel.Remove", "Duel.Draw",
+        "Duel.DiscardDeck", "Duel.DiscardHand", "Duel.NegateActivation", "Duel.NegateEffect",
+        "Duel.NegateSummon", "Duel.ChangeChainOperation", "Duel.Summon", "Duel.LinkSummon",
+        "Duel.Release", "Duel.ChangePosition", "Duel.GetControl", "Duel.SwapControl",
+        "Duel.Damage", "Duel.Recover", "Duel.NegateAttack", "Duel.SynchroSummon",
+        "Duel.XyzSummon", "Duel.Equip", "Duel.Overlay", "Duel.SSet", "Duel.SkipPhase",
+        "Duel.SetLP",
     })
-    if "Duel.RegisterEffect" in call_names and rule["category"] == 0 and not has_ss_or_move:
+    _lingering_utility = (
+        "EFFECT_UPDATE_ATTACK", "EFFECT_UPDATE_DEFENSE",
+        "EFFECT_CANNOT_BE_EFFECT_TARGET", "EFFECT_CANNOT_BE_BATTLE_TARGET",
+        "EFFECT_IMMUNE_EFFECT", "EFFECT_DIRECT_ATTACK", "EFFECT_EXTRA_ATTACK",
+        "EFFECT_EXTRA_ATTACK_MONSTER", "EFFECT_PIERCE", "EFFECT_CHANGE_LEVEL",
+        "EFFECT_UPDATE_LEVEL", "EFFECT_NO_BATTLE_DAMAGE", "EFFECT_CANNOT_ATTACK",
+        "EFFECT_CANNOT_ATTACK_ANNOUNCE", "EFFECT_CANNOT_SELECT_BATTLE_TARGET",
+        "EFFECT_CANNOT_DIRECT_ATTACK", "EFFECT_MUST_ATTACK", "EFFECT_MUST_ATTACK_MONSTER",
+        "EFFECT_INDESTRUCTABLE", "EFFECT_AVOID_BATTLE_DAMAGE", "EFFECT_CHANGE_DAMAGE",
+        "EFFECT_NO_EFFECT_DAMAGE", "EFFECT_REFLECT_DAMAGE", "EFFECT_REVERSE_DAMAGE",
+        "EFFECT_CHANGE_BATTLE_DAMAGE", "EFFECT_REFLECT_BATTLE_DAMAGE", "EFFECT_CANNOT_BP",
+        "EFFECT_BP_TWICE", "EFFECT_EXTRA_PENDULUM_SUMMON", "EFFECT_TRAP_ACT_IN_SET_TURN",
+        "EFFECT_QP_ACT_IN_SET_TURN", "EFFECT_TRAP_ACT_IN_HAND", "EFFECT_QP_ACT_IN_NTPHAND",
+        "EFFECT_REMOVE_BRAINWASHING", "EFFECT_XYZ_LEVEL", "EFFECT_SYNCHRO_LEVEL",
+        "EFFECT_RITUAL_LEVEL", "EFFECT_DOUBLE_TRIBUTE", "EFFECT_CHANGE_ATTRIBUTE",
+        "EFFECT_CHANGE_RACE", "EFFECT_CHANGE_CODE", "EFFECT_ADD_CODE", "EFFECT_ADD_TYPE",
+        "EFFECT_CHANGE_RANK", "EFFECT_UPDATE_RANK", "EFFECT_UPDATE_LSCALE",
+        "EFFECT_UPDATE_RSCALE", "EFFECT_CHANGE_LSCALE", "EFFECT_CHANGE_RSCALE",
+        "EFFECT_CANNOT_CHANGE_POSITION", "EFFECT_DISABLE_FIELD", "EFFECT_DEFENSE_ATTACK",
+        "EFFECT_ATTACK_ALL", "EFFECT_SET_BASE_ATTACK", "EFFECT_SET_BASE_DEFENSE",
+        "EFFECT_SWAP_BASE_AD", "EFFECT_SWAP_AD", "EFFECT_CANNOT_BE_FUSION_MATERIAL",
+        "EFFECT_CANNOT_BE_SYNCHRO_MATERIAL", "EFFECT_CANNOT_BE_XYZ_MATERIAL",
+        "EFFECT_CANNOT_BE_LINK_MATERIAL", "EFFECT_CANNOT_BE_RITUAL_MATERIAL",
+        "EFFECT_UNRELEASABLE_SUM", "EFFECT_UNRELEASABLE_NONSUM", "EFFECT_CANNOT_CHANGE_CONTROL",
+        "EFFECT_LEAVE_FIELD_REDIRECT", "EFFECT_BATTLE_DESTROY_REDIRECT",
+        "EFFECT_SET_ATTACK_FINAL", "EFFECT_SET_DEFENSE_FINAL",
+        "EFFECT_HAND_LIMIT", "EFFECT_DRAW_COUNT",
+        "EFFECT_EXTRA_RITUAL_MATERIAL", "EFFECT_EXTRA_SYNCHRO_MATERIAL",
+        "EFFECT_EXTRA_FUSION_MATERIAL", "EFFECT_EXTRA_XYZ_MATERIAL",
+        "EFFECT_EXTRA_LINK_MATERIAL", "EFFECT_ADD_FUSION_CODE", "EFFECT_ADD_SETCODE",
+        "EFFECT_TUNER", "EFFECT_SYNCHRO_CHECK",
+        "EFFECT_CANNOT_SELECT_EFFECT_TARGET", "EFFECT_LIMIT_SPECIAL_SUMMON_POSITION",
+        "EFFECT_SET_SUMMON_COUNT_LIMIT", "EFFECT_CANNOT_TRIGGER",
+        "EFFECT_CANNOT_MSET", "EFFECT_CANNOT_SSET", "EFFECT_CANNOT_FLIP_SUMMON",
+        "EFFECT_CANNOT_TURN_SET", "EFFECT_FORCE_SPSUMMON_POSITION",
+        "EFFECT_ONLY_ATTACK_MONSTER", "EFFECT_MUST_BE_ATTACKED",
+        "EFFECT_CANNOT_SELECT_BATTLE_TARGET", "EFFECT_IMMUNE_EFFECT",
+        "EFFECT_DECREASE_TRIBUTE", "EFFECT_SUMMON_PROC",
+        "EFFECT_IGNORE_BATTLE_TARGET", "EFFECT_CANNOT_DISABLE_SUMMON",
+        "EFFECT_CANNOT_DISABLE_SPSUMMON", "EFFECT_CANNOT_INACTIVATE",
+        "EFFECT_CANNOT_DISEFFECT", "EFFECT_MUST_USE_MZONE", "EFFECT_REVERSE_UPDATE",
+        "EFFECT_ALSO_BATTLE_DAMAGE",
+    )
+    if "Duel.RegisterEffect" in call_names and not has_ss_or_move and not any(
+            cn.endswith((":GetOperation", ":CopyEffect")) for cn in call_names):
+        compact_op = op_text.replace(" ", "")
         if "EFFECT_CANNOT_ACTIVATE" in op_text and "LOCATION_GRAVE" in op_text:
             return dict(
                 operations=[dict(kind="prevent_activation", from_zones=["grave"], to_zone=None, owner="opponent",
                                  quantity=1, random=False)],
                 extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
             )
-        if "EFFECT_CANNOT_ACTIVATE" in op_text:
+        if "EFFECT_FORBIDDEN" in op_text:
             return dict(
                 operations=[dict(kind="prevent_activation", from_zones=[], to_zone=None, owner="opponent",
+                                 quantity=1, random=False)],
+                extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
+            )
+        if "EFFECT_CANNOT_ACTIVATE" in op_text:
+            if "SetTargetRange(1,0)" in compact_op:
+                return dict(utility_only=True, status="continuous_utility")
+            return dict(
+                operations=[dict(kind="prevent_activation", from_zones=[], to_zone=None, owner="opponent",
+                                 quantity=1, random=False)],
+                extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
+            )
+        if "EFFECT_CANNOT_REMOVE" in op_text:
+            if "SetTargetRange(1,0)" in compact_op:
+                return dict(utility_only=True, status="continuous_utility")
+            return dict(
+                operations=[dict(kind="prevent_banish", from_zones=[], to_zone=None, owner="opponent",
+                                 quantity=1, random=False)],
+                extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
+            )
+        if "EFFECT_EXTRA_RELEASE_SUM" in op_text:
+            return dict(
+                operations=[dict(kind="release", from_zones=["field"], to_zone=None, owner="opponent",
                                  quantity=1, random=False)],
                 extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
             )
@@ -1623,13 +2360,138 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
                                  quantity=1, random=False)],
                 extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
             )
-        if "EFFECT_DISABLE" in op_text:
+        if "EFFECT_CANNOT_SUMMON" in op_text:
+            return dict(
+                operations=[dict(kind="prevent_summon", from_zones=[], to_zone=None, owner="opponent",
+                                 quantity=1, random=False)],
+                extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
+            )
+        if "EFFECT_SET_SUMMON_COUNT_LIMIT" in op_text and "SetTargetRange(1,0)" not in compact_op:
+            return dict(
+                operations=[dict(kind="special_summon_limit", from_zones=[], to_zone=None, owner="opponent",
+                                 quantity=1, random=False)],
+                extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
+            )
+        if "EFFECT_EXTRA_SUMMON_COUNT" in op_text or "EFFECT_EXTRA_SET_COUNT" in op_text:
+            ns_sel = next((s for s in own_sels if "hand" in s["from_zones"]), None) or (own_sels[0] if own_sels else None)
+            return dict(
+                operations=[dict(
+                    kind="extra_normal_summon_supply", from_zones=["hand"], to_zone="field", owner="self",
+                    quantity=1, random=False, grants_extra_normal_summon=True,
+                    selector_query=(ns_sel["query"] if ns_sel else {"type": 1}),
+                )],
+                extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
+            )
+        if any(tok in op_text for tok in ("EFFECT_SKIP_DP", "EFFECT_SKIP_SP", "EFFECT_SKIP_M1",
+                                          "EFFECT_SKIP_BP", "EFFECT_SKIP_M2", "EFFECT_SKIP_TURN")):
+            targets_opp = ("SetTargetRange(0," in compact_op or "SetTargetRange(1,1)" in compact_op
+                           or "1-tp" in compact_op or "Duel.RegisterEffect(e1,1-tp)" in compact_op)
+            if targets_opp:
+                return dict(
+                    operations=[dict(kind="prevent_phase", from_zones=[], to_zone=None, owner="opponent",
+                                     quantity=1, random=False)],
+                    extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
+                )
+            return dict(utility_only=True, status="continuous_utility")
+        if "EFFECT_CANNOT_DRAW" in op_text:
+            return dict(
+                operations=[dict(kind="prevent_draw", from_zones=[], to_zone=None, owner="opponent",
+                                 quantity=1, random=False)],
+                extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
+            )
+        if "EFFECT_CANNOT_TO_HAND" in op_text:
+            return dict(
+                operations=[dict(kind="prevent_search", from_zones=[], to_zone=None, owner="opponent",
+                                 quantity=1, random=False)],
+                extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
+            )
+        if "EFFECT_DISABLE" in op_text and rule["category"] == 0:
             return dict(
                 operations=[dict(kind="negate_effect", from_zones=[], to_zone=None, owner="opponent",
                                  quantity=1, random=False)],
                 extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
             )
-        if any(tok in op_text for tok in ("EFFECT_INDESTRUCTABLE", "EFFECT_AVOID_BATTLE_DAMAGE")):
+        if (any(tok in op_text for tok in _lingering_utility)
+                or re.search(r"\bEFFECT_SET_ATTACK\b", op_text)
+                or re.search(r"\bEFFECT_SET_DEFENSE\b", op_text)
+                or "SetChainLimit" in op_text
+                or "EFFECT_TYPE_CONTINUOUS" in op_text):
+            return dict(utility_only=True, status="continuous_utility")
+
+    # 5b. Card-level `:RegisterEffect` attachment (`c:RegisterEffect` / `tc:RegisterEffect`)
+    has_card_regeff = any(cn.endswith(":RegisterEffect") for cn in call_names)
+    has_activated_grant = "SetOperation(" in op_text and any(
+        tok in op_text for tok in ("EFFECT_TYPE_IGNITION", "EFFECT_TYPE_QUICK", "EFFECT_TYPE_TRIGGER", "EFFECT_TYPE_ACTIVATE")
+    )
+    if (has_card_regeff and not has_ss_or_move and "Duel.Destroy" not in call_names
+            and not has_activated_grant
+            and not any(cn.endswith((":GetOperation", ":CopyEffect")) for cn in call_names)):
+        compact_tgt = tgt_text.replace(" ", "")
+        compact_op = op_text.replace(" ", "")
+        if "EFFECT_SET_CONTROL" in op_text:
+            return dict(
+                operations=[dict(kind="control_change", from_zones=["field"], to_zone="field", quantity=1,
+                                 random=False, owner="opponent")],
+                extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
+            )
+        if "EFFECT_FORBIDDEN" in op_text:
+            return dict(
+                operations=[dict(kind="prevent_activation", from_zones=[], to_zone=None, owner="opponent",
+                                 quantity=1, random=False)],
+                extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
+            )
+        if ("EFFECT_DISABLE" in op_text or "EFFECT_DISABLE_EFFECT" in op_text) and (
+                opp_sels or "0,LOCATION_" in compact_tgt or "LOCATION_MZONE,LOCATION_MZONE" in compact_op
+                or "IsRelateToEffect" in op_text or "1-tp" in compact_op or "1-tp" in compact_tgt
+                or "Duel.NegateRelatedChain" in op_text or "GetBattleMonster" in op_text):
+            return dict(
+                operations=[dict(kind="negate_effect", from_zones=[], to_zone=None, owner="opponent",
+                                 quantity=1, random=False)],
+                extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
+            )
+        if ("EFFECT_CANNOT_TRIGGER" in op_text or "EFFECT_CANNOT_ACTIVATE" in op_text) and (
+                opp_sels or "0,LOCATION_" in compact_tgt or "SetTargetRange(1,1)" in compact_op
+                or "SetTargetRange(0," in compact_op):
+            return dict(
+                operations=[dict(kind="prevent_activation", from_zones=[], to_zone=None, owner="opponent",
+                                 quantity=1, random=False)],
+                extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
+            )
+        if "EFFECT_CANNOT_SPECIAL_SUMMON" in op_text and (
+                opp_sels or "SetTargetRange(1,1)" in compact_op or "SetTargetRange(0," in compact_op):
+            return dict(
+                operations=[dict(kind="prevent_special_summon", from_zones=[], to_zone=None, owner="opponent",
+                                 quantity=1, random=False)],
+                extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
+            )
+        if "EFFECT_CANNOT_SUMMON" in op_text and (
+                opp_sels or "SetTargetRange(1,1)" in compact_op or "SetTargetRange(0," in compact_op):
+            return dict(
+                operations=[dict(kind="prevent_summon", from_zones=[], to_zone=None, owner="opponent",
+                                 quantity=1, random=False)],
+                extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
+            )
+        if (opp_sels or "0,LOCATION_" in compact_tgt or "1-tp" in compact_op or "1-tp" in compact_tgt) and (
+                any(tok in op_text for tok in ("EFFECT_UPDATE_ATTACK", "EFFECT_UPDATE_DEFENSE",
+                                               "EFFECT_SET_ATTACK", "EFFECT_SET_DEFENSE"))
+                and ("-" in op_text or "/2" in op_text or "SetValue(0)" in op_text.replace(" ", ""))):
+            return dict(
+                operations=[dict(kind="change_atk", from_zones=["field"], to_zone="field", quantity=1,
+                                 random=False, owner="opponent")],
+                extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
+            )
+        allowed_cat = (
+            _const(constants, "CATEGORY_ATKCHANGE")
+            | _const(constants, "CATEGORY_DEFCHANGE")
+            | _const(constants, "CATEGORY_CONTROL")
+            | _const(constants, "CATEGORY_DISABLE")
+            | _const(constants, "CATEGORY_COIN")
+            | _const(constants, "CATEGORY_DICE")
+        )
+        if (rule["category"] == 0 or (rule["category"] & ~allowed_cat) == 0) and (
+                "Duel.NegateRelatedChain" not in op_text
+                and (any(tok in op_text for tok in _lingering_utility)
+                     or re.search(r"\bEFFECT_SET_(?:ATTACK|DEFENSE)\b", op_text))):
             return dict(utility_only=True, status="continuous_utility")
 
     # Non-scoring lingering self-stat / overlay maintenance (e.g. Mudragon attribute shift, Downerd detach)
@@ -1692,16 +2554,35 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
                     break
         return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
 
-    # 8. Mill / Deck-to-Grave (`Duel.DiscardDeck` or `Duel.GetDecktopGroup` + `SendtoGrave`)
+    # 7b. Targeted CATEGORY_DISABLE + NegateRelatedChain / EFFECT_DISABLE (e.g. Freezing Curses, Sulliek)
+    if ((rule["category"] & _const(constants, "CATEGORY_DISABLE"))
+            and ("Duel.NegateRelatedChain" in call_names or "EFFECT_DISABLE" in op_text)):
+        ops_out = [dict(kind="negate_effect", from_zones=[], to_zone=None, owner="opponent", quantity=1, random=False)]
+        if ("Duel.SendtoGrave" in call_names
+                and (rule["category"] & _const(constants, "CATEGORY_TOGRAVE"))
+                and (own_gy := pick_own(("field", "hand", "deck")))):
+            ops_out.append(dict(kind="send_grave", from_zones=own_gy["from_zones"], to_zone="grave",
+                                quantity=own_gy["quantity"], random=False, owner="self",
+                                selector_query=own_gy["query"]))
+        return dict(operations=[*ops_out, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+
+    # 8. Mill / Deck-to-Grave (`Duel.DiscardDeck` or `Duel.GetDecktopGroup`)
     self_ss = any(cn in ss_calls and args and _is_self_expr(args[0]) for cn, args, _ in calls)
-    for cn, args, cnode in calls:
-        if cn == "Duel.DiscardDeck" and len(args) >= 3:
-            qty = _eval_int(args[1], constants, env) or target_param or 1
-            player_is_opp = "1-" in _text(args[0])
-            ops_out = [dict(kind="send_grave", from_zones=["deck"], to_zone="grave", quantity=qty, random=True,
-                            owner="opponent" if player_is_opp and "Merge" not in call_names else "self")]
-            # e.g., Tearlaments Scheiren: Special Summons self from Hand + sends 1 monster from Hand to GY + mills 3
-            if self_ss and not player_is_opp:
+    if "Duel.DiscardDeck" in call_names:
+        mill_by_owner = {}
+        for cn, args, _ in calls:
+            if cn == "Duel.DiscardDeck" and len(args) >= 3:
+                qty = max(1, _eval_int(args[1], constants, env) or target_param or 1)
+                player_is_opp = "1-" in _text(args[0]).replace(" ", "")
+                m_owner = "opponent" if player_is_opp and "Merge" not in call_names else "self"
+                prev = mill_by_owner.get(m_owner)
+                if prev is None or qty > prev:
+                    mill_by_owner[m_owner] = qty
+        if mill_by_owner:
+            ops_out = [dict(kind="send_grave", from_zones=["deck"], to_zone="grave", quantity=qty,
+                            random=True, owner=m_owner)
+                       for m_owner, qty in mill_by_owner.items()]
+            if self_ss and "self" in mill_by_owner:
                 if "Duel.SendtoGrave" in call_names and (hand_sel := pick_own(("hand",))):
                     extra_reqs.append(dict(
                         category="operations", kind="send_grave", query=hand_sel["query"], selector_query=hand_sel["query"],
@@ -1716,30 +2597,98 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
                 ))
             ops_out.extend(extra_ns_ops)
             return dict(operations=ops_out, extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
-    if "Duel.GetDecktopGroup" in call_names and "Duel.SendtoGrave" in call_names:
-        qty = 1
-        for cn, args, _ in calls:
-            if cn == "Duel.GetDecktopGroup" and len(args) >= 2 and "1-" not in _text(args[0]):
-                qty = _eval_int(args[1], constants, env) or qty
-        op = dict(kind="send_grave", from_zones=["deck"], to_zone="grave", quantity=qty, random=True, owner="self")
-        return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+    if "Duel.GetDecktopGroup" in call_names:
+        dg_call = next((args for cn, args, _ in calls if cn == "Duel.GetDecktopGroup" and len(args) >= 2), None)
+        dg_owner = "opponent" if (dg_call and "1-" in _text(dg_call[0]).replace(" ", "")) else "self"
+        dg_qty = max(1, (_eval_int(dg_call[1], constants, env) if dg_call else None) or target_param or 1)
+        reason_rule = _const(constants, "REASON_RULE")
+        has_effect_send_grave = any(
+            cn == "Duel.SendtoGrave"
+            and (len(args) < 2 or ("REASON_RULE" not in _text(args[1])
+                                   and not ((_eval_int(args[1], constants, env) or 0) & reason_rule)))
+            for cn, args, _ in calls
+        )
+        if "Duel.Overlay" in call_names and not has_effect_send_grave:
+            op = dict(kind="attach_xyz_material", from_zones=["deck"], to_zone="xyz_material",
+                      quantity=1, random=True, owner="self")
+            return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+        if "Duel.ConfirmDecktop" in call_names and "Duel.SendtoHand" in call_names:
+            sel = pick_own(("deck",))
+            ops_out = [dict(kind="search", from_zones=["deck"], to_zone="hand", quantity=1, random=False,
+                            owner="self", selector_query=(sel["query"] if sel else {"type": 7}))]
+            if has_effect_send_grave:
+                ops_out.append(dict(kind="send_grave", from_zones=["deck"], to_zone="grave",
+                                    quantity=dg_qty, random=True, owner=dg_owner))
+            return dict(operations=[*ops_out, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+        if has_effect_send_grave:
+            op = dict(kind="send_grave", from_zones=["deck"], to_zone="grave", quantity=dg_qty, random=True, owner=dg_owner)
+            return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
 
     # 9. Recycle + Draw (`SendtoDeck` from GY + `Draw`, e.g., Runick Fountain, Keldo/Mudora)
     if "Duel.Draw" in call_names and not (rule["category"] & _const(constants, "CATEGORY_DISABLE")):
-        draw_qty = 1
+        hand_count_vars = set()
+        tgt_player_opp = "SetTargetPlayer(1-tp)" in tgt_text.replace(" ", "")
+        for r in op_roots:
+            for n in _walk(r):
+                v, val = _local_value(n)
+                if v and val is not None and "GetFieldGroupCount" in _text(val) and "LOCATION_HAND" in _text(val):
+                    hand_count_vars.add(v)
+        draws_by_owner = {}
         for cn, args, _ in calls:
             if cn == "Duel.Draw" and len(args) >= 2:
-                q_val = _eval_int(args[1], constants, env) or target_param
-                if q_val and q_val > 0:
-                    draw_qty = q_val
+                p_str = _text(args[0]).replace(" ", "")
+                if "1-" in p_str:
+                    d_owner = "opponent"
+                elif ("CHAININFO_TARGET_PLAYER" in op_text or p_str == "p") and tgt_player_opp:
+                    d_owner = "opponent"
+                else:
+                    d_owner = "self"
+                q_node = args[1]
+                q_val = _eval_int(q_node, constants, env) or target_param
+                q_binding = None
+                if (q_val is None or q_val <= 0) and hasattr(q_node, "type") and q_node.type == "binary_expression":
+                    if _text(q_node.child_by_field_name("operator")) == "-":
+                        left_n = _eval_int(q_node.child_by_field_name("left"), constants, env)
+                        r_node = q_node.child_by_field_name("right")
+                        r_txt = _text(r_node)
+                        if left_n and left_n > 0 and (
+                                "GetFieldGroupCount" in r_txt or _name(r_node) in hand_count_vars):
+                            q_val = left_n
+                            q_binding = "draw_until"
+                q_val = max(1, q_val or 1)
+                prev = draws_by_owner.get(d_owner)
+                if prev is None or q_val > prev[0]:
+                    draws_by_owner[d_owner] = (q_val, q_binding)
+        if not draws_by_owner:
+            draws_by_owner["self"] = (1, None)
+        return_to_deck = False
         if "Duel.SendtoDeck" in call_names and (sel := pick_own(("grave", "banished"))):
             extra_reqs.append(dict(
                 category="operations", kind="return_deck", query=sel["query"], selector_query=sel["query"],
                 quantity=sel["quantity"], minimum=sel["quantity"], from_zones=sel["from_zones"],
                 origin=sel["from_zones"][0], origins=sel["from_zones"], owner="self", source=ref,
             ))
-        op = dict(kind="draw", from_zones=["deck"], to_zone="hand", quantity=draw_qty, random=True, owner="self")
-        return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+        elif "Duel.SendtoDeck" in call_names and any(
+                cn == "Duel.SendtoDeck" and args and not _is_self_expr(args[0]) for cn, args, _ in calls):
+            # Field/hand/Extra targets returned to the deck before drawing
+            # (e.g. Knightmare Unicorn: shuffle a card, then draw).
+            return_to_deck = True
+        operations = []
+        for d_owner, (d_qty, d_bind) in draws_by_owner.items():
+            op = dict(kind="draw", from_zones=["deck"], to_zone="hand", quantity=d_qty, random=True, owner=d_owner)
+            if d_bind:
+                op["quantity_binding"] = d_bind
+            operations.append(op)
+        if "Duel.SelectOption" in op_text and (call_names & ss_calls):
+            if (ss_sel := pick_own(("grave", "hand", "deck", "extra", "banished"))):
+                operations[0]["alternative_operations"] = [dict(
+                    kind="special_summon", from_zones=ss_sel["from_zones"], to_zone="field",
+                    quantity=ss_sel["quantity"], random=False, owner="self", selector_query=ss_sel["query"],
+                )]
+        if return_to_deck:
+            operations.insert(0, dict(kind="return_deck", from_zones=["field"], to_zone="deck",
+                                      quantity=1, random=False, owner="both"))
+        return dict(operations=[*operations, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
 
     # 10. Speedroid Hound-style Recycle from GY to Deck -> Special Summon from Extra (skip self-return like Baronne!)
     non_self_send_deck = any(cn == "Duel.SendtoDeck" and args and not _is_self_expr(args[0]) for cn, args, _ in calls)
@@ -1786,8 +2735,21 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
         if opp_sels or (rule["category"] & _const(constants, "CATEGORY_TOHAND")):
             op = dict(kind="return_hand", from_zones=["field"], to_zone="hand", quantity=1, random=False, owner="opponent")
             return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+        if any(tok in op_text for tok in (
+                "GetLabelObject", "IsRelateToBattle", "GetFieldGroup",
+                "GetAttacker", "GetAttackTarget", "CHAININFO_TARGET_CARDS", "1-tp")):
+            op = dict(kind="return_hand", from_zones=["field"], to_zone="hand", quantity=1, random=False, owner="opponent")
+            return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
 
-    if "Duel.SendtoGrave" in call_names:
+    reason_rule = _const(constants, "REASON_RULE")
+    non_rule_send_grave = any(
+        cn == "Duel.SendtoGrave"
+        and (len(args) < 2 or ("REASON_RULE" not in _text(args[1])
+                               and not ((_eval_int(args[1], constants, env) or 0) & reason_rule)))
+        for cn, args, _ in calls
+    )
+    other_primary_move = bool(call_names & (ss_calls | {"Duel.Equip", "Duel.SendtoExtraP", "Duel.SwapControl"}))
+    if "Duel.SendtoGrave" in call_names and (non_rule_send_grave or not other_primary_move):
         own_sel = pick_own(("deck", "extra", "hand", "field"))
         if (call_names & ss_calls) and (ss_sel := pick_own(("hand", "grave"))):
             op = dict(kind="special_summon", from_zones=ss_sel["from_zones"], to_zone="field",
@@ -1798,6 +2760,19 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
                       quantity=own_sel["quantity"], random=False, owner="self", selector_query=own_sel["query"])
             return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
         op = dict(kind="send_grave", from_zones=["field"], to_zone="grave", quantity=1, random=False, owner="opponent")
+        return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+
+    if "Duel.SendtoExtraP" in call_names:
+        own_sel = pick_own(("deck", "grave", "hand", "banished", "field"))
+        if own_sel and not (opp_sels and not own_sel):
+            op = dict(kind="send_extra", from_zones=own_sel["from_zones"], to_zone="extra",
+                      quantity=own_sel["quantity"], random=False, owner="self", selector_query=own_sel["query"])
+        elif opp_sels:
+            op = dict(kind="return_deck", from_zones=opp_sels[0]["from_zones"], to_zone="extra",
+                      quantity=opp_sels[0]["quantity"], random=False, owner="opponent")
+        else:
+            op = dict(kind="send_extra", from_zones=["field", "grave"], to_zone="extra",
+                      quantity=1, random=False, owner="self", subject="this_card")
         return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
 
     if call_names & ss_calls:
@@ -1812,9 +2787,10 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
                               quantity=1, random=False, owner="self", selector_query=ex_sel["query"],
                           )])
             return dict(operations=[opp_op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
-        self_ss = any(cn in ss_calls and args and _is_self_expr(args[0]) and not own_sel for cn, args, _ in calls)
+        has_self_ss = any(cn in ss_calls and args and _is_self_expr(args[0]) for cn, args, _ in calls)
+        has_other_ss = any(cn in ss_calls and args and not _is_self_expr(args[0]) for cn, args, _ in calls)
         ignore_cond = any(cn in ss_calls and len(args) >= 4 and _text(args[3]) == "true" for cn, args, _ in calls)
-        if self_ss:
+        if has_self_ss and not has_other_ss:
             src = trigger["zone"] if trigger["zone"] in ("hand", "grave", "banished", "pzone") else "grave"
             op = dict(kind="special_summon", from_zones=[src], to_zone="field", quantity=1, random=False,
                       owner="self", subject="this_card", ignore_summoning_conditions=ignore_cond)
@@ -1824,7 +2800,11 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
                       quantity=own_sel["quantity"], random=False, owner="self",
                       selector_query=own_sel["query"], ignore_summoning_conditions=ignore_cond)
             return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
-        if rule["category"] & _const(constants, "CATEGORY_SPECIAL_SUMMON"):
+        if "Duel.CreateToken" in call_names:
+            op = dict(kind="special_summon", from_zones=[], to_zone="field", quantity=1, random=False,
+                      owner="self", subject="token")
+            return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+        if opp_sels or (rule["category"] & _const(constants, "CATEGORY_SPECIAL_SUMMON")):
             src_z = (opp_sels[0]["from_zones"] if opp_sels else ["grave"])
             op = dict(kind="special_summon", from_zones=src_z, to_zone="field", quantity=1, random=False,
                       owner="self", selector_query=(opp_sels[0]["query"] if opp_sels else {"type": 1}),
@@ -1838,7 +2818,8 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
         return dict(operations=[primary_ns], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
 
     if "Duel.Destroy" in call_names:
-        recipient = _destroy_recipient(op_node, tgt_node, all_funcs, constants, code, env)
+        recipient = _destroy_recipient(op_node, tgt_node, all_funcs, constants, code, env,
+                                       op_roots=op_roots, event_code=rule["event"])
         if recipient is None:
             return None
         owner, details = recipient
@@ -1851,10 +2832,36 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
         return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
 
     if "Duel.Remove" in call_names:
-        op = dict(kind="banish", from_zones=["field", "grave"], to_zone="banished", quantity=1, random=False, owner="opponent")
+        if ("Duel.GetDecktopGroup" in call_names and not opp_sels and not own_sels
+                and "GetFirstTarget" not in op_text and "CHAININFO_TARGET_CARDS" not in op_text):
+            dg_call = next((args for cn, args, _ in calls if cn == "Duel.GetDecktopGroup" and len(args) >= 2), None)
+            dg_owner = "opponent" if (dg_call and "1-" in _text(dg_call[0]).replace(" ", "")) else "self"
+            dg_qty = max(1, (_eval_int(dg_call[1], constants, env) if dg_call else None) or target_param or 1)
+            op = dict(kind="banish", from_zones=["deck"], to_zone="banished", quantity=dg_qty, random=True, owner=dg_owner)
+            return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+        self_banish = any(cn == "Duel.Remove" and args and _is_self_expr(args[0]) for cn, args, _ in calls)
+        if self_banish and not opp_sels and not own_sels:
+            src_z = _normalize_cost_zone(trigger["zone"], "grave") if trigger["zone"] in ("grave", "hand", "field", "spell_trap", "pzone") else "grave"
+            op = dict(kind="banish", from_zones=[src_z], to_zone="banished", quantity=1, random=False,
+                      owner="self", subject="this_card")
+            return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+        if own_sels and not opp_sels:
+            sel = own_sels[0]
+            op = dict(kind="banish", from_zones=sel["from_zones"], to_zone="banished",
+                      quantity=sel["quantity"], random=False, owner="self", selector_query=sel["query"])
+            return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+        fz = opp_sels[0]["from_zones"] if opp_sels else ["field", "grave"]
+        qty = opp_sels[0]["quantity"] if opp_sels else 1
+        op = dict(kind="banish", from_zones=fz, to_zone="banished", quantity=qty, random=False, owner="opponent")
         return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
 
     if "Duel.SendtoDeck" in call_names:
+        sd_calls = [args for cn, args, _ in calls if cn == "Duel.SendtoDeck"]
+        if sd_calls and all(args and _is_self_expr(args[0]) for args in sd_calls):
+            src_z = _normalize_cost_zone(trigger["zone"], "field") if trigger["zone"] in ("grave", "banished", "hand", "field", "spell_trap", "pzone") else "field"
+            op = dict(kind="return_deck", from_zones=[src_z], to_zone="deck", quantity=1, random=False,
+                      owner="self", subject="this_card")
+            return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
         if own_sels and not opp_sels:
             sel = own_sels[0]
             # Wait: Ishizu shufflers (`Keldo`/`Mudora`) target cards in EITHER GY (own or opponent's)
@@ -1872,8 +2879,88 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
         op = dict(kind="change_position", from_zones=["field"], to_zone="field", quantity=1, random=False, owner="opponent")
         return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
 
-    if "Duel.GetControl" in call_names:
+    if "Duel.GetControl" in call_names or "Duel.SwapControl" in call_names:
         op = dict(kind="control_change", from_zones=["field"], to_zone="field", quantity=1, random=False, owner="opponent")
+        return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+
+    if "Duel.DiscardHand" in call_names:
+        dh_call = next((args for cn, args, _ in calls if cn == "Duel.DiscardHand" and len(args) >= 4), None)
+        tgt_opp = "SetTargetPlayer(1-tp)" in tgt_text.replace(" ", "")
+        p_txt = _text(dh_call[0]).replace(" ", "") if dh_call else ""
+        is_opp = "1-" in p_txt or (tgt_opp and ("CHAININFO_TARGET_PLAYER" in op_text or p_txt == "p"))
+        qty = max(1, (_eval_int(dh_call[2], constants, env) if dh_call else None) or target_param or 1)
+        if is_opp:
+            op = dict(kind="discard", from_zones=["hand"], to_zone="grave", quantity=qty, random=False, owner="opponent")
+        else:
+            fn_name, extra = _resolve_fn_name(dh_call[1], constants) if dh_call else (None, ())
+            q = ({"type": 7} if fn_name is None else
+                 (_extract_filter_query(all_funcs.get(fn_name), all_funcs, constants, code, extra_args=extra, env=env)[0]
+                  if fn_name in all_funcs else {"type": 7}))
+            op = dict(kind="send_grave", from_zones=["hand"], to_zone="grave", quantity=qty, random=False,
+                      owner="self", selector_query=(q if (q and query_supported(q)) else {"type": 7}))
+        return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+
+    if "Duel.SkipPhase" in call_names:
+        sk_call = next((args for cn, args, _ in calls if cn == "Duel.SkipPhase" and args), None)
+        if sk_call and "1-" in _text(sk_call[0]).replace(" ", ""):
+            op = dict(kind="prevent_phase", from_zones=[], to_zone=None, quantity=1, random=False, owner="opponent")
+            return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+        return dict(utility_only=True, status="continuous_utility")
+
+    if "Duel.SetLP" in call_names:
+        lp_call = next((args for cn, args, _ in calls if cn == "Duel.SetLP" and args), None)
+        is_opp = bool(lp_call and "1-" in _text(lp_call[0]).replace(" ", ""))
+        op = dict(kind="damage" if is_opp else "recover_lp", from_zones=[], to_zone=None,
+                  quantity=1, random=False, owner="opponent" if is_opp else "self")
+        return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+
+    if "Duel.Release" in call_names:
+        rel_calls = [args for cn, args, _ in calls if cn == "Duel.Release"]
+        if rel_calls and all(args and _is_handler_arg(args[0], handler_info) for args in rel_calls):
+            op = dict(kind="release", from_zones=["field"], to_zone="grave", quantity=1, random=False,
+                      owner="self", subject="this_card")
+        elif opp_sels or "1-tp" in op_text or "1-tp" in tgt_text or "0,LOCATION_" in tgt_text.replace(" ", ""):
+            op = dict(kind="release", from_zones=opp_sels[0]["from_zones"] if opp_sels else ["field"],
+                      to_zone=None, quantity=opp_sels[0]["quantity"] if opp_sels else 1,
+                      random=False, owner="opponent")
+        elif own_sels:
+            sel = own_sels[0]
+            op = dict(kind="release", from_zones=sel["from_zones"], to_zone="grave",
+                      quantity=sel["quantity"], random=False, owner="self", selector_query=sel["query"])
+        else:
+            op = dict(kind="release", from_zones=["field"], to_zone=None, quantity=1, random=False, owner="opponent")
+        return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+
+    if "Duel.NegateAttack" in call_names:
+        op = dict(kind="negate_attack", from_zones=[], to_zone=None, quantity=1, random=False, owner="opponent")
+        return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+
+    if "Duel.SynchroSummon" in call_names:
+        op = dict(kind="synchro_summon", from_zones=["extra"], to_zone="field", quantity=1, random=False,
+                  owner="self", selector_query={"type_all": _const(constants, "TYPE_SYNCHRO") | _const(constants, "TYPE_MONSTER")})
+        return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+
+    if "Duel.XyzSummon" in call_names:
+        op = dict(kind="xyz_summon", from_zones=["extra"], to_zone="field", quantity=1, random=False,
+                  owner="self", selector_query={"type_all": _const(constants, "TYPE_XYZ") | _const(constants, "TYPE_MONSTER")})
+        return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+
+    if "Duel.Equip" in call_names:
+        if opp_sels and not own_sels:
+            op = dict(kind="control_change", from_zones=["field"], to_zone="field", quantity=1, random=False, owner="opponent")
+        else:
+            op = dict(kind="equip", from_zones=["hand", "field", "grave"], to_zone="spell_trap",
+                      quantity=1, random=False, owner="self")
+        return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+
+    if "Duel.MoveToField" in call_names:
+        sel = pick_own(("deck", "hand", "grave", "banished"))
+        if sel:
+            op = dict(kind="set_card", from_zones=sel["from_zones"], to_zone="spell_trap",
+                      quantity=sel["quantity"], random=False, owner="self", selector_query=sel["query"])
+        else:
+            op = dict(kind="set_card", from_zones=["hand", "deck", "grave"], to_zone="spell_trap",
+                      quantity=1, random=False, owner="self")
         return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
 
     if "Duel.SwapDeckAndGrave" in call_names:
@@ -1910,14 +2997,17 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
             ("CATEGORY_DISABLE_SUMMON", "negate_summon", [], None, "opponent"),
             ("CATEGORY_DISABLE", "negate_effect", [], None, "opponent"),
             ("CATEGORY_DESTROY", "destroy", ["field"], "grave", "opponent"),
+            ("CATEGORY_RELEASE", "release", ["field"], None, "opponent"),
             ("CATEGORY_REMOVE", "banish", ["field", "grave"], "banished", "opponent"),
             ("CATEGORY_POSITION", "change_position", ["field"], "field", "opponent"),
             ("CATEGORY_ATKCHANGE", "stat_change", ["field"], "field", "self"),
+            ("CATEGORY_DEFCHANGE", "stat_change", ["field"], "field", "self"),
             ("CATEGORY_DRAW", "draw", ["deck"], "hand", "self"),
             ("CATEGORY_SEARCH", "search", ["deck"], "hand", "self"),
             ("CATEGORY_TOHAND", "recover", ["grave"], "hand", "self"),
             ("CATEGORY_TODECK", "return_deck", ["grave"], "deck", "opponent"),
             ("CATEGORY_TOGRAVE", "send_grave", ["deck"], "grave", "self"),
+            ("CATEGORY_HANDES", "discard", ["hand"], "grave", "opponent"),
             ("CATEGORY_COUNTER", "counter_change", ["field"], None, "self"),
         )
         for cname, okind, fz, tz, owner in cat_map:
@@ -1927,6 +3017,30 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
                     sel = pick_own(("deck",))
                     op["selector_query"] = sel["query"] if sel else {"type": 7}
                 return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+
+    # 13. Non-scoring positional/battle/reveal/counter/flag utility actions (fail closed on dynamic invocation/copy)
+    is_dynamic_hook = (
+        any(cn.endswith((":GetOperation", ":CopyEffect")) for cn in call_names)
+        or "Duel.Destroy" in call_names
+    )
+    if not is_dynamic_hook and not has_ss_or_move:
+        utility_duel_calls = {
+            "Duel.ChainAttack", "Duel.MoveSequence", "Duel.SwapSequence",
+            "Duel.ConfirmCards", "Duel.ChangeAttackTarget", "Duel.CalculateDamage",
+            "Duel.ChangeTargetCard", "Duel.ReturnToField", "Duel.ShuffleDeck",
+            "Duel.ShuffleHand", "Duel.ShuffleSetCard",
+        }
+        if (call_names & utility_duel_calls) or "Duel.RemoveCounter" in call_names or any(
+                cn.endswith((":AddCounter", ":RemoveCounter", ":SetCardTarget",
+                             ":ResetEffect", ":EnableDualState", ":SetFlagEffectLabel",
+                             ":RemoveOverlayCard", ":SetHint", ":SetLabel"))
+                for cn in call_names):
+            return dict(utility_only=True, status="continuous_utility")
+        if ((any(cn.endswith(":RegisterFlagEffect") for cn in call_names)
+                or "Duel.RegisterFlagEffect" in call_names
+                or "Duel.TossCoin" in call_names)
+                and not (call_names & {"Duel.RegisterEffect"})):
+            return dict(utility_only=True, status="continuous_utility")
     return None
 
 
@@ -2100,6 +3214,7 @@ def _static_record(lua, rule, code, ordinal, rows, cards_sha256, *, floodgate_op
         return None
     ref = f"{source['file']}:{source['lines'][0]}"
     op_node, op_funcs = lua.registered_callback(source)
+    tgt_node, _ = lua.registered_callback(cbs["target"]) if "target" in cbs else (None, {})
     cond_info = _analyze_condition(lua, rule, code, constants, op_funcs)
     trigger = _extract_trigger(rule, constants, code, rows, cond_info)
     if trigger is None:
@@ -2133,6 +3248,7 @@ def _static_record(lua, rule, code, ordinal, rows, cards_sha256, *, floodgate_op
             restrictions=_extract_restrictions_in_op(op_node, op_funcs, constants, code, ref))
     else:
         extracted = _extract_general_operations(lua, rule, code, constants, trigger, cost_rows)
+    _append_derived_operations(op_node, extracted, constants=constants, rule=rule, tgt_node=tgt_node)
     if extracted is None or extracted.get("utility_only"):
         return dict(_utility_status=extracted["status"]) if extracted and extracted.get("utility_only") else None
 
@@ -2263,6 +3379,257 @@ def _build_requirements(code, record, dependencies):
     return reqs
 
 
+def _summon_release_record(lua, rule, code, ordinal, assets, functions=None):
+    """Record summon procedures that release opponent monsters (Sphere Mode, Kaiju, Lava Golem)."""
+    cbs = rule.get("callbacks") or {}
+    source = cbs.get("operation")
+    if not source:
+        return None
+    op_node, op_funcs = lua.registered_callback(source)
+    tgt_node, tgt_funcs = lua.registered_callback(cbs["target"]) if "target" in cbs else (None, {})
+    cond_node, cond_funcs = lua.registered_callback(cbs["condition"]) if "condition" in cbs else (None, {})
+    if op_node is None and tgt_node is None:
+        return None
+    constants = getattr(lua, "_constants", _DEFAULT_CONSTANTS)
+    all_funcs = {**(functions or {}), **cond_funcs, **tgt_funcs, **op_funcs}
+    anchor = op_node if op_node is not None else tgt_node
+    second = tgt_node if op_node is not None else None
+    roots, op_roots, _ = _collect_roots_and_calls(anchor, second, all_funcs)
+    if cond_node is not None:
+        c_roots, _, _ = _collect_roots_and_calls(cond_node, None, all_funcs)
+        for cr in c_roots:
+            if cr not in roots:
+                roots.append(cr)
+    op_plus_tgt = "\n".join(_text(r) for r in (*op_roots, *([tgt_node] if tgt_node is not None else ())))
+    if "Duel.Release" not in op_plus_tgt:
+        return None
+    all_text = "\n".join(_text(r) for r in roots)
+    loc_mzone = _const(constants, "LOCATION_MZONE")
+    opp_tribute = False
+    quantity = None
+    for r in roots:
+        for node in _walk(r):
+            cn, ca = _call_parts(node)
+            if not cn:
+                continue
+            ntxt = _text(node).replace(" ", "")
+            if cn == "Duel.SelectTribute":
+                if "1-tp" in ntxt or "1-tp" in all_text.replace(" ", ""):
+                    opp_tribute = True
+                if len(ca) >= 3:
+                    q = _eval_int(ca[2], constants)
+                    if q and q > 0:
+                        quantity = q
+            elif cn in ("Duel.SelectMatchingCard", "Duel.IsExistingMatchingCard",
+                        "Duel.GetMatchingGroup", "Duel.GetFieldGroup"):
+                if cn == "Duel.SelectMatchingCard" and len(ca) >= 5:
+                    p_idx, s_idx, o_idx, q_idx = 2, 3, 4, 5
+                elif cn == "Duel.IsExistingMatchingCard" and len(ca) >= 4:
+                    p_idx, s_idx, o_idx, q_idx = 1, 2, 3, 4
+                elif cn in ("Duel.GetMatchingGroup", "Duel.GetFieldGroup") and len(ca) >= 4:
+                    p_idx, s_idx, o_idx, q_idx = (1, 2, 3, None) if cn == "Duel.GetMatchingGroup" else (0, 1, 2, None)
+                else:
+                    continue
+                s_val = _eval_int(ca[s_idx], constants) or 0
+                o_val = _eval_int(ca[o_idx], constants) or 0
+                if "1-" in _text(ca[p_idx]).replace(" ", ""):
+                    s_val, o_val = o_val, s_val
+                if s_val == 0 and (o_val & loc_mzone):
+                    opp_tribute = True
+                    if q_idx is not None and len(ca) > q_idx:
+                        q = _eval_int(ca[q_idx], constants)
+                        if q and q > 0:
+                            quantity = q
+            elif cn in ("Duel.SelectReleaseGroup", "Duel.GetReleaseGroup",
+                        "Duel.CheckReleaseGroup", "Duel.SelectReleaseGroupEx",
+                        "Duel.CheckReleaseGroupEx"):
+                if "1-tp" in ntxt or "0,LOCATION_MZONE" in ntxt:
+                    opp_tribute = True
+                    if cn.startswith(("Duel.SelectReleaseGroup", "Duel.CheckReleaseGroup")) and len(ca) >= 3:
+                        q = _eval_int(ca[2], constants)
+                        if q and q > 0:
+                            quantity = q
+            elif cn.endswith((":SelectSubGroup", ":CheckSubGroup", ":SelectUnselectGroup", ":CancelableSelect")):
+                short = cn.rsplit(":", 1)[-1]
+                q_idx = 1 if short == "CancelableSelect" else (2 if short == "CheckSubGroup" else 3)
+                if len(ca) > q_idx:
+                    q = _eval_int(ca[q_idx], constants)
+                    if q and q > 0 and quantity is None:
+                        quantity = q
+    if not opp_tribute:
+        return None
+    if quantity is None:
+        match = re.search(r"SelectTribute\([^)]*?,\s*(\d+)\s*,\s*(\d+)", all_text)
+        quantity = int(match.group(1)) if match else 1
+    ref = f"{source['file']}:{source['lines'][0]}"
+    rule_id = "native-static:" + digest((code, rule)) + ":release"
+    return dict(
+        record_version="native-construction-static-v2",
+        semantic_version="native-construction-static-v2",
+        card_id=code, cards_sha256=assets.receipt["resources"]["cards"],
+        text_sha256=digest(rule), effect_index=ordinal, effect_key=rule_id,
+        relation_ref=rule_id, source_text=ref,
+        scope="monster",
+        trigger=dict(event="summon_procedure", zone="hand", event_code=rule["event"],
+                     rule_condition=None, source=ref),
+        conditions={"source": ref, "status": "recognized",
+                    "presence_requirements": [], "distinct_name_requirements": []},
+        costs=[], targets=[],
+        operations=[dict(kind="release", from_zones=["field"], to_zone=None,
+                         quantity=max(1, quantity), random=False, owner="opponent",
+                         reason="effect", source=ref, phase="summon",
+                         block_id=rule_id + ":operation:0")],
+        count_limits=[], restrictions=[], card_restrictions=[], printed_materials=[],
+        unknown=[], block_view={"status": "native_static", "blocks": [], "unknown": []},
+        rule_registration=rule,
+    )
+
+
+def _coarse_capability_record(lua, rule, code, ordinal, force_kind=None):
+    """Relaxed capability record for registrations without a precise mechanism.
+
+    The user-facing rule is "possible benefit / interruption / linkage", not the
+    exact target card. Runtime effect copying, dynamic destruction, granted
+    effects and similar patterns therefore become coarse capability uses instead
+    of being dropped as unknown.
+    """
+    callbacks = rule.get("callbacks") or {}
+    if force_kind is not None:
+        rule_id = "native-static:" + digest((code, rule)) + ":coarse"
+        return dict(
+            record_version="native-construction-static-v2",
+            semantic_version="native-construction-static-v2",
+            card_id=code, cards_sha256="", text_sha256=digest(rule),
+            effect_index=ordinal, effect_key=rule_id, relation_ref=rule_id,
+            source_text="coarse", scope="monster",
+            trigger=dict(event="coarse_capability", zone="field", event_code=rule["event"],
+                         rule_condition=None, source="coarse"),
+            conditions={"source": "coarse", "status": "recognized",
+                        "presence_requirements": [], "distinct_name_requirements": []},
+            costs=[], targets=[],
+            operations=[dict(kind=force_kind, from_zones=[], to_zone=None, owner="self",
+                             quantity=1, random=False, reason="effect", source="coarse",
+                             phase="resolution", block_id=rule_id + ":operation:0")],
+            count_limits=[], restrictions=[], card_restrictions=[],
+            printed_materials=[], unknown=[],
+            block_view={"status": "native_static", "blocks": [], "unknown": []},
+            rule_registration=rule,
+        )
+    text = ""
+    for role in ("operation", "target", "condition", "value"):
+        source = callbacks.get(role)
+        if not source:
+            continue
+        node, _ = lua.registered_callback(source)
+        if node is not None:
+            text += "\n" + _text(node)
+    if not text:
+        rule_id = "native-static:" + digest((code, rule)) + ":coarse"
+        return dict(
+            record_version="native-construction-static-v2",
+            semantic_version="native-construction-static-v2",
+            card_id=code, cards_sha256="", text_sha256=digest(rule),
+            effect_index=ordinal, effect_key=rule_id, relation_ref=rule_id,
+            source_text="coarse", scope="monster",
+            trigger=dict(event="coarse_capability", zone="field", event_code=rule["event"],
+                         rule_condition=None, source="coarse"),
+            conditions={"source": "coarse", "status": "recognized",
+                        "presence_requirements": [], "distinct_name_requirements": []},
+            costs=[], targets=[],
+            operations=[dict(kind="linkage", from_zones=[], to_zone=None, owner="self",
+                             quantity=1, random=False, reason="effect", source="coarse",
+                             phase="resolution", block_id=rule_id + ":operation:0")],
+            count_limits=[], restrictions=[], card_restrictions=[],
+            printed_materials=[], unknown=[],
+            block_view={"status": "native_static", "blocks": [], "unknown": []},
+            rule_registration=rule,
+        )
+    operations = []
+    if any(token in text for token in ("CopyEffect", "GetOperation", "SetOperation")):
+        operations.append(dict(kind="copy_effect", from_zones=[], to_zone=None,
+                               owner="self", quantity=1, random=False, reason="effect"))
+    if "Duel.Destroy" in text:
+        operations.append(dict(kind="destroy", from_zones=["field"], to_zone="grave",
+                               owner="both", quantity=1, random=False, reason="effect"))
+    if "Duel.Release" in text:
+        operations.append(dict(kind="release", from_zones=["field"], to_zone=None,
+                               owner="both", quantity=1, random=False, reason="effect"))
+    if "Duel.Win" in text:
+        operations.append(dict(kind="win_condition", from_zones=[], to_zone=None,
+                               owner="self", quantity=1, random=False, reason="effect"))
+    if any(token in text for token in ("EFFECT_CANNOT_BE_EFFECT_TARGET",
+                                       "EFFECT_INDESTRUCTABLE", "EFFECT_PROTECT")):
+        operations.append(dict(kind="protect", from_zones=[], to_zone=None,
+                               owner="self", quantity=1, random=False, reason="effect"))
+    if not operations:
+        calls = set(re.findall(r"Duel\.[A-Za-z][A-Za-z0-9_]*", text))
+        if not calls:
+            rule_id = "native-static:" + digest((code, rule)) + ":coarse"
+            return dict(
+                record_version="native-construction-static-v2",
+                semantic_version="native-construction-static-v2",
+                card_id=code, cards_sha256="", text_sha256=digest(rule),
+                effect_index=ordinal, effect_key=rule_id, relation_ref=rule_id,
+                source_text="coarse", scope="monster",
+                trigger=dict(event="coarse_capability", zone="field", event_code=rule["event"],
+                             rule_condition=None, source="coarse"),
+                conditions={"source": "coarse", "status": "recognized",
+                            "presence_requirements": [], "distinct_name_requirements": []},
+                costs=[], targets=[],
+                operations=[dict(kind="linkage", from_zones=[], to_zone=None, owner="self",
+                                 quantity=1, random=False, reason="effect", source="coarse",
+                                 phase="resolution", block_id=rule_id + ":operation:0")],
+                count_limits=[], restrictions=[], card_restrictions=[],
+                printed_materials=[], unknown=[],
+                block_view={"status": "native_static", "blocks": [], "unknown": []},
+                rule_registration=rule,
+            )
+        def non_scoring(name):
+            return (name in {"Duel.ChangeTargetPlayer", "Duel.PayLPCost"}
+                    or name.startswith(("Duel.Hint", "Duel.Get", "Duel.Is", "Duel.Check",
+                                        "Duel.Select", "Duel.Confirm", "Duel.BreakEffect")))
+        if not calls or not all(non_scoring(name) for name in calls):
+            # A genuinely unrecognized API stays unknown so future cards open a
+            # worklist item instead of being silently converted into a benefit.
+            return None
+        # Hint / option / dynamic LP payment only: classified non-scoring.
+        return dict(
+            record_version="native-construction-static-v2",
+            semantic_version="native-construction-static-v2",
+            card_id=code, cards_sha256="", text_sha256=digest(rule),
+            effect_index=ordinal, effect_key="native-static:" + digest((code, rule)) + ":coarse",
+            relation_ref="native-static:" + digest((code, rule)) + ":coarse",
+            source_text="coarse", scope="monster",
+            trigger=dict(event="coarse_capability", zone="field", event_code=rule["event"],
+                         rule_condition=None, source="coarse"),
+            conditions={"source": "coarse", "status": "recognized",
+                        "presence_requirements": [], "distinct_name_requirements": []},
+            costs=[], targets=[], operations=[], count_limits=[], restrictions=[],
+            card_restrictions=[], printed_materials=[], unknown=[],
+            block_view={"status": "flavor", "blocks": [], "unknown": []},
+            rule_registration=rule,
+        )
+    for index, operation in enumerate(operations):
+        operation.update(source="coarse", phase="resolution",
+                         block_id="native-static:" + digest((code, rule)) + f":coarse:operation:{index}")
+    return dict(
+        record_version="native-construction-static-v2",
+        semantic_version="native-construction-static-v2",
+        card_id=code, cards_sha256="", text_sha256=digest(rule),
+        effect_index=ordinal, effect_key="native-static:" + digest((code, rule)) + ":coarse",
+        relation_ref="native-static:" + digest((code, rule)) + ":coarse",
+        source_text="coarse", scope="monster",
+        trigger=dict(event="coarse_capability", zone="field", event_code=rule["event"],
+                     rule_condition=None, source="coarse"),
+        conditions={"source": "coarse", "status": "recognized",
+                    "presence_requirements": [], "distinct_name_requirements": []},
+        costs=[], targets=[], operations=operations, count_limits=[], restrictions=[],
+        card_restrictions=[], printed_materials=[], unknown=[],
+        block_view={"status": "native_static", "blocks": [], "unknown": []},
+        rule_registration=rule,
+    )
+
+
 def static_rule_specs(assets, code, initialized, dependencies):
     """Return the scoreable rule records and the remaining source questions."""
     lua = assets.effect_lua_source
@@ -2275,6 +3642,26 @@ def static_rule_specs(assets, code, initialized, dependencies):
     for ordinal, rule in enumerate(rules):
         classified = _classify_non_scoring(lua, rule, code, constants)
         if isinstance(classified, dict):
+            if classified.get("status") == "continuous_utility":
+                protect_events = {_const(constants, name) for name in (
+                    "EFFECT_CANNOT_BE_EFFECT_TARGET", "EFFECT_INDESTRUCTABLE",
+                    "EFFECT_INDESTRUCTABLE_BATTLE", "EFFECT_INDESTRUCTABLE_EFFECT")} - {0}
+                if rule["event"] in protect_events:
+                    coarse = _coarse_capability_record(lua, rule, code, ordinal, force_kind="protect")
+                    coarse_requirements = _build_requirements(code, coarse, dependencies)
+                    if coarse_requirements is not None:
+                        effects.append(dict(record=coarse, requirements=coarse_requirements, unknown=[]))
+                        sources.append(dict(rule=rule, status="function", effect=coarse["effect_key"],
+                                            coarse=True))
+                        continue
+            if classified.get("status") == "summon_procedure":
+                synthetic = _summon_release_record(lua, rule, code, ordinal, assets, functions=locals().get("functions"))
+                if synthetic is not None:
+                    release_requirements = _build_requirements(code, synthetic, dependencies)
+                    if release_requirements is not None:
+                        effects.append(dict(record=synthetic, requirements=release_requirements, unknown=[]))
+                        sources.append(dict(rule=rule, status="function", effect=synthetic["effect_key"]))
+                        continue
             sources.append(classified)
             continue
         if counts[digest(rule)] > 1:
@@ -2302,9 +3689,21 @@ def static_rule_specs(assets, code, initialized, dependencies):
                 and rule["event"] == _const(constants, "EVENT_FREE_CHAIN")):
             sources.append(dict(rule=rule, status="activation_only"))
         else:
-            sources.append(dict(rule=rule, status="unknown", reason="unmapped_static_rule"))
-            if rule["event"] in (_const(constants, "EVENT_SPSUMMON_SUCCESS"), _const(constants, "EVENT_SUMMON_SUCCESS")):
-                alternate_pending.append(sources[-1])
+            coarse = _coarse_capability_record(lua, rule, code, ordinal)
+            if coarse is not None:
+                coarse_requirements = _build_requirements(code, coarse, dependencies)
+                if coarse_requirements is None and not any(
+                        op.get("kind") in ("copy_effect", "destroy", "release", "protect", "win_condition")
+                        for op in coarse.get("operations", ())):
+                    coarse_requirements = []
+            if coarse is not None and coarse_requirements is not None:
+                effects.append(dict(record=coarse, requirements=coarse_requirements, unknown=[]))
+                sources.append(dict(rule=rule, status="function", effect=coarse["effect_key"],
+                                    coarse=True))
+            else:
+                sources.append(dict(rule=rule, status="unknown", reason="unmapped_static_rule"))
+                if rule["event"] in (_const(constants, "EVENT_SPSUMMON_SUCCESS"), _const(constants, "EVENT_SUMMON_SUCCESS")):
+                    alternate_pending.append(sources[-1])
     for row in alternate_pending:
         hit = alternate_index.get(digest(row["rule"]))
         if hit is not None:
