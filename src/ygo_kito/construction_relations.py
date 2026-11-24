@@ -1188,7 +1188,7 @@ def _cursor_value(value):
     if is_dataclass(value):
         value = asdict(value)
     if isinstance(value, dict):
-        return [[_cursor_value(k), _cursor_value(v)] for k, v in sorted(value.items(), key=lambda p: repr(p[0]))]
+        return [[_cursor_value(k), _cursor_value(v)] for k, v in value.items()]
     if isinstance(value, (list, tuple)):
         return [_cursor_value(v) for v in value]
     return value

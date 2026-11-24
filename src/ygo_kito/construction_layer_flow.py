@@ -846,6 +846,68 @@ def _wire_native_summon_dag_and_gates(available, records, extra_ids, dependencie
 
     placed_scale_effects = []
     ess_count = Counter()
+    extra_ns_sources = []
+    for src in sorted(set(available.main + available.extra) & records.keys()):
+        for ri, record in enumerate(records[src]):
+            if record.get("block_view", {}).get("status") != "native_static":
+                continue
+            trig = record.get("trigger", {})
+            for oi_all, op_item in enumerate(record.get("operations", ())):
+                variants = [(0, op_item), *((1 + ai, alt) for ai, alt in enumerate(op_item.get("alternative_operations", ())))]
+                for v_idx, vop in variants:
+                    if not (vop.get("kind") == "extra_normal_summon_supply"
+                            or vop.get("grants_extra_normal_summon")):
+                        continue
+                    q = vop.get("selector_query") or {"type": 1}
+                    if not query_supported(q):
+                        continue
+                    src_fid = backing_fact_id(src, ri, oi_all)
+                    if src_fid is None:
+                        continue
+                    src_out = (Resource("effect_ready", attributes=(src_fid,))
+                               if src_fid in effect_ready_facts
+                               else Resource("functional_operation", attributes=(src_fid,)))
+                    extra_ns_sources.append(dict(src=src, ri=ri, oi=oi_all, v=v_idx, q=q,
+                                                 out=src_out, trig=trig.get("event")))
+    extra_ns_pool_key = "dag:pool:extra_normal_summon:any"
+    if extra_ns_sources:
+        rel_pools.setdefault(extra_ns_pool_key, ResourcePool(
+            extra_ns_pool_key, "rule: each granting effect supplies one additional Normal Summon",
+            capacity=len(extra_ns_sources)))
+    merged_extra_ns = {}
+    for defn in extra_ns_sources:
+        for m in sorted(main_set):
+            rule = monster_rules.get(m, {})
+            row = dependencies.rows.get(m, {})
+            if not is_normal_summonable(row, rule):
+                continue
+            if (m == defn["src"] and counts["main", m] < 2
+                    and defn["trig"] in ("normal_summon", "normal_or_special_summon",
+                                         "special_summon", "ignition")):
+                continue
+            if not matches(row, defn["q"]):
+                continue
+            lv = rule.get("level") or (row.get("level", 0) & 255) or 1
+            tribs = 0 if lv <= 4 else (1 if lv <= 6 else 2)
+            if tribs and not tribute_summoners:
+                continue
+            merged_extra_ns.setdefault((m, tribs), []).append(defn)
+    for (m, tribs), defs in sorted(merged_extra_ns.items()):
+        for slot in range(slot_cap[m]):
+            efid = f"dag:ext_ns:{m}:{slot}"
+            source_group = InputGroup(
+                "any", tuple(Need(f"{efid}:src:{i}", d["out"], mode="presence")
+                             for i, d in enumerate(defs)))
+            needs = [source_group]
+            if tribs:
+                needs.append(Need(f"{efid}:tr", Resource("tribute_body"),
+                                  quantity=tribs, mode="consume"))
+            add_dag(efid, efid,
+                    Resource("field_entry", attributes=(f"card:{m}", f"slot:{slot}",
+                                                        "summon:normal", "proper:yes", "pre_scale:yes")),
+                    "extra_normal_summon", m, "main",
+                    inputs=InputGroup("all", tuple(needs)),
+                    claims=(Claim(phys_pool("main", m), 1), Claim(extra_ns_pool_key, 1)))
     for src in sorted(set(available.main + available.extra) & records.keys()):
         for ri, record in enumerate(records[src]):
             if record.get("block_view", {}).get("status") != "native_static":
@@ -860,33 +922,8 @@ def _wire_native_summon_dag_and_gates(available, records, extra_ids, dependencie
                         continue
                     src_out = Resource("effect_ready", attributes=(src_fid,)) if src_fid in effect_ready_facts else Resource("functional_operation", attributes=(src_fid,))
                     if kind == "extra_normal_summon_supply" or vop.get("grants_extra_normal_summon"):
-                        q = vop.get("selector_query") or {"type": 1}
-                        if not query_supported(q):
-                            continue
-                        epool = extra_ns_pool(src, ri)
-                        for m in sorted(main_set):
-                            rule = monster_rules.get(m, {})
-                            row = dependencies.rows.get(m, {})
-                            if not is_normal_summonable(row, rule):
-                                continue
-                            if m == src and counts["main", m] < 2 and trig.get("event") in ("normal_summon", "normal_or_special_summon", "special_summon", "ignition"):
-                                continue
-                            if not matches(row, q):
-                                continue
-                            lv = rule.get("level") or (row.get("level", 0) & 255) or 1
-                            tribs = 0 if lv <= 4 else (1 if lv <= 6 else 2)
-                            if tribs and not tribute_summoners:
-                                continue
-                            for slot in range(slot_cap[m]):
-                                efid = f"dag:ext_ns:{src}:{ri}:{oi_all}:{v_idx}:{m}:{slot}"
-                                needs = [Need(f"{efid}:src", src_out, mode="presence")]
-                                if tribs:
-                                    needs.append(Need(f"{efid}:tr", Resource("tribute_body"), quantity=tribs, mode="consume"))
-                                add_dag(efid, efid,
-                                        Resource("field_entry", attributes=(f"card:{m}", f"slot:{slot}", "summon:normal", "proper:yes", "pre_scale:yes")),
-                                        "extra_normal_summon", m, "main",
-                                        inputs=InputGroup("all", tuple(needs)),
-                                        claims=(Claim(phys_pool("main", m), 1), Claim(epool, 1)))
+                        # Emitted once per (target, slot) in the merged pre-pass.
+                        continue
                     elif kind == "special_summon" and vop.get("owner", "self") == "self" and not vop.get("random"):
                         from_zones = set(vop.get("from_zones", ()))
                         ignore_cond = bool(vop.get("ignore_summoning_conditions"))
