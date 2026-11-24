@@ -3545,7 +3545,7 @@ def _coarse_capability_record(lua, rule, code, ordinal, force_kind=None):
             rule_registration=rule,
         )
     operations = []
-    if any(token in text for token in ("CopyEffect", "GetOperation", "SetOperation")):
+    if any(token in text for token in (":CopyEffect(", ":GetOperation(", ":SetOperation(")):
         operations.append(dict(kind="copy_effect", from_zones=[], to_zone=None,
                                owner="self", quantity=1, random=False, reason="effect"))
     if "Duel.Destroy" in text:
@@ -3557,6 +3557,10 @@ def _coarse_capability_record(lua, rule, code, ordinal, force_kind=None):
     if "Duel.Win" in text:
         operations.append(dict(kind="win_condition", from_zones=[], to_zone=None,
                                owner="self", quantity=1, random=False, reason="effect"))
+    if ("EFFECT_DISABLE" in text or "EFFECT_DISABLE_EFFECT" in text) and not any(
+            op.get("kind") == "negate_effect" for op in operations):
+        operations.append(dict(kind="negate_effect", from_zones=["field"], to_zone=None,
+                               owner="opponent", quantity=1, random=False, reason="effect"))
     if any(token in text for token in ("EFFECT_CANNOT_BE_EFFECT_TARGET",
                                        "EFFECT_INDESTRUCTABLE", "EFFECT_PROTECT")):
         operations.append(dict(kind="protect", from_zones=[], to_zone=None,
@@ -3671,6 +3675,18 @@ def static_rule_specs(assets, code, initialized, dependencies):
         record = _static_record(lua, rule, code, ordinal, assets.rows, assets.receipt["resources"]["cards"],
                                 floodgate_op=floodgate_op)
         if isinstance(record, dict) and "_utility_status" in record:
+            coarse = _coarse_capability_record(lua, rule, code, ordinal)
+            if coarse is not None and any(
+                    op.get("kind") in ("negate_effect", "negate_activation", "protect",
+                                       "copy_effect", "destroy", "release", "win_condition")
+                    for op in coarse.get("operations", ())):
+                coarse_requirements = _build_requirements(code, coarse, dependencies)
+                if coarse_requirements is None:
+                    coarse_requirements = []
+                effects.append(dict(record=coarse, requirements=coarse_requirements, unknown=[]))
+                sources.append(dict(rule=rule, status="function", effect=coarse["effect_key"],
+                                    coarse=True))
+                continue
             sources.append(dict(rule=rule, status=record["_utility_status"]))
             continue
         if record is not None:
@@ -3693,7 +3709,8 @@ def static_rule_specs(assets, code, initialized, dependencies):
             if coarse is not None:
                 coarse_requirements = _build_requirements(code, coarse, dependencies)
                 if coarse_requirements is None and not any(
-                        op.get("kind") in ("copy_effect", "destroy", "release", "protect", "win_condition")
+                        op.get("kind") in ("copy_effect", "destroy", "release", "protect",
+                                           "win_condition", "negate_effect", "negate_activation")
                         for op in coarse.get("operations", ())):
                     coarse_requirements = []
             if coarse is not None and coarse_requirements is not None:

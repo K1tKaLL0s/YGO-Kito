@@ -764,8 +764,7 @@ def _wire_native_summon_dag_and_gates(available, records, extra_ids, dependencie
             tfid = f"dag:tb:{f}:{f_slot}"
             sec = row_sec(f)
             add_dag(tfid, tfid, Resource("tribute_body"), "tribute_fodder", f, sec, quantity=1,
-                    inputs=InputGroup("all", (Need(f"{tfid}:fe", Resource("field_entry", attributes=(f"card:{f}", f"slot:{f_slot}")), mode="presence"),)),
-                    claims=(Claim(mat_pool(f, f_slot), 1),))
+                    claims=(Claim(phys_pool(sec, f), 1),))
         for m, slot, tribs, has_flip in tribute_summoners:
             eff = f"dag:trib_ns:{m}:{slot}"
             add_dag(eff, eff,
