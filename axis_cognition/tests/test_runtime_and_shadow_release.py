@@ -26,9 +26,10 @@ from ygo_kito.axis_cognition import (  # noqa: E402
 
 
 class RuntimeAndShadowReleaseTests(unittest.TestCase):
-    RELEASE_DIR = pathlib.Path(r"N:\YGO-Kito\.cache\axis-cognition-releases\m1-plan-c-v1.3.2")
+    PROJECT_ROOT = pathlib.Path("/mnt/n/YGO-Kito") if pathlib.Path("/mnt/n/YGO-Kito").exists() else pathlib.Path(r"N:\YGO-Kito")
+    RELEASE_DIR = PROJECT_ROOT / ".cache/axis-cognition-releases/m1-plan-c-v1.3.2"
     DB_DIR = WORKTREE_ROOT / "axis_cognition/migrated_resources/databases"
-    REPLAY_000001 = pathlib.Path(r"N:\YGO-Kito\Replay\replays\000001.yrp")
+    REPLAY_000001 = PROJECT_ROOT / "Replay/replays/000001.yrp"
 
     @classmethod
     def setUpClass(cls):
@@ -62,7 +63,7 @@ class RuntimeAndShadowReleaseTests(unittest.TestCase):
                 expected_ckpt_sha256="0" * 64,
             )
 
-        n_cache = pathlib.Path(r"N:\YGO-Kito\.cache")
+        n_cache = self.PROJECT_ROOT / ".cache"
         tmp_root = n_cache / "axis-cognition-test-tmp"
         tmp_root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=tmp_root) as d:
