@@ -44,6 +44,13 @@ from .hard_rules import (
     evaluate_gravekeeper_spiritualist_counterfactual,
 )
 from .input_isolation import IsolationViolationError, project_natural_input, verify_supervision_invariance
+from .matching import match_predicted_axes
+from .mechanism_enrichment import (
+    build_cross_effect_links,
+    extract_summon_procedures,
+    stratify_mechanism_package,
+)
+from .pool_screening import screen_candidates_for_pool, supplement_candidates_for_gaps
 from .proposals import (
     FINAL_ENGINE_FALLBACK_BUDGET,
     OFFLINE_EXPLORATION_BUDGET,
@@ -111,9 +118,15 @@ __all__ = [
     "evaluate_g3_g4_g5",
     "evaluate_g6_engineering",
     "evaluate_gravekeeper_spiritualist_counterfactual",
+    "build_cross_effect_links",
+    "extract_summon_procedures",
     "list_lflist_sections",
+    "match_predicted_axes",
     "project_natural_input",
+    "screen_candidates_for_pool",
     "sha256_file",
+    "stratify_mechanism_package",
+    "supplement_candidates_for_gaps",
     "suppress_redundant_subsets",
     "verify_supervision_invariance",
 ]

@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 from typing import Any, Optional
 
-from .contracts import SCHEMA_VERSION, QuantityState, VersionManifest, canonical_digest
+from .contracts import SCHEMA_VERSION, AxisContractError, QuantityState, TriStateEvidence, VersionManifest, canonical_digest
 from .facts_and_index import (
     IGNORE_BANLIST,
     CardFactStore,
@@ -16,6 +16,10 @@ from .facts_and_index import (
     PredicateInvertedIndex,
     _normalize_banlist_section,
 )
+from .hard_rules import check_deck_compatibility, check_state_readiness, check_unit_completeness
+from .mechanism_enrichment import build_cross_effect_links, extract_summon_procedures, stratify_mechanism_package
+from .pool_screening import screen_candidates_for_pool as _screen_pool_fn
+from .pool_screening import supplement_candidates_for_gaps as _supplement_pool_fn
 from .proposals import ONLINE_REGULAR_BUDGET, NaturalCandidateProposer
 
 
@@ -317,16 +321,23 @@ class CalibratedNeuralScorer:
         if (sample.get("query") or {}).get("task_mode") == "unit_evaluation":
             return base
 
-        g = build_v132_graph_tensors(sample, self.store, self.pred, device=self.device)
-        with torch.no_grad():
-            out = self.model.forward_sample(g)
-            logits = out["cand_logits"].detach().cpu().tolist()
-        by_id = dict(zip(g["cand_ids"], logits))
-
         temp = self.calibration_params["temperature"]
         alpha = self.calibration_params["rule_blend"]
         tau = self.calibration_params["emit_threshold"]
         delta = self.calibration_params["top_margin"]
+
+        g = build_v132_graph_tensors(sample, self.store, self.pred, device=self.device)
+        with torch.no_grad():
+            out = self.model.forward_sample(g)
+            cand_logits = out["cand_logits"]
+            if cand_logits.numel() > 0:
+                clamped = (cand_logits / float(temp)).clamp(-30.0, 30.0)
+                batched_probs = torch.sigmoid(clamped)
+                # Single batched sigmoid + single host transfer for logits & decoded probabilities (Order 10)
+                decoded_rows = torch.stack((cand_logits, batched_probs), dim=-1).detach().cpu().tolist()
+            else:
+                decoded_rows = []
+        by_id = {cid: (float(row[0]), float(row[1])) for cid, row in zip(g["cand_ids"], decoded_rows)}
 
         raw_scores: dict[str, float] = {}
         for c in base["candidates"]:
@@ -340,11 +351,11 @@ class CalibratedNeuralScorer:
                 c["probability"] = 0.0
                 c["score"] = -10.0
             elif c["candidate_id"] in by_id:
-                lg = float(by_id[c["candidate_id"]])
-                m_prob = _sigmoid(lg / temp)
+                lg, m_prob = by_id[c["candidate_id"]]
                 s_val = (1.0 - alpha) * m_prob + alpha * float(c.get("probability", 0.0))
                 raw_scores[c["candidate_id"]] = s_val
                 c["model_logit"] = round(lg, 4)
+                c["decoded_prob"] = round(m_prob, 6)
                 c["raw_blended_score"] = round(s_val, 4)
             else:
                 raw_scores[c["candidate_id"]] = float(c.get("probability", 0.0))
@@ -493,6 +504,8 @@ class AxisCognitionRuntime:
         quantities: Optional[QuantityState] = None,
         state_flags: Optional[dict[str, Any]] = None,
         use_cache: bool = False,
+        catalog: Any = None,
+        assets: Any = None,
     ) -> dict[str, Any]:
         """Run proposer + calibrated Plan C scorer (or Plan A fallback) on `deck_counts`.
 
@@ -528,6 +541,9 @@ class AxisCognitionRuntime:
             scripts_sha256=self.manifest.scripts_sha256 or "b83db1c",
         )
         scored = self.scorer.score_sample(sample) if self.scorer is not None else self.plan_a.score_sample(sample)
+        summon_procs = extract_summon_procedures(self.store, deck_counts, catalog=catalog, assets=assets)
+        cross_links = build_cross_effect_links(self.store, deck_counts, catalog=catalog, assets=assets)
+
         cand_map = {c.candidate_id: c for c in prop.get("candidates") or ()}
         topk_cands = []
         for c in (scored.get("candidates") or ())[:top_k]:
@@ -538,6 +554,15 @@ class AxisCognitionRuntime:
                 item.setdefault("unit_required", dict(orig.unit_required))
                 item.setdefault("unit_allocated", dict(orig.unit_allocated))
             item["member_names"] = self._member_names(item.get("members") or ())
+            if item.get("probability", 0.0) >= 0.55 and not item.get("suppressed_subset"):
+                item["d1_stratification"] = stratify_mechanism_package(
+                    self.store,
+                    item.get("members") or (),
+                    deck_counts,
+                    summon_procs,
+                    cross_links,
+                    evidence_refs=item.get("evidence_refs") or (),
+                )
             topk_cands.append(item)
 
         emitted_axes = [
@@ -552,6 +577,353 @@ class AxisCognitionRuntime:
             "emitted_axes": emitted_axes,
             "candidates": topk_cands,
             "standalone_generics": list(prop.get("standalone_generics") or ()),
+            "summon_procedures": summon_procs,
+            "cross_effect_links": cross_links,
             "elapsed_ms": elapsed_ms,
             "version_manifest": self.manifest.to_dict(),
         }
+
+    def assess_unit(
+        self,
+        unit_members: dict[int, int] | list[Any] | tuple[Any, ...],
+        requested_function: str,
+        *,
+        receiver_deck: Optional[dict[int, int]] = None,
+        strict_self_contained: bool = False,
+        banlist_section: Optional[str] = None,
+        banlist_limits: Optional[dict[int, int]] = None,
+        state_flags: Optional[dict[str, Any]] = None,
+        catalog: Any = None,
+        assets: Any = None,
+    ) -> dict[str, Any]:
+        """Evaluate completeness, receiver compatibility, D1 roles, costs, conditions, and readiness for a queried unit."""
+        if not isinstance(requested_function, str) or not requested_function.strip():
+            raise AxisContractError("requested_function must be a non-empty string")
+        if isinstance(unit_members, dict):
+            unit_counts = {int(k): int(v) for k, v in unit_members.items() if int(v) > 0}
+        else:
+            unit_counts = dict(Counter(
+                int(str(m).split(":")[-1])
+                for m in unit_members
+                if str(m).split(":")[-1].isdigit()
+            ))
+        if not unit_counts:
+            raise AxisContractError("unit_members must contain at least one valid card ID")
+
+        combined = dict(unit_counts)
+        if not strict_self_contained and receiver_deck:
+            for cid, n in receiver_deck.items():
+                if int(n) > 0:
+                    combined[int(cid)] = combined.get(int(cid), 0) + int(n)
+
+        ban_mode, internal_sec, public_sec, norm_limits = resolve_banlist_context(
+            combined,
+            self.store,
+            banlist_section=banlist_section,
+            banlist_limits=banlist_limits,
+        )
+        member_tags = tuple(f"card:{cid}" for cid in sorted(unit_counts))
+        summon_procs = extract_summon_procedures(self.store, combined, catalog=catalog, assets=assets)
+        cross_links = build_cross_effect_links(self.store, combined, catalog=catalog, assets=assets)
+        d1_roles = stratify_mechanism_package(
+            self.store,
+            member_tags,
+            unit_counts,
+            summon_procs,
+            cross_links,
+            evidence_refs=(f"assess_unit:{requested_function}",),
+        )
+
+        # Evaluate unit completeness and compatibility against effective card supply
+        scope_counts = unit_counts if strict_self_contained else combined
+        qstate = QuantityState(
+            unit_required={f"card:{c}": int(n) for c, n in unit_counts.items()},
+            unit_allocated={f"card:{c}": min(int(n), int(scope_counts.get(c, 0))) for c, n in unit_counts.items()},
+            deck_inventory={f"card:{c}": int(n) for c, n in scope_counts.items()},
+            state_accessible=(
+                {f"card:{c}": int(n) for c, n in scope_counts.items()}
+                if state_flags is not None
+                else None
+            ),
+            reserved_resources=None,
+        )
+        completeness = check_unit_completeness(qstate, member_tags)
+
+        # Verify unit procedures & cross-links in the allowed scope
+        missing_prereqs: list[str] = []
+        costs: list[str] = []
+        conditions: list[str] = []
+        for cid in sorted(unit_counts):
+            fact = self.store.get(cid)
+            if fact is None:
+                missing_prereqs.append(f"unknown_card:{cid}")
+                continue
+            for cst in fact.tags.get("cost", ()):
+                costs.append(f"{fact.name}:{cst}")
+            for cond in fact.tags.get("condition", ()):
+                conditions.append(f"{fact.name}:{cond}")
+            for rst in fact.tags.get("restriction", ()):
+                conditions.append(f"{fact.name}:restriction:{rst}")
+            for pr in summon_procs:
+                if pr["card_id"] == cid and pr["status"] != "feasible":
+                    missing_prereqs.append(f"{fact.name}:summon_{pr['summon_kind']}_{pr['status']}")
+
+        compat = check_deck_compatibility(
+            quantities=qstate,
+            unit_members=member_tags,
+            store=self.store,
+            banlist_section=internal_sec,
+            banlist_limits=norm_limits,
+        )
+        if not strict_self_contained and receiver_deck is not None and compat.status == "feasible" and missing_prereqs:
+            receiver_compat = TriStateEvidence(
+                status="infeasible",
+                evidence_refs=("unit_assessment",),
+                certificate_ref=f"UNIT_PREREQUISITES_MISSING:{len(missing_prereqs)}",
+            )
+        else:
+            receiver_compat = compat
+
+        readiness = (
+            check_state_readiness(state_flags)
+            if state_flags is not None
+            else TriStateEvidence(
+                status="unknown",
+                unknown_reason="NO_VISIBLE_DUEL_STATE",
+                verification_scope="deck_only",
+            )
+        )
+
+        fn_links = [
+            lk for lk in cross_links
+            if lk["producer_card"] in unit_counts or lk["consumer_card"] in unit_counts
+        ]
+        minimal_branches = d1_roles["minimal_route"]["route_steps"] or [
+            {"kind": pr["summon_kind"], "card_id": pr["card_id"], "status": pr["status"]}
+            for pr in summon_procs if pr["card_id"] in unit_counts
+        ]
+        if completeness.status == "feasible" and receiver_compat.status == "feasible" and not missing_prereqs:
+            unit_status = "feasible"
+        elif missing_prereqs or receiver_compat.status == "infeasible":
+            unit_status = "infeasible" if receiver_compat.status == "infeasible" else "partial"
+        else:
+            unit_status = "unknown"
+
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "requested_function": requested_function,
+            "strict_self_contained": bool(strict_self_contained),
+            "banlist_mode": ban_mode,
+            "banlist_section": public_sec,
+            "status": unit_status,
+            "completeness": completeness.to_dict(),
+            "receiver_compatibility": receiver_compat.to_dict(),
+            "readiness": readiness.to_dict(),
+            "d1_roles": d1_roles,
+            "minimal_branches": minimal_branches,
+            "cross_effect_links": fn_links,
+            "costs": sorted(set(costs)),
+            "conditions": sorted(set(conditions)),
+            "missing_prerequisites": missing_prereqs,
+            "evidence_refs": [f"scope:{'self_contained' if strict_self_contained else 'with_receiver'}", *(receiver_compat.evidence_refs)],
+        }
+
+    def compare_copy_change(
+        self,
+        base_deck: dict[int, int],
+        *,
+        add_cards: Optional[dict[int, int]] = None,
+        remove_cards: Optional[dict[int, int]] = None,
+        functions: tuple[str, ...] | list[str] = (),
+        banlist_section: Optional[str] = None,
+        banlist_limits: Optional[dict[int, int]] = None,
+        catalog: Any = None,
+        assets: Any = None,
+    ) -> dict[str, Any]:
+        """Re-analyze base vs edited deck independently (zero shared feature graph) and summarize differences."""
+        add_map = {int(k): int(v) for k, v in (add_cards or {}).items() if int(v) > 0}
+        rem_map = {int(k): int(v) for k, v in (remove_cards or {}).items() if int(v) > 0}
+        if not add_map and not rem_map:
+            raise AxisContractError("compare_copy_change requires at least one non-zero add_cards or remove_cards edit")
+
+        after_deck = {int(k): int(v) for k, v in base_deck.items() if int(v) > 0}
+        for cid, qty in rem_map.items():
+            if after_deck.get(cid, 0) < qty:
+                raise AxisContractError(f"copy removal exceeds actual inventory for card {cid}: {qty} > {after_deck.get(cid, 0)}")
+            new_q = after_deck[cid] - qty
+            if new_q <= 0:
+                after_deck.pop(cid, None)
+            else:
+                after_deck[cid] = new_q
+        for cid, qty in add_map.items():
+            after_deck[cid] = after_deck.get(cid, 0) + qty
+
+        # Fully independent before/after evaluations (no shared proposer or graph cache)
+        before = self.analyze_deck(
+            base_deck,
+            banlist_section=banlist_section,
+            banlist_limits=banlist_limits,
+            use_cache=False,
+            catalog=catalog,
+            assets=assets,
+        )
+        after = self.analyze_deck(
+            after_deck,
+            banlist_section=banlist_section,
+            banlist_limits=banlist_limits,
+            use_cache=False,
+            catalog=catalog,
+            assets=assets,
+        )
+
+        before_fns = {lk["operation_kind"] for lk in before["cross_effect_links"]} | {
+            fn for c in before["emitted_axes"] for fn in (c.get("functions") or [c.get("function", "")]) if fn
+        }
+        after_fns = {lk["operation_kind"] for lk in after["cross_effect_links"]} | {
+            fn for c in after["emitted_axes"] for fn in (c.get("functions") or [c.get("function", "")]) if fn
+        }
+        if functions:
+            scope_fns = set(functions)
+            before_fns &= scope_fns
+            after_fns &= scope_fns
+
+        before_axes_sig = {tuple(sorted(c.get("members") or ())): c for c in before["emitted_axes"]}
+        after_axes_sig = {tuple(sorted(c.get("members") or ())): c for c in after["emitted_axes"]}
+
+        before_feasible_routes = {
+            (pr["summon_kind"], pr["card_id"])
+            for pr in before["summon_procedures"]
+            if pr["status"] == "feasible"
+        }
+        after_feasible_routes = {
+            (pr["summon_kind"], pr["card_id"])
+            for pr in after["summon_procedures"]
+            if pr["status"] == "feasible"
+        }
+
+        def starter_count(counts: dict[int, int]) -> int:
+            return sum(
+                qty for cid, qty in counts.items()
+                if (f := self.store.get(cid)) is not None and ({"search", "send_grave", "special_summon"} & set(f.semantic_roles))
+            )
+
+        starter_delta = starter_count(after_deck) - starter_count(base_deck)
+        ban_mode, internal_sec, public_sec, norm_limits = resolve_banlist_context(
+            after_deck, self.store, banlist_section=banlist_section, banlist_limits=banlist_limits
+        )
+        after_qstate = QuantityState(
+            deck_inventory={f"card:{c}": int(n) for c, n in after_deck.items()},
+        )
+        after_compat = check_deck_compatibility(
+            quantities=after_qstate,
+            unit_members=tuple(f"card:{c}" for c in sorted(after_deck)),
+            store=self.store,
+            banlist_section=internal_sec,
+            banlist_limits=norm_limits,
+        )
+        new_conflicts = [] if after_compat.status == "feasible" else [after_compat.unknown_reason or after_compat.certificate_ref or "incompatible"]
+
+        gained_r = sorted(after_feasible_routes - before_feasible_routes)
+        lost_r = sorted(before_feasible_routes - after_feasible_routes)
+        score_delta = (len(gained_r) - len(lost_r)) * 2 + (len(after_fns - before_fns) - len(before_fns - after_fns))
+        if new_conflicts:
+            preference = "before"
+        elif score_delta > 0 or (score_delta == 0 and starter_delta > 0):
+            preference = "after"
+        elif score_delta < 0 or (score_delta == 0 and starter_delta < 0):
+            preference = "before"
+        else:
+            preference = "neutral"
+
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "banlist_mode": ban_mode,
+            "banlist_section": public_sec,
+            "lost_functions": sorted(before_fns - after_fns),
+            "gained_functions": sorted(after_fns - before_fns),
+            "lost_axes": [list(k) for k in sorted(set(before_axes_sig) - set(after_axes_sig))],
+            "gained_axes": [list(k) for k in sorted(set(after_axes_sig) - set(before_axes_sig))],
+            "route_changes": {
+                "gained": [{"summon_kind": k, "card_id": c} for k, c in gained_r],
+                "lost": [{"summon_kind": k, "card_id": c} for k, c in lost_r],
+            },
+            "starter_delta": starter_delta,
+            "new_conflicts": new_conflicts,
+            "preference": preference,
+            "before_summary": {
+                "emitted_axes_count": len(before["emitted_axes"]),
+                "cross_links_count": len(before["cross_effect_links"]),
+                "feasible_routes_count": len(before_feasible_routes),
+            },
+            "after_summary": {
+                "emitted_axes_count": len(after["emitted_axes"]),
+                "cross_links_count": len(after["cross_effect_links"]),
+                "feasible_routes_count": len(after_feasible_routes),
+            },
+        }
+
+    def screen_candidates_for_pool(
+        self,
+        construction_pool: dict[str, Any],
+        legal_pool: list[int] | tuple[int, ...] | set[int],
+        *,
+        banlist_section: Optional[str] = None,
+        banlist_limits: Optional[dict[int, int]] = None,
+        theme_predicates: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
+        current_deck: Optional[dict[int, int]] = None,
+        limit: int = 128,
+        catalog: Any = None,
+        assets: Any = None,
+    ) -> dict[str, Any]:
+        """Screen candidate cards inside legal_pool for a card-ID-free ConstructionPool (D4 workflow)."""
+        eff_limits = banlist_limits
+        if eff_limits is None and banlist_section:
+            sec = _normalize_banlist_section(banlist_section)
+            eff_limits = self.store.get_banlist_limits(sec) if sec != IGNORE_BANLIST else None
+        return _screen_pool_fn(
+            self.store,
+            self.pred,
+            construction_pool,
+            legal_pool,
+            banlist_limits=eff_limits,
+            banlist_section=banlist_section,
+            theme_predicates=theme_predicates,
+            current_deck=current_deck,
+            limit=limit,
+            catalog=catalog,
+            assets=assets,
+        )
+
+    def supplement_candidates_for_gaps(
+        self,
+        construction_pool: dict[str, Any],
+        legal_pool: list[int] | tuple[int, ...] | set[int],
+        existing_candidate_pool: dict[str, Any],
+        gaps: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+        *,
+        banlist_section: Optional[str] = None,
+        banlist_limits: Optional[dict[int, int]] = None,
+        current_deck: Optional[dict[int, int]] = None,
+        limit: int = 48,
+        catalog: Any = None,
+        assets: Any = None,
+    ) -> dict[str, Any]:
+        """Targeted re-screening inside full legal_pool to address unfilled functions, missing queries, or dead slots."""
+        eff_limits = banlist_limits
+        if eff_limits is None and banlist_section:
+            sec = _normalize_banlist_section(banlist_section)
+            eff_limits = self.store.get_banlist_limits(sec) if sec != IGNORE_BANLIST else None
+        return _supplement_pool_fn(
+            self.store,
+            self.pred,
+            construction_pool,
+            legal_pool,
+            existing_candidate_pool,
+            gaps,
+            banlist_limits=eff_limits,
+            banlist_section=banlist_section,
+            current_deck=current_deck,
+            limit=limit,
+            catalog=catalog,
+            assets=assets,
+        )
