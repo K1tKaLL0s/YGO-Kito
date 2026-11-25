@@ -24,11 +24,11 @@ import torch
 WORKTREE_ROOT = Path(__file__).resolve().parents[2]
 MODULE_ROOT = WORKTREE_ROOT / "axis_cognition"
 SRC_ROOT = WORKTREE_ROOT / "src"
-for p in (str(WORKTREE_ROOT), str(SRC_ROOT)):
+for p in (str(WORKTREE_ROOT), str(SRC_ROOT), str(MODULE_ROOT / "src")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from training.axis_generic.replay_sources import ReplayDataError, read_replay  # noqa: E402
+from axis_cognition.replay_pipeline import ReplayDataError, read_replay  # noqa: E402
 from ygo_kito.multifactor.contracts import TASK_DOMAINS  # noqa: E402
 from ygo_kito.multifactor.graph_network import GraphRoleNetwork, encode_graph_batch  # noqa: E402
 from ygo_kito.multifactor.network import NetworkConfig  # noqa: E402
