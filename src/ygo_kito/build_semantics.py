@@ -230,11 +230,155 @@ def _add_stock_priority(groups, variables, inventory, source, req):
         groups[key] = max(8., groups.get(key, 0.))
 
 
+def _build_milp_inputs(task, assets, pool, *, base=None, max_edits=None, skeleton=None, draft_graph=None, catalog=None):
+    """Group MILP columns by zone, rule_name_id alias, and (zone, card) slot in one pass."""
+    import numpy as np
+    from scipy.optimize import Bounds, LinearConstraint
+    from scipy.sparse import coo_matrix
+    from .build_contracts import ZONES
+    from .build_pipeline import EXTRA_TYPES
+
+    started = time.perf_counter()
+    variables = []
+    zone_cols = {zone: [] for zone in ZONES}
+    name_cols = {}
+    slot_col = {}
+    for zone in ZONES:
+        extra_zone = zone == 'extra'
+        for code in pool:
+            if zone == 'side' or bool(assets.rows[code]['type'] & EXTRA_TYPES) == extra_zone:
+                idx = len(variables)
+                variables.append((zone, code))
+                zone_cols[zone].append(idx)
+                name_cols.setdefault(rule_name_id(assets.rows, code), {})[idx] = 1
+                slot_col[(zone, code)] = idx
+
+    size = len(variables)
+    overlap = size if base is not None and max_edits is not None else 0
+    if draft_graph is None:
+        priorities, groups = [(0, 0, 0, 0)] * size, {}
+    else:
+        priorities, groups = _draft_priorities(task, assets, draft_graph, catalog, pool, variables, skeleton)
+
+    dimensions = size + overlap + len(groups)
+    low = np.zeros(dimensions)
+    high = np.full(dimensions, 3.)
+    coefficients, lower, upper = [], [], []
+
+    def constraint(values, lo, hi):
+        coefficients.append(values)
+        lower.append(lo)
+        upper.append(hi)
+
+    for zone in ZONES:
+        constraint(dict.fromkeys(zone_cols[zone], 1), task.sizes[zone], task.sizes[zone])
+    for _, terms in sorted(name_cols.items()):
+        constraint(terms, 0, assets.limits.get(_, 3))
+    for req in task.requirements:
+        idx = slot_col.get((req['zone'], req['card_id']))
+        if idx is None:
+            if req['minimum']:
+                return {'infeasible': True, 'prepare_seconds': time.perf_counter() - started}
+            continue
+        low[idx], high[idx] = req['minimum'], req['maximum']
+
+    pred_cache = {}
+
+    def _pred_match(code, pred_key, pred):
+        key = (pred_key, code)
+        hit = pred_cache.get(key)
+        if hit is None:
+            hit = matches(assets.rows[code], pred)
+            pred_cache[key] = hit
+        return hit
+
+    for c_idx, item in enumerate(task.goal['constraints']):
+        item_zones = set(item['zones'])
+        pred = item['predicate']
+        pred_key = ('c', c_idx)
+        terms = {}
+        for zone in ZONES:
+            if zone not in item_zones:
+                continue
+            for idx in zone_cols[zone]:
+                if _pred_match(variables[idx][1], pred_key, pred):
+                    terms[idx] = 1
+        constraint(terms, item['minimum'], item['maximum'])
+
+    if skeleton is not None:
+        for zone in ZONES:
+            for code, cnt in Counter(getattr(skeleton, zone)).items():
+                idx = slot_col.get((zone, code))
+                if idx is not None and cnt > low[idx]:
+                    low[idx] = cnt
+
+    if overlap:
+        for zone in ZONES:
+            base_counts = Counter(getattr(base, zone))
+            for idx in zone_cols[zone]:
+                high[size + idx] = base_counts.get(variables[idx][1], 0)
+        for idx in range(size):
+            constraint({size + idx: 1, idx: -1}, -np.inf, 0)
+        constraint({size + idx: 1 for idx in range(size)}, sum(task.sizes.values()) - max_edits, np.inf)
+
+    group_weights = []
+    for (eligible, amount), reward in groups.items():
+        index = size + overlap + len(group_weights)
+        high[index] = amount
+        constraint({**dict.fromkeys(eligible, 1), index: -1}, 0, np.inf)
+        group_weights.append(reward)
+
+    row_indices, column_indices, matrix_values = [], [], []
+    for row, entries in enumerate(coefficients):
+        row_indices.extend([row] * len(entries))
+        column_indices.extend(entries)
+        matrix_values.extend(entries.values())
+    matrix = coo_matrix((matrix_values, (row_indices, column_indices)), shape=(len(coefficients), dimensions)).tocsc()
+    restrictions = LinearConstraint(matrix, lower, upper)
+    integrality = np.r_[np.ones(size), np.zeros(dimensions - size)]
+
+    pref_items = [
+        (set(item['zones']), float(item['weight']), ('p', p_idx), item['predicate'])
+        for p_idx, item in enumerate(task.goal['preferences'])
+    ]
+    preferred = [0.0] * size
+    if pref_items:
+        for zone in ZONES:
+            active_prefs = [(weight, p_key, pred) for p_zones, weight, p_key, pred in pref_items if zone in p_zones]
+            if not active_prefs:
+                continue
+            for idx in zone_cols[zone]:
+                code = variables[idx][1]
+                preferred[idx] = sum(weight for weight, p_key, pred in active_prefs if _pred_match(code, p_key, pred))
+
+    return {
+        'infeasible': False,
+        'variables': variables,
+        'zone_cols': zone_cols,
+        'name_cols': name_cols,
+        'size': size,
+        'overlap': overlap,
+        'dimensions': dimensions,
+        'bounds': Bounds(low, high),
+        'low': low,
+        'high': high,
+        'matrix': matrix,
+        'lower': lower,
+        'upper': upper,
+        'restrictions': restrictions,
+        'integrality': integrality,
+        'priorities': priorities,
+        'preferred': preferred,
+        'group_weights': group_weights,
+        'prepare_seconds': time.perf_counter() - started,
+    }
+
+
 def solve_candidates(task,assets,base=None,*,max_edits=None,seconds=3.,candidate_count=None,skeleton=None,candidate_ids=None,
                      draft_graph=None,catalog=None):
     from .build_contracts import DeckParts,ZONES
     from .deck_profile import validate_deck_parts
-    from .build_pipeline import EXTRA_TYPES, candidate_limit
+    from .build_pipeline import candidate_limit
     assets.check_task(task)
     if task.goal['kind']!='deck_constraints':raise ContractError('semantic task required')
     if type(seconds) not in (int,float) or not math.isfinite(seconds) or not 0<=seconds<=10:
@@ -252,72 +396,26 @@ def solve_candidates(task,assets,base=None,*,max_edits=None,seconds=3.,candidate
     if not seconds:return {'status':'not_found_within_budget','candidates':[],'solver_calls':0,'solver_statuses':[]}
     try:
         import numpy as np
-        from scipy.optimize import Bounds,LinearConstraint,milp
-        from scipy.sparse import coo_matrix
+        from scipy.optimize import milp
     except ImportError as error:raise ContractError('semantic construction requires the pinned CPU scipy extra') from error
     pool = task.pool if candidate_ids is None else tuple(candidate_ids)
     starting_cards = {c for deck in (base, skeleton) if deck is not None for z in ZONES for c in getattr(deck, z)}
     if not set(pool) <= set(task.pool) or not starting_cards <= set(pool):
         raise ContractError('solver query exceeds task pool or omits its input inventory')
-    variables=[(z,c) for z in ZONES for c in pool
-               if z=='side' or bool(assets.rows[c]['type']&EXTRA_TYPES)==(z=='extra')]
-    size = len(variables)
-    overlap = size if base is not None and max_edits is not None else 0
-    if draft_graph is None:
-        priorities, groups = [(0, 0, 0, 0)] * size, {}
-    else:
-        priorities, groups = _draft_priorities(task, assets, draft_graph, catalog, pool, variables, skeleton)
-    dimensions = size + overlap + len(groups)
-    low = np.zeros(dimensions)
-    high = np.full(dimensions, 3.)
-    coefficients, lower, upper = [], [], []
-
-    def constraint(values, lo, hi):
-        coefficients.append(values)
-        lower.append(lo)
-        upper.append(hi)
-
-    for zone in ZONES:constraint({i:1 for i,(z,c) in enumerate(variables) if z==zone},task.sizes[zone],task.sizes[zone])
-    name_counts = {}
-    for i, (_, code) in enumerate(variables):
-        name_counts.setdefault(rule_name_id(assets.rows, code), {})[i] = 1
-    for alias, terms in sorted(name_counts.items()):
-        constraint(terms, 0, assets.limits.get(alias, 3))
-    for req in task.requirements:
-        indices=[i for i,v in enumerate(variables) if v==(req['zone'],req['card_id'])]
-        if not indices:
-            if req['minimum']:return {'status':'infeasible_declared_list_constraints','candidates':[],'solver_calls':0,'solver_statuses':[]}
-            continue
-        low[indices[0]],high[indices[0]]=req['minimum'],req['maximum']
-    for item in task.goal['constraints']:
-        constraint({i:1 for i,(z,c) in enumerate(variables) if z in item['zones'] and matches(assets.rows[c],item['predicate'])},item['minimum'],item['maximum'])
-    if skeleton is not None:
-        for i, (zone, code) in enumerate(variables):
-            low[i] = max(low[i], getattr(skeleton, zone).count(code))
-    if overlap:
-        for i,(z,c) in enumerate(variables):
-            high[size+i]=getattr(base,z).count(c)
-            constraint({size+i:1,i:-1},-np.inf,0)
-        constraint({size+i:1 for i in range(size)},sum(task.sizes.values())-max_edits,np.inf)
-    # Reward each distinct supported demand once, up to its printed stock
-    # quantity. A side-deck copy cannot cover a main/extra dependency.
-    group_weights = []
-    for (eligible, amount), reward in groups.items():
-        index = size + overlap + len(group_weights)
-        high[index] = amount
-        constraint({**dict.fromkeys(eligible, 1), index: -1}, 0, np.inf)
-        group_weights.append(reward)
-    row_indices, column_indices, values = [], [], []
-    for row, entries in enumerate(coefficients):
-        row_indices.extend([row] * len(entries))
-        column_indices.extend(entries)
-        values.extend(entries.values())
-    matrix = coo_matrix((values, (row_indices, column_indices)), shape=(len(coefficients), dimensions)).tocsc()
-    restrictions = LinearConstraint(matrix, lower, upper)
-    integrality = np.r_[np.ones(size), np.zeros(dimensions - size)]
-    preferred = [sum(item['weight'] for item in task.goal['preferences']
-                     if zone in item['zones'] and matches(assets.rows[code], item['predicate']))
-                 for zone, code in variables]
+    compiled = _build_milp_inputs(task, assets, pool, base=base, max_edits=max_edits,
+                                  skeleton=skeleton, draft_graph=draft_graph, catalog=catalog)
+    if compiled['infeasible']:
+        return {'status':'infeasible_declared_list_constraints','candidates':[],'solver_calls':0,'solver_statuses':[]}
+    variables = compiled['variables']
+    size = compiled['size']
+    overlap = compiled['overlap']
+    dimensions = compiled['dimensions']
+    bounds = compiled['bounds']
+    restrictions = compiled['restrictions']
+    integrality = compiled['integrality']
+    priorities = compiled['priorities']
+    preferred = compiled['preferred']
+    group_weights = compiled['group_weights']
 
     # Each direction spends one solver slot. Ties in printed evidence and
     # explicit preferences use a stable order, without random card weights.
@@ -337,7 +435,7 @@ def solve_candidates(task,assets,base=None,*,max_edits=None,seconds=3.,candidate
             order = i if variant % 2 == 0 else size - i
             objective[i] = -(strength + preferred[i]) + order * (1e-4 / max(1, size))
         objective[size + overlap:] = -np.array(group_weights)
-        result=milp(objective, integrality=integrality, bounds=Bounds(low,high),
+        result=milp(objective, integrality=integrality, bounds=bounds,
                     constraints=restrictions,
                     options={'time_limit':remaining,'node_limit':10000,'mip_rel_gap':0.})
         statuses.append(int(result.status))

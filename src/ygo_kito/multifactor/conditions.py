@@ -314,6 +314,113 @@ def _restore_branch(value):
     return branch
 
 
+def _solve_fixed_bipartite_python(slots_by_need):
+    """Reference augmenting-path bipartite solver preserving exact slot order."""
+    owners = {}
+
+    def assign(need, visited):
+        for slot in slots_by_need[need][2]:
+            if slot in visited:
+                continue
+            visited.add(slot)
+            if slot not in owners or assign(owners[slot], visited):
+                owners[slot] = need
+                return True
+        return False
+
+    for need, _ in enumerate(slots_by_need):
+        visited = set()
+        if not assign(need, visited):
+            condition, path, slots = slots_by_need[need]
+            blocked = [
+                dict(pool=pool, slot=slot, selector=condition.selector, reason='RESOURCE_ALREADY_RESERVED')
+                for pool, slot in sorted(visited)[:16]
+            ]
+            available = sum(slots_by_need[owners[slot]][1] == path for slot in slots if slot in owners)
+            return False, None, (need, path, available, blocked)
+    matched = [None] * len(slots_by_need)
+    for slot, need in owners.items():
+        matched[need] = slot
+    return True, matched, None
+
+
+def _solve_fixed_bipartite_scipy(slots_by_need):
+    """Sparse Hopcroft-Karp bipartite matching via scipy.sparse.csgraph."""
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import maximum_bipartite_matching
+
+    n_needs = len(slots_by_need)
+    if n_needs == 0:
+        return True, [], None
+    slot_to_col = {}
+    cols_list = []
+    indptr = [0]
+    row_slots = []
+    for _, _, slots in slots_by_need:
+        need_cols = []
+        for slot in slots:
+            col = slot_to_col.get(slot)
+            if col is None:
+                col = len(cols_list)
+                slot_to_col[slot] = col
+                cols_list.append(slot)
+            need_cols.append(col)
+        row_slots.extend(need_cols)
+        indptr.append(len(row_slots))
+    n_slots = len(cols_list)
+    if n_slots == 0:
+        condition, path, _ = slots_by_need[0]
+        return False, None, (0, path, 0, [])
+    graph = csr_matrix(([1] * len(row_slots), row_slots, indptr), shape=(n_needs, n_slots))
+    match = maximum_bipartite_matching(graph, perm_type='column')
+    if all(col >= 0 for col in match):
+        return True, [cols_list[int(col)] for col in match], None
+
+    col_owner = {}
+    failed_need = None
+    for need, col in enumerate(match):
+        if col < 0 and failed_need is None:
+            failed_need = need
+        elif col >= 0:
+            col_owner[int(col)] = need
+
+    visited_cols = set()
+    queue = [failed_need]
+    seen_needs = {failed_need}
+    cursor = 0
+    while cursor < len(queue):
+        cur = queue[cursor]
+        cursor += 1
+        start, end = indptr[cur], indptr[cur + 1]
+        for col in row_slots[start:end]:
+            if col in visited_cols:
+                continue
+            visited_cols.add(col)
+            owner = col_owner.get(col)
+            if owner is not None and owner not in seen_needs:
+                seen_needs.add(owner)
+                queue.append(owner)
+    visited_slots = {cols_list[c] for c in visited_cols}
+    condition, path, slots = slots_by_need[failed_need]
+    blocked = [
+        dict(pool=pool, slot=slot, selector=condition.selector, reason='RESOURCE_ALREADY_RESERVED')
+        for pool, slot in sorted(visited_slots)[:16]
+    ]
+    available = sum(
+        slots_by_need[col_owner[slot_to_col[slot]]][1] == path
+        for slot in slots
+        if slot in slot_to_col and slot_to_col[slot] in col_owner
+    )
+    return False, None, (failed_need, path, available, blocked)
+
+
+def _solve_fixed_bipartite(slots_by_need):
+    try:
+        return _solve_fixed_bipartite_scipy(slots_by_need)
+    except ImportError:
+        return _solve_fixed_bipartite_python(slots_by_need)
+
+
 class _Search:
     def __init__(self, resources, coverage, budget):
         self.resources, self.coverage, self.budget = resources, coverage, budget
@@ -402,30 +509,67 @@ class _Search:
                 return False
             slots_by_need.extend([(condition, path, slots)] * condition.quantity)
 
-        # Augmenting paths can move a previous match when another demand has
-        # fewer options. Failure after all reassignments proves a shared shortage.
-        owners = {}
-
-        def assign(need, visited):
-            for slot in slots_by_need[need][2]:
-                if slot in visited:
-                    continue
-                visited.add(slot)
-                if slot not in owners or assign(owners[slot], visited):
-                    owners[slot] = need
-                    return True
-            return False
-
-        for need, (condition, path, slots) in enumerate(slots_by_need):
-            visited = set()
-            if not assign(need, visited):
-                blocked = [dict(pool=pool, slot=slot, selector=condition.selector, reason='RESOURCE_ALREADY_RESERVED')
-                           for pool, slot in sorted(visited)[:16]]
-                self.failure(dict(path=path, required=condition.quantity,
-                                  available=sum(slots_by_need[owners[slot]][1] == path for slot in slots),
-                                  selector=condition.selector, blocked=blocked, reason='RESOURCE_ALREADY_RESERVED'))
-                return True
+        feasible, _, failure = _solve_fixed_bipartite(slots_by_need)
+        if not feasible and failure is not None:
+            failed_need, path, available, blocked = failure
+            condition = slots_by_need[failed_need][0]
+            self.failure(dict(path=path, required=condition.quantity, available=available,
+                              selector=condition.selector, blocked=blocked, reason='RESOURCE_ALREADY_RESERVED'))
+            return True
         return False
+
+    def fixed_witness(self):
+        """Build a one-step distinct-entity witness for pure fixed-consumption ALL trees."""
+        demands = []
+        for condition, depth, path, _ in self.nodes:
+            if depth > self.budget.max_depth:
+                return None
+            if isinstance(condition, ConditionGroup):
+                if condition.op != 'all':
+                    return None
+                continue
+            if (condition.consume_mode != 'consume' or condition.distinct_group is not None
+                    or condition.state_origins is not None or condition.state_destination_replace is not None
+                    or condition.state_absent or not self.complete(condition)):
+                return None
+            demands.append((condition, path))
+        if len(demands) < 2 or sum(condition.quantity for condition, _ in demands) < 3 or sum(condition.quantity for condition, _ in demands) > 64:
+            return None
+
+        slots_by_need = []
+        for condition, path in demands:
+            stock = self.matching(condition)
+            if any(not self.resources[i].known for i in stock):
+                return None
+            slot_meta = {}
+            for i in stock:
+                resource = self.resources[i]
+                source = resource.source
+                resource_id = resource.resource_id or f'stock:{i}'
+                for copy in range(resource.quantity):
+                    slot_meta.setdefault((self.pools[i], copy), (source, resource_id))
+            if len(slot_meta) < condition.quantity or len(slot_meta) > 512:
+                return None
+            slots_by_need.extend([(condition, path, slot_meta)] * condition.quantity)
+
+        feasible, matched_slots, _ = _solve_fixed_bipartite(slots_by_need)
+        if not feasible:
+            return None
+        reservations = tuple(
+            dict(
+                slot=slot,
+                mode='consume',
+                start=STAGES.index(condition.stage),
+                end=3,
+                distinct_group=None,
+                source=slot_meta[slot][0],
+                resource_id=slot_meta[slot][1],
+                condition=path,
+                selector=condition.selector,
+            )
+            for (condition, path, slot_meta), slot in zip(slots_by_need, matched_slots)
+        )
+        return _State(reservations=reservations)
 
     def compatible(self, action, previous):
         if action["slot"] != previous["slot"]:
@@ -729,7 +873,16 @@ def solve_requirements(tree, resources, *, coverage=False, budget=SolverBudget()
                 and search.fixed_shortage()):
             stack.clear()
             break
-        result = search.advance(stack)
+        if (existential and coverage is True and continuation is None and search.steps == 1
+                and budget.max_solutions == 1):
+            witness = search.fixed_witness()
+            if witness is not None:
+                result = witness
+                stack.clear()
+            else:
+                result = search.advance(stack)
+        else:
+            result = search.advance(stack)
         if search.depth_blocked:
             break
         if result is None:
