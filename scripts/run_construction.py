@@ -130,13 +130,15 @@ def advance_construction(kernel, selection, checkpoint, *, pause_requested, stat
         pause_requested=pause_requested, _checkpoint=commit, **options)
 
 
-def isolate_trial_kernel(models, candidate_budget=None):
+def isolate_trial_kernel(models, candidate_budget=None, scoring_profile=None):
     from ygo_kito.autonomous_construction import AutonomousConstructionKernel
 
     original = models.kernel
     source_binding = dict(original.source_binding)
     if candidate_budget is not None:
         source_binding["construction_candidate_budget"] = candidate_budget
+    if scoring_profile and scoring_profile != "legacy":
+        source_binding["construction_scoring_profile"] = scoring_profile
     kernel = AutonomousConstructionKernel(models.builder, models.coordinator, assets=original.assets,
         host_available_ids=original.requested_ids, source_binding=source_binding,
         theme_minimum=original.theme_minimum, pool_limit=original.pool_limit,
@@ -228,9 +230,7 @@ def main(argv=None):
         saved = torch.load(args.checkpoint,map_location='cpu',weights_only=True)
         binding = json.loads(args.model_binding.read_text(encoding='utf-8'))
         models = CourseModels.from_state(saved['models'], assets=assets, expected_binding=binding)
-        kernel = isolate_trial_kernel(models, args.candidate_budget)
-        if args.scoring_profile != 'legacy':
-            kernel.source_binding['construction_scoring_profile'] = args.scoring_profile
+        kernel = isolate_trial_kernel(models, args.candidate_budget, scoring_profile=args.scoring_profile)
         device_receipt = prepare_inference_device(models, args.device)
         write_json(args.output/'device.json', device_receipt)
         status('inference_device', **device_receipt)

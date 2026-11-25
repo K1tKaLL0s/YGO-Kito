@@ -268,6 +268,48 @@ class AxisCognitionConstructionIntegrationTests(unittest.TestCase):
         self.assertTrue(meta["candidate_pool_supplemented"])
         self.assertIn(boosted_card, ids_pool)
 
+    def test_isolate_trial_kernel_binds_scoring_profile_before_check(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from scripts.run_construction import isolate_trial_kernel
+
+        seen = []
+
+        class FakeKernel:
+            def __init__(self, builder, coordinator, **kwargs):
+                seen.append(dict(kwargs.get("source_binding") or {}))
+                self.assets = kwargs.get("assets")
+                self.requested_ids = kwargs.get("host_available_ids")
+                self.source_binding = dict(kwargs.get("source_binding") or {})
+                self.theme_minimum = kwargs.get("theme_minimum")
+                self.pool_limit = kwargs.get("pool_limit")
+                self.candidate_limit = kwargs.get("candidate_limit")
+                self.allowed_theme_ids = kwargs.get("allowed_theme_ids")
+                self.updates = {}
+                self.graph_updates = {}
+
+        original_kernel = SimpleNamespace(
+            assets=None,
+            requested_ids=(),
+            source_binding={"existing": 1},
+            theme_minimum=1,
+            pool_limit=128,
+            candidate_limit=5,
+            allowed_theme_ids=None,
+            updates={"build_goal": 0},
+            graph_updates={"build_goal": 0},
+        )
+        fake_models = SimpleNamespace(kernel=original_kernel, builder=None, coordinator=None)
+        with patch("ygo_kito.autonomous_construction.AutonomousConstructionKernel", FakeKernel):
+            kernel_v11p = isolate_trial_kernel(fake_models, candidate_budget=5, scoring_profile="v11p")
+            fake_models.kernel = original_kernel
+            kernel_legacy = isolate_trial_kernel(fake_models, candidate_budget=5, scoring_profile="legacy")
+
+        self.assertEqual(seen[0].get("construction_scoring_profile"), "v11p")
+        self.assertEqual(kernel_v11p.source_binding.get("construction_scoring_profile"), "v11p")
+        self.assertNotIn("construction_scoring_profile", seen[1])
+        self.assertNotIn("construction_scoring_profile", kernel_legacy.source_binding)
+
 
 if __name__ == "__main__":
     unittest.main()
