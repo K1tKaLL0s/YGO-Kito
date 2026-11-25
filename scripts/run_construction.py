@@ -170,7 +170,15 @@ def main(argv=None):
     parser.add_argument('--basic-cb', action='store_true', help='Run existing basic CB only after static admission')
     parser.add_argument('--candidate-budget', type=int, choices=range(2,33), metavar='N',
         help='Generate at most N candidates per round (2–5 for new runs)')
+    parser.add_argument('--recognition-mode', choices=('off', 'observe', 'assist'), default='off',
+        help='Optional axis/generic recognition mode (default off)')
+    parser.add_argument('--axis-cognition-release', type=Path,
+        help='Path to verified axis_cognition release dir when --recognition-mode != off')
+    parser.add_argument('--axis-cognition-effect-blocks', type=Path,
+        help='Path to effect-blocks-v1.sqlite3 used by axis_cognition')
     args = parser.parse_args(argv)
+    if args.recognition_mode != 'off' and args.axis_cognition_release is None:
+        parser.error('--axis-cognition-release is required when --recognition-mode is observe or assist')
     if args.mode == 'development' and args.seconds is not None:
         parser.error('--seconds is an online deadline; development uses --slice-seconds internally')
     if args.iterations < 1 or args.iterations > 64:
@@ -265,8 +273,28 @@ def main(argv=None):
         with torch.no_grad():
             reference_cache = None if args.no_reference_cache else ConstructionReferenceCache(
                 args.workspace / 'construction-reference-cache')
+            rec_provider = None
+            rec_load_seconds = 0.0
+            if args.recognition_mode != 'off':
+                from ygo_kito.construction_recognition import AxisCognitionRecognitionProvider
+                rec_t0 = time.perf_counter()
+                eb_path = args.axis_cognition_effect_blocks
+                if eb_path is None:
+                    win_eb = Path(r'N:\YGO-Kito\_local_cpu_20261027\assets\effect-blocks\effect-blocks-v1.sqlite3')
+                    wsl_eb = Path('/mnt/n/YGO-Kito/_local_cpu_20261027/assets/effect-blocks/effect-blocks-v1.sqlite3')
+                    eb_path = wsl_eb if wsl_eb.exists() else win_eb
+                rec_provider = AxisCognitionRecognitionProvider.from_release_dir(
+                    args.axis_cognition_release,
+                    cards_cdb=args.workspace / 'cards.cdb',
+                    effect_blocks_db=eb_path,
+                    lflist_path=args.workspace / 'lflist.conf',
+                    device=str(models.device),
+                    banlist_section=environment['banlist_section'],
+                )
+                rec_load_seconds = round(time.perf_counter() - rec_t0, 4)
             result = advance_construction(kernel, selection, checkpoint, pause_requested=lambda: pause, status=status,
                 basic_cb_enabled=args.basic_cb,
+                recognition_provider=rec_provider, recognition_mode=args.recognition_mode,
                 run_mode=args.mode,seconds=args.seconds,slice_seconds=args.slice_seconds,
                 max_iterations=args.iterations, _reference_cache=reference_cache)
         write_json(args.output / "native-rule-checks.json", assets.construction_rules.report())
@@ -306,6 +334,11 @@ def main(argv=None):
             candidate_counts={z:len((candidate or {}).get('deck',{}).get(z,())) for z in ('main','extra','side')},
             listing_complete=listing_complete, pending_candidate_exports=pending_exports,
             quality=(candidate or {}).get('quality_evaluation',{}).get('total'),
+            recognition_summary=(
+                {'mode': args.recognition_mode, 'release_id': rec_provider.release_id,
+                 'load_seconds': rec_load_seconds, 'stats': dict(rec_provider.stats)}
+                if rec_provider is not None else {'mode': args.recognition_mode}
+            ),
             artifact_directory=str(args.output))
         write_json(args.output/'summary.json',summary)
         status('finished',status=summary['status'],stop_reason=summary['stop_reason'],

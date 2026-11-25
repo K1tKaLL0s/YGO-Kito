@@ -4,8 +4,11 @@ Only input-free, fully known supplies without prerequisite claims are delegated
 here. All other relations retain the existing conservative evaluation path.
 """
 
-from collections import defaultdict
+from collections import Counter, defaultdict
+from pathlib import Path
+import time
 
+from .card_identity import rule_name_id
 from .multifactor.conditions import Condition, ConditionGroup, Resource
 from .validation import ContractError
 
@@ -60,6 +63,411 @@ class ConstructionRecognitionProvider:
         analyzer = self.analyzer or RoleAnalyzer(CatalogRecognitionFacts(assets))
         return analyzer.analyze_deck(DeckSpec(**{z: tuple(sorted(Counter(getattr(deck, z)).items()))
                                                for z in ('main', 'extra', 'side')}), context)
+
+
+class AxisCognitionRecognitionProvider:
+    """Adapter bridging the trained M1 Plan C `axis_cognition` runtime into `ygo-construction`.
+
+    Respects strict task boundaries: reads only `task`, `base`, `assets.rows`, and
+    on-demand `assets.limits` (never reads user reference decks).
+    """
+
+    def __init__(self, runtime, *, release_id=None):
+        self.runtime = runtime
+        self.release_id = release_id or runtime.manifest.manifest_id
+        self._analysis_cache = {}
+        self._boost_cache = {}
+        self._group_cache = {}
+        self.stats = {
+            "analyze_calls": 0,
+            "analyze_seconds": 0.0,
+            "cache_hits": 0,
+            "retrieval_calls": 0,
+            "retrieval_seconds": 0.0,
+            "group_calls": 0,
+            "group_seconds": 0.0,
+        }
+
+    @classmethod
+    def from_release_dir(
+        cls,
+        release_dir,
+        *,
+        cards_cdb,
+        effect_blocks_db,
+        lflist_path=None,
+        device="cpu",
+        banlist_section="2022.7",
+    ):
+        import json
+        from .axis_cognition import (
+            AxisCognitionRuntime,
+            CalibratedNeuralScorer,
+            CardFactStore,
+            PredicateInvertedIndex,
+            VersionManifest,
+        )
+
+        rel_dir = Path(release_dir)
+        meta = json.loads((rel_dir / "release_metadata.json").read_text("utf-8"))
+        store = CardFactStore(
+            Path(cards_cdb),
+            Path(effect_blocks_db),
+            Path(lflist_path) if lflist_path else None,
+            banlist_section=banlist_section,
+        )
+        pred = PredicateInvertedIndex(store)
+        scorer = CalibratedNeuralScorer.from_checkpoint(
+            rel_dir / meta["checkpoint_file"],
+            rel_dir / meta["calibration_file"],
+            store,
+            pred,
+            device=device,
+            expected_ckpt_sha256=meta.get("checkpoint_sha256"),
+            expected_cal_sha256=meta.get("calibration_sha256"),
+        )
+        manifest = VersionManifest(
+            manifest_id=meta["release_id"],
+            code_version=meta.get("schema_version", "1.3.2"),
+            base_model_sha256=meta.get("checkpoint_sha256"),
+            env_head_sha256=None,
+            card_db_sha256=store.cards_sha256,
+            scripts_sha256="b83db1c",
+            rule_version="MR2020",
+            index_sha256=None,
+            split_sha256=None,
+        )
+        rt = AxisCognitionRuntime(
+            store=store,
+            pred=pred,
+            manifest=manifest,
+            scorer=scorer,
+            release_metadata=meta,
+        )
+        return cls(rt, release_id=meta["release_id"])
+
+    @staticmethod
+    def _banlist_limits(assets):
+        raw = getattr(assets, "limits", None)
+        return {int(k): int(v) for k, v in raw.items()} if isinstance(raw, dict) else None
+
+    def _analyze_cached(self, deck_counts, ban_limits):
+        from .build_contracts import digest
+
+        key = (
+            digest(sorted((int(k), int(v)) for k, v in deck_counts.items())),
+            digest(sorted(ban_limits.items())) if ban_limits else "ignored",
+        )
+        cached = self._analysis_cache.get(key)
+        if cached is not None:
+            self.stats["cache_hits"] += 1
+            return cached
+        t0 = time.perf_counter()
+        res = self.runtime.analyze_deck(deck_counts, banlist_limits=ban_limits, top_k=10, use_cache=False)
+        self.stats["analyze_calls"] += 1
+        self.stats["analyze_seconds"] = round(self.stats["analyze_seconds"] + (time.perf_counter() - t0), 4)
+        self._analysis_cache[key] = res
+        return res
+
+    def analyze_candidate(self, task, deck, assets, *, mode):
+        from .build_contracts import digest
+        from .multifactor import CapabilityStatus, DeckAnalysis
+
+        summary = {}
+        deck_counts = Counter()
+        for section in ("main", "extra", "side"):
+            cards_list = list(getattr(deck, section) or ())
+            sec_counts = Counter(int(c) for c in cards_list)
+            total = sum(sec_counts.values())
+            summary[section] = dict(
+                status="known",
+                count=total,
+                reason_code="ACTUAL_SECTION_COUNT",
+                density_status="not_applicable" if total == 0 else "known",
+                cards=[
+                    dict(card_id=cid, copies=cnt, density=cnt / total)
+                    for cid, cnt in sorted(sec_counts.items())
+                ],
+            )
+            if section in ("main", "extra"):
+                deck_counts.update(sec_counts)
+
+        ban_limits = self._banlist_limits(assets)
+        out = self._analyze_cached(dict(deck_counts), ban_limits)
+        cap = CapabilityStatus(
+            "available",
+            producer="axis_cognition_plan_c_v1.3.2",
+            version=self.release_id,
+            evidence_refs=("m1_signoff_20261125",),
+            validated=True,
+            calibrated=True,
+        )
+
+        units = []
+        best_prob = {}
+        memberships = []
+        for ax in out.get("emitted_axes", ()):
+            prob = float(ax.get("probability", 0.0))
+            mem_refs = tuple(ax.get("members") or ())
+            units.append({
+                "unit_id": ax.get("candidate_id"),
+                "members": list(mem_refs),
+                "member_names": list(ax.get("member_names") or ()),
+                "function": ax.get("derived_function", "unknown"),
+                "probability": round(prob, 4),
+                "contribution_score": None,
+            })
+            for ref in mem_refs:
+                if ref.startswith("card:") and ref[5:].isdigit():
+                    cid = int(ref[5:])
+                    best_prob[cid] = max(best_prob.get(cid, 0.0), prob)
+                    memberships.append({"card_id": cid, "unit_id": ax.get("candidate_id"), "probability": round(prob, 4)})
+
+        raw_preds = tuple(
+            {"task": "mechanism", "subject": (f"card:{cid}",), "coordinate": "axis_member", "value": round(p, 4)}
+            for cid, p in sorted(best_prob.items())
+        )
+        app_preds = tuple(
+            {"task": "mechanism", "subject": (f"card:{cid}",), "coordinate": "axis_member", "value": True}
+            for cid in sorted(best_prob)
+        )
+        return DeckAnalysis(
+            context_ref=task.sha256,
+            mode=mode,
+            declared_goal=_goal(task),
+            capabilities={"mechanism": cap.to_dict()},
+            deck_summary=summary,
+            units=tuple(units),
+            axis_memberships=tuple(memberships),
+            derived_summary={
+                "banlist_mode": out.get("banlist_mode"),
+                "emitted_axes_count": len(units),
+                "standalone_generics": list(out.get("standalone_generics") or ()),
+                "candidate_overflow": False,
+            },
+            raw_prediction=raw_preds,
+            calibrated_scores=raw_preds,
+            applied_prediction=app_preds,
+            explanation_refs=("axis_cognition:m1_signoff_20261125",),
+        )
+
+    def _anchor_cards(self, task, base, assets, scopes):
+        from .build_semantics import matches as public_matches
+
+        anchors = set()
+        if base is not None:
+            anchors.update(int(c) for c in (base.main + base.extra))
+        for req in task.requirements:
+            anchors.add(int(req["card_id"]))
+        predicates = [dict(field=s.field, value=s.value) for s in (scopes or ())]
+        if task.goal.get("kind") == "deck_constraints":
+            predicates.extend(
+                r["predicate"] for r in task.goal.get("constraints", ())
+                if r.get("minimum", 0) > 0 and isinstance(r.get("predicate"), dict)
+            )
+        if predicates:
+            for code in task.pool:
+                row = assets.rows.get(code)
+                if row and any(public_matches(row, p) for p in predicates):
+                    anchors.add(int(code))
+        return sorted(anchors)
+
+    def retrieval_boosts(self, task, base, assets, scopes=()):
+        """Compute bounded `[−0.2, 2.0]` retrieval priority boosts over `task.pool` using Plan C's inverted index."""
+        from .build_contracts import digest
+
+        ban_limits = self._banlist_limits(assets)
+        key = (
+            task.sha256,
+            digest(base.to_dict()) if base is not None else "none",
+            digest(sorted(ban_limits.items())) if ban_limits else "ignored",
+        )
+        if key in self._boost_cache:
+            return self._boost_cache[key]
+
+        t0 = time.perf_counter()
+        store = self.runtime.store
+        pred = self.runtime.pred
+        anchors = self._anchor_cards(task, base, assets, scopes)
+
+        anchor_fields = set()
+        anchor_scs = set()
+        anchor_refs = set()
+        anchor_names = set()
+        anchor_roles = set()
+        anchor_races = set()
+        anchor_attrs = set()
+        anchor_ritual = False
+        for cid in anchors:
+            fact = store.get(cid)
+            if fact is None:
+                continue
+            anchor_fields.update(fact.archetype_fields)
+            anchor_scs.update(fact.archetype_setcodes)
+            anchor_refs.update(fact.quoted_refs)
+            if fact.name:
+                anchor_names.add(fact.name)
+            anchor_roles.update(fact.semantic_roles)
+            if fact.race:
+                anchor_races.add(fact.race)
+            if fact.attribute:
+                anchor_attrs.add(fact.attribute)
+            if fact.mentions_ritual:
+                anchor_ritual = True
+
+        # Precompute card sets linked directly via inverted index
+        field_hits = set().union(*(pred.by_field.get(f, set()) for f in anchor_fields)) if anchor_fields else set()
+        sc_hits = set().union(*(pred.by_setcode.get(sc, set()) for sc in anchor_scs)) if anchor_scs else set()
+        named_by_anchor = set().union(*(pred.by_name.get(q, set()) for q in anchor_refs)) if anchor_refs else set()
+        names_anchor = set().union(*(pred.by_quoted_ref.get(n, set()) for n in anchor_names)) if anchor_names else set()
+        names_anchor_field = set().union(*(pred.by_quoted_ref.get(f, set()) for f in anchor_fields)) if anchor_fields else set()
+        explicit_hits = named_by_anchor | names_anchor | names_anchor_field
+        archetype_hits = field_hits | sc_hits
+
+        grave_fusion_engine = bool(anchor_roles & {"fusion", "send_grave", "cost_send_grave", "recover"})
+        boosts = {}
+        for code in task.pool:
+            lim = store.limit_for(int(code), custom_limits=ban_limits)
+            if lim <= 0:
+                continue
+            fact = store.get(int(code))
+            if fact is None:
+                continue
+            score = 0.0
+            roles = set(fact.semantic_roles)
+            is_arch = code in archetype_hits
+            is_ref = code in explicit_hits
+            if is_ref:
+                score += 1.25
+            if is_arch:
+                score += 1.15
+            if (is_ref or is_arch) and (roles & {"search", "special_summon", "send_grave", "recover", "fusion", "synchro", "xyz", "link"}):
+                score += 0.25
+            if (is_ref or is_arch) and fact.is_extra:
+                score += 0.20
+            if anchor_ritual and fact.mentions_ritual:
+                score += 0.70
+
+            if not (is_ref or is_arch):
+                if fact.generic_role == "generic_extra":
+                    score += 0.78
+                elif fact.generic_role == "handtrap":
+                    score += 0.72
+                elif fact.generic_role == "board_breaker":
+                    score += 0.62
+                elif fact.generic_role == "consistency_spell":
+                    score += 0.58
+                elif fact.generic_role == "trap_disruption":
+                    score += 0.52
+                elif fact.generic_role == "normal_filler":
+                    score -= 0.25
+                elif grave_fusion_engine and ({"send_grave", "cost_send_grave", "recover", "fusion"} & roles):
+                    # Synergistic graveyard/fusion extenders (e.g., Shaddoll/Dark/Mill support)
+                    if fact.is_monster and ((fact.attribute in anchor_attrs) or (fact.race in anchor_races) or fact.is_extra):
+                        score += 0.55
+                    else:
+                        score += 0.30
+                elif fact.is_monster and (fact.attribute in anchor_attrs or fact.race in anchor_races) and ("special_summon" in roles or "search" in roles):
+                    score += 0.22
+
+            if score > 0.0:
+                score += 0.05 * min(3, lim)
+            boosts[int(code)] = round(max(-0.25, min(2.0, score)), 4)
+
+        self.stats["retrieval_calls"] += 1
+        self.stats["retrieval_seconds"] = round(self.stats["retrieval_seconds"] + (time.perf_counter() - t0), 4)
+        self._boost_cache[key] = boosts
+        return boosts
+
+    def propose_mechanism_groups(self, task, base, assets, candidate_ids):
+        """Return up to 4 validated `axis_ideas` mechanism packages discovered by Plan C inside `task.pool`."""
+        from .build_contracts import digest
+        from .build_pipeline import EXTRA_TYPES
+
+        if base is None:
+            return ()
+        pool_set = set(task.pool)
+        ban_limits = self._banlist_limits(assets)
+        key = (
+            task.sha256,
+            digest(base.to_dict()),
+            digest(sorted(ban_limits.items())) if ban_limits else "ignored",
+        )
+        if key in self._group_cache:
+            return self._group_cache[key]
+
+        t0 = time.perf_counter()
+        boosts = self.retrieval_boosts(task, base, assets)
+        base_main = Counter(int(c) for c in base.main)
+        base_extra = Counter(int(c) for c in base.extra)
+        deck_counts = Counter(base_main + base_extra)
+
+        top_pool = sorted(
+            (int(c) for c in candidate_ids if int(c) in pool_set and int(c) not in deck_counts and self.runtime.store.limit_for(int(c), custom_limits=ban_limits) > 0),
+            key=lambda c: (-boosts.get(c, 0.0), c),
+        )[:48]
+        for c in top_pool:
+            deck_counts[c] = 1
+
+        out = self.runtime.analyze_deck(dict(deck_counts), banlist_limits=ban_limits, top_k=8, use_cache=False)
+        groups = []
+        seen_ids = set()
+        for ax in out.get("emitted_axes", ()):
+            if float(ax.get("probability", 0.0)) < 0.65:
+                continue
+            cids = [
+                int(ref[5:]) for ref in (ax.get("members") or ())
+                if ref.startswith("card:") and ref[5:].isdigit() and int(ref[5:]) in pool_set
+            ]
+            if len(cids) < 2:
+                continue
+            new_cids = [c for c in cids if deck_counts.get(c, 0) > 0 and (base_main[c] + base_extra[c]) == 0]
+            if not new_cids:
+                continue
+            keep_existing = [c for c in cids if (base_main[c] + base_extra[c]) > 0]
+            ordered = (new_cids[:4] + keep_existing[:2])[:6]
+            if len(ordered) < 2:
+                continue
+            pkg = {"main": Counter(), "extra": Counter(), "side": Counter()}
+            total_cards = 0
+            for c in ordered:
+                if total_cards >= 6:
+                    break
+                row = assets.rows.get(c)
+                if not row:
+                    continue
+                lim = min(3, int(assets.limits.get(rule_name_id(assets.rows, c), 3)))
+                if lim <= 0:
+                    continue
+                zone = "extra" if (row["type"] & EXTRA_TYPES) else "main"
+                if task.sizes[zone] == 0:
+                    continue
+                cur = base_main[c] + base_extra[c]
+                cnt = min(lim, max(1, cur))
+                if total_cards + cnt > 6:
+                    cnt = max(0, 6 - total_cards)
+                if cnt > 0:
+                    pkg[zone][c] = cnt
+                    total_cards += cnt
+            if total_cards < 2 or not (pkg["main"] or pkg["extra"]):
+                continue
+            sig = tuple(sorted((z, c, n) for z in ("main", "extra") for c, n in pkg[z].items()))
+            if sig in seen_ids:
+                continue
+            seen_ids.add(sig)
+            groups.append({
+                "group_id": f"axis_cog_{len(groups)}_{ax['candidate_id'][-8:]}",
+                "zones": {z: dict(pkg[z]) for z in ("main", "extra", "side")},
+                "source": "axis_cognition_plan_c_v1.3.2",
+            })
+            if len(groups) >= 4:
+                break
+
+        res = tuple(groups)
+        self.stats["group_calls"] += 1
+        self.stats["group_seconds"] = round(self.stats["group_seconds"] + (time.perf_counter() - t0), 4)
+        self._group_cache[key] = res
+        return res
 
 
 def _goal(task):

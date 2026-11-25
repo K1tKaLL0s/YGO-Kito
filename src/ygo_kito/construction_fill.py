@@ -442,12 +442,23 @@ def _fill_with_existing(session, assets, *, role="build_goal", base=None, models
         query_options['recognized_cards'] = recognized_mechanism_cards(incumbent_recognition, task, base)
     if pending_quality is None and len(task.pool) > 128:
         from .construction_retrieval import candidate_ids
+        boosts = (
+            recognition_provider.retrieval_boosts(task, base, assets, scopes=scopes)
+            if (recognition_mode == 'assist' and recognition_provider is not None and hasattr(recognition_provider, 'retrieval_boosts'))
+            else None
+        )
         ids, retrieval = candidate_ids(task, assets, session.logic, base=base, scopes=scopes,
             cursor=query_cursor, limit=retrieval_limit,
             catalog=layer_adapter.catalog if layer_adapter is not None else None,
-            theme_profile=quality_policy.get('quality',{}).get('theme_profile'))
+            theme_profile=quality_policy.get('quality',{}).get('theme_profile'),
+            recognition_boosts=boosts)
         query_options['candidate_ids'] = ids
         generation_trace['retrieval'] = retrieval
+    if pending_quality is None and recognition_mode == 'assist' and recognition_provider is not None and base is not None and hasattr(recognition_provider, 'propose_mechanism_groups'):
+        rec_groups = recognition_provider.propose_mechanism_groups(task, base, assets, query_options.get('candidate_ids', task.pool))
+        if rec_groups:
+            mechanism_groups = tuple(mechanism_groups or ()) + tuple(rec_groups)
+            generation_trace['axis_cognition_groups'] = len(rec_groups)
     if pending_quality is None and scopes and layer_adapter is not None:
         from .build_semantics import matches as public_matches
         ids = query_options.get('candidate_ids', task.pool)

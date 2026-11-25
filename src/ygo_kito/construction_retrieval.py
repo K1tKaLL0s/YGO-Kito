@@ -9,7 +9,7 @@ from .effect_mechanisms import MechanismCatalog
 from .validation import ContractError, integer
 
 
-def candidate_ids(task, assets, graph, *, base=None, scopes=(), cursor=0, limit=128, catalog=None, theme_profile=None):
+def candidate_ids(task, assets, graph, *, base=None, scopes=(), cursor=0, limit=128, catalog=None, theme_profile=None, recognition_boosts=None):
     """Retrieve after coarse logic; a result never replaces BuildTask.pool.
 
     Explicit counts, graph functions and actual missing components determine
@@ -61,9 +61,15 @@ def candidate_ids(task, assets, graph, *, base=None, scopes=(), cursor=0, limit=
         hits = [node.node_id for node in scoped if dependencies.draft_matches(code, node, records=records)]
         for node_id in hits:
             scoped_matches[node_id].add(code)
-        rank[code] = (int(any(matches(assets.rows[code], p) for p in requests)),
-                      len(hits), len(wanted & tags),
-                      int(any(public_matches(assets.rows[code], p) for p in predicates)), -position)
+        boost = round(float(recognition_boosts.get(code, 0.0)), 4) if recognition_boosts is not None else None
+        if boost is None:
+            rank[code] = (int(any(matches(assets.rows[code], p) for p in requests)),
+                          len(hits), len(wanted & tags),
+                          int(any(public_matches(assets.rows[code], p) for p in predicates)), -position)
+        else:
+            rank[code] = (int(any(matches(assets.rows[code], p) for p in requests)),
+                          len(hits), boost, len(wanted & tags),
+                          int(any(public_matches(assets.rows[code], p) for p in predicates)), -position)
     ranked = sorted(task.pool, key=lambda c: rank[c], reverse=True)
     # Keep room for the ordinary dependency recall, and for cards that did not
     # occur in an earlier query. Limits govern this batch, never future queries.
