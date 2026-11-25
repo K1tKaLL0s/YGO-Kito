@@ -442,6 +442,59 @@ def _fill_with_existing(session, assets, *, role="build_goal", base=None, models
         query_options['recognized_cards'] = recognized_mechanism_cards(incumbent_recognition, task, base)
     if pending_quality is None and len(task.pool) > 128:
         from .construction_retrieval import candidate_ids
+        rec_catalog = layer_adapter.catalog if layer_adapter is not None else getattr(binding_provider, 'semantic_catalog', None)
+        rec_theme_profile = quality_policy.get('quality', {}).get('theme_profile')
+        candidate_pool = None
+        if recognition_mode == 'assist' and recognition_provider is not None and hasattr(recognition_provider, 'screen_candidates'):
+            candidate_pool = recognition_provider.screen_candidates(
+                task,
+                session.logic,
+                base,
+                assets,
+                scopes=scopes,
+                theme_profile=rec_theme_profile,
+                limit=retrieval_limit,
+                catalog=rec_catalog,
+            )
+            gaps = []
+            for slot in (review_slots or ()):
+                if not isinstance(slot, dict):
+                    continue
+                if slot.get('reason') in ('proven_no_contribution', 'missing_support') and isinstance(slot.get('card'), int):
+                    gaps.append({
+                        'kind': 'dead_slot',
+                        'card_id': int(slot['card']),
+                        'zone': slot.get('zone', 'main'),
+                        'reason': slot.get('reason'),
+                    })
+            for fn in (candidate_pool.get('unfilled_functions') or ()):
+                gaps.append({'kind': 'unfilled_function', 'function': fn})
+            if gaps and hasattr(recognition_provider, 'supplement_candidates'):
+                supplement = recognition_provider.supplement_candidates(
+                    task,
+                    session.logic,
+                    base,
+                    assets,
+                    candidate_pool,
+                    gaps,
+                    scopes=scopes,
+                    theme_profile=rec_theme_profile,
+                    limit=min(48, retrieval_limit),
+                    catalog=rec_catalog,
+                )
+                candidate_pool = supplement.get('merged_candidate_pool') or candidate_pool
+                generation_trace['axis_cognition_supplement'] = {
+                    'supplement_round': supplement.get('supplement_round'),
+                    'added_count': len(supplement.get('added_ids') or ()),
+                    'addressed_gaps': list(supplement.get('addressed_gaps') or ()),
+                    'remaining_gaps': list(supplement.get('remaining_gaps') or ()),
+                }
+            generation_trace['candidate_pool'] = {
+                'construction_pool_sha256': candidate_pool.get('construction_pool_sha256'),
+                'screened_count': candidate_pool.get('screened_count'),
+                'unfilled_functions': list(candidate_pool.get('unfilled_functions') or ()),
+                'banlist_mode': candidate_pool.get('banlist_mode'),
+            }
         boosts = (
             recognition_provider.retrieval_boosts(task, base, assets, scopes=scopes)
             if (recognition_mode == 'assist' and recognition_provider is not None and hasattr(recognition_provider, 'retrieval_boosts'))
@@ -450,8 +503,9 @@ def _fill_with_existing(session, assets, *, role="build_goal", base=None, models
         ids, retrieval = candidate_ids(task, assets, session.logic, base=base, scopes=scopes,
             cursor=query_cursor, limit=retrieval_limit,
             catalog=layer_adapter.catalog if layer_adapter is not None else None,
-            theme_profile=quality_policy.get('quality',{}).get('theme_profile'),
-            recognition_boosts=boosts)
+            theme_profile=rec_theme_profile,
+            recognition_boosts=boosts,
+            candidate_pool=candidate_pool)
         query_options['candidate_ids'] = ids
         generation_trace['retrieval'] = retrieval
     if pending_quality is None and recognition_mode == 'assist' and recognition_provider is not None and base is not None and hasattr(recognition_provider, 'propose_mechanism_groups'):

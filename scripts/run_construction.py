@@ -172,6 +172,8 @@ def main(argv=None):
         help='Generate at most N candidates per round (2–5 for new runs)')
     parser.add_argument('--recognition-mode', choices=('off', 'observe', 'assist'), default='off',
         help='Optional axis/generic recognition mode (default off)')
+    parser.add_argument('--scoring-profile', choices=('legacy', 'v11p'), default='legacy',
+        help='Optional host construction quality scoring profile (default legacy)')
     parser.add_argument('--axis-cognition-release', type=Path,
         help='Path to verified axis_cognition release dir when --recognition-mode != off')
     parser.add_argument('--axis-cognition-effect-blocks', type=Path,
@@ -227,6 +229,8 @@ def main(argv=None):
         binding = json.loads(args.model_binding.read_text(encoding='utf-8'))
         models = CourseModels.from_state(saved['models'], assets=assets, expected_binding=binding)
         kernel = isolate_trial_kernel(models, args.candidate_budget)
+        if args.scoring_profile != 'legacy':
+            kernel.source_binding['construction_scoring_profile'] = args.scoring_profile
         device_receipt = prepare_inference_device(models, args.device)
         write_json(args.output/'device.json', device_receipt)
         status('inference_device', **device_receipt)
@@ -334,6 +338,7 @@ def main(argv=None):
             candidate_counts={z:len((candidate or {}).get('deck',{}).get(z,())) for z in ('main','extra','side')},
             listing_complete=listing_complete, pending_candidate_exports=pending_exports,
             quality=(candidate or {}).get('quality_evaluation',{}).get('total'),
+            scoring_profile=args.scoring_profile,
             recognition_summary=(
                 {'mode': args.recognition_mode, 'release_id': rec_provider.release_id,
                  'load_seconds': rec_load_seconds, 'stats': dict(rec_provider.stats)}

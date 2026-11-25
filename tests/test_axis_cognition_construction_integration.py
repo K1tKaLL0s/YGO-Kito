@@ -161,6 +161,113 @@ class AxisCognitionConstructionIntegrationTests(unittest.TestCase):
         self.assertNotIn(boosted_card, ids_plain)
         self.assertIn(boosted_card, ids_boosted)
 
+    def test_host_construction_quality_scoring_profiles(self):
+        from ygo_kito.construction_progress import host_construction_quality
+        from ygo_kito.validation import ContractError
+
+        legacy_policy, _ = host_construction_quality(self.real_task)
+        self.assertEqual(legacy_policy["source"], "host:2026-11-08-construction-formal-plan")
+        self.assertNotIn("dead_penalty", legacy_policy["quality"])
+        self.assertNotIn("volume_utility", legacy_policy["quality"])
+
+        legacy_explicit, _ = host_construction_quality(self.real_task, scoring_profile="legacy")
+        self.assertEqual(legacy_explicit, legacy_policy)
+
+        v11p_policy, _ = host_construction_quality(self.real_task, scoring_profile="v11p")
+        self.assertEqual(v11p_policy["source"], "host:2026-11-25-construction-v11p")
+        self.assertEqual(v11p_policy["quality"]["side_weight"], 0.75)
+        self.assertEqual(v11p_policy["quality"]["dead_penalty"]["mode"], "two_band")
+        self.assertEqual(v11p_policy["quality"]["dead_penalty"]["threshold"], 5)
+        self.assertEqual(v11p_policy["quality"]["dead_penalty"]["high"], 40.0)
+        self.assertIn("side_scoring", v11p_policy["quality"])
+        self.assertIn("volume_utility", v11p_policy["quality"])
+
+        with self.assertRaises(ContractError):
+            host_construction_quality(self.real_task, scoring_profile="unknown_profile")
+
+    def test_dual_pool_screen_supplement_and_retrieval_handoff(self):
+        from ygo_kito.construction_logic import ConstructionLogic, LogicMetadata, LogicNode, LogicTag, ThemeScope
+        from ygo_kito.construction_recognition import build_construction_pool
+        from ygo_kito.construction_retrieval import candidate_ids
+
+        logic = ConstructionLogic(
+            logic_id="tear_v14_handoff",
+            nodes=(
+                LogicNode(
+                    node_id="n_fusion",
+                    tags=(LogicTag("effect", "融合召唤"), LogicTag("effect", "卡组送墓")),
+                    metadata=(LogicMetadata(source="test_axis_cognition_construction_integration"),),
+                ),
+            ),
+            connectors=(),
+            entry_nodes=("n_fusion",),
+            goal_nodes=("n_fusion",),
+        )
+        scopes = (ThemeScope("setcode:181", "setcode", 0x181, "test"),)
+        cpool = build_construction_pool(self.real_task, logic, scopes=scopes)
+        self.assertEqual(cpool["schema_version"], "construction-pool-v1")
+        pool_text = str(cpool)
+        for forbidden_cid in ("572850", "73956664", "37961969", "92731385"):
+            self.assertNotIn(forbidden_cid, pool_text)
+
+        base = DeckParts(main=(572850, 73956664), extra=(92731385,), side=())
+        screened = self.provider.screen_candidates(
+            self.real_task,
+            logic,
+            base,
+            self.real_assets,
+            scopes=scopes,
+            limit=128,
+        )
+        self.assertEqual(screened["kind"], "candidate_card_pool")
+        self.assertLessEqual(screened["screened_count"], 128)
+        self.assertIn(37961969, screened["candidate_ids"])
+
+        dead_candidate = next(cid for cid in screened["candidate_ids"] if cid not in (572850, 73956664, 92731385, 37961969))
+        gaps = [
+            {"kind": "dead_slot", "card_id": dead_candidate, "zone": "main"},
+            {"kind": "unfilled_function", "function": "妨碍"},
+        ]
+        supplemented = self.provider.supplement_candidates(
+            self.real_task,
+            logic,
+            base,
+            self.real_assets,
+            screened,
+            gaps,
+            scopes=scopes,
+            limit=32,
+        )
+        merged = supplemented["merged_candidate_pool"]
+        self.assertIn(dead_candidate, supplemented["excluded_dead_cards"])
+        self.assertNotIn(dead_candidate, merged["candidate_ids"])
+        self.assertGreaterEqual(self.provider.stats["screen_calls"], 1)
+        self.assertGreaterEqual(self.provider.stats["supplement_calls"], 1)
+
+        # Verify candidate_ids consumes a CandidateCardPool cleanly on full CourseAssets fixture
+        task, assets, graph, _, _, _ = layer_fixture()
+        session = session_for(task, graph)
+        ids_plain, _ = candidate_ids(task, assets, session.logic, limit=20)
+        boosted_card = next(c for c in reversed(task.pool) if c not in ids_plain)
+        fixture_pool = {
+            "construction_pool_sha256": merged["construction_pool_sha256"],
+            "screened_count": 1,
+            "supplement_round": 1,
+            "candidates": [{"card_id": boosted_card, "score": 6.0}],
+        }
+        ids_pool, meta = candidate_ids(
+            task,
+            assets,
+            session.logic,
+            limit=20,
+            candidate_pool=fixture_pool,
+        )
+        self.assertTrue(meta["task_pool_unchanged"])
+        self.assertEqual(meta["candidate_pool_sha256"], merged["construction_pool_sha256"])
+        self.assertEqual(meta["candidate_pool_screened_count"], 1)
+        self.assertTrue(meta["candidate_pool_supplemented"])
+        self.assertIn(boosted_card, ids_pool)
+
 
 if __name__ == "__main__":
     unittest.main()

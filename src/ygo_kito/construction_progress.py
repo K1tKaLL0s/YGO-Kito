@@ -233,15 +233,20 @@ def specified_course_reference(period_id, theme_id):
 
 
 def host_construction_quality(task, *, period_id=None, theme_id=None, catalog=None,
-                              theme=None, goal_tags=(), reference_id=None, interruption_bonus=False):
+                              theme=None, goal_tags=(), reference_id=None, interruption_bonus=False,
+                              scoring_profile=None):
     """Fix automatic goals before candidate generation; references are explicit."""
     from .construction_quality import (
-        FUNCTIONAL_QUALITY_VERSION, FUNCTIONAL_QUALITY_VERSION_V5, FUNCTION_DICTIONARY_VERSION, FUNCTIONAL_SCOPE,
+        DEAD_PENALTY_TWO_BAND, FUNCTIONAL_QUALITY_VERSION, FUNCTIONAL_QUALITY_VERSION_V5,
+        FUNCTION_DICTIONARY_VERSION, FUNCTIONAL_SCOPE,
         INTERRUPTION_HAS_WEIGHT, INTERRUPTION_SUPPORTED_WEIGHT,
+        side_scoring_defaults, volume_utility_defaults,
     )
     from .construction_theme import derive_theme_profile, automatic_rules
     if type(interruption_bonus) is not bool:
         raise ContractError('interruption_bonus requires a bool')
+    if scoring_profile not in (None, 'legacy', 'v11p'):
+        raise ContractError('unsupported construction scoring profile')
     profile = derive_theme_profile(task, catalog, theme=theme, theme_id=theme_id, goal_tags=goal_tags)
     quality_spec = dict(
         evaluator_version=FUNCTIONAL_QUALITY_VERSION_V5 if interruption_bonus else FUNCTIONAL_QUALITY_VERSION,
@@ -254,7 +259,20 @@ def host_construction_quality(task, *, period_id=None, theme_id=None, catalog=No
             'has_interruption_weight': INTERRUPTION_HAS_WEIGHT,
             'supported_interruption_weight': INTERRUPTION_SUPPORTED_WEIGHT,
         }
-    policy = dict(version='construction-host-functional-v2', source='host:2026-11-08-construction-formal-plan',
+    source = 'host:2026-11-08-construction-formal-plan'
+    if scoring_profile == 'v11p':
+        quality_spec['side_scoring'] = side_scoring_defaults()
+        quality_spec['side_weight'] = 0.75
+        quality_spec['dead_penalty'] = {
+            'mode': DEAD_PENALTY_TWO_BAND,
+            'start': 1.0,
+            'step': 0.5,
+            'threshold': 5,
+            'high': 40.0,
+        }
+        quality_spec['volume_utility'] = volume_utility_defaults()
+        source = 'host:2026-11-25-construction-v11p'
+    policy = dict(version='construction-host-functional-v2', source=source,
         metrics=[], quality=quality_spec, **{'pass': {'mode': 'none'}})
     reference = None
     ref_id = reference_id or specified_course_reference(period_id, theme_id)

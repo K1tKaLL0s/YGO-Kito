@@ -764,13 +764,26 @@ def credit_route_materials(ledger, routes):
             continue
         if entry.get("card_id") not in credited:
             continue
+        copies = int(entry.get("copies") or 1)
         zone = key.split(":", 1)[0]
         entry["status"] = "contributed"
         entry["reasons"] = ["material_route"]
         counts = zones.get(zone)
         if isinstance(counts, dict):
-            counts["proven_no_contribution"] = max(0, int(counts.get("proven_no_contribution") or 0) - 1)
-            counts["contributed"] = int(counts.get("contributed") or 0) + 1
+            counts["proven_no_contribution"] = max(0, int(counts.get("proven_no_contribution") or 0) - copies)
+            counts["contributed"] = int(counts.get("contributed") or 0) + copies
+    main_counts = zones.get("main")
+    if isinstance(main_counts, dict) and (
+        "main_no_contribution" in ledger or "main_undetermined" in ledger or "main_contribution_interval" in ledger
+    ):
+        main_dead = int(main_counts.get("proven_no_contribution") or 0)
+        main_undetermined = int(
+            ledger.get("main_undetermined")
+            if ledger.get("main_undetermined") is not None
+            else (main_counts.get("undetermined") or 0)
+        )
+        ledger["main_no_contribution"] = main_dead
+        ledger["main_contribution_interval"] = [main_dead, main_dead + main_undetermined]
     return ledger
 
 

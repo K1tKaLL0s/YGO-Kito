@@ -9,7 +9,7 @@ from .effect_mechanisms import MechanismCatalog
 from .validation import ContractError, integer
 
 
-def candidate_ids(task, assets, graph, *, base=None, scopes=(), cursor=0, limit=128, catalog=None, theme_profile=None, recognition_boosts=None):
+def candidate_ids(task, assets, graph, *, base=None, scopes=(), cursor=0, limit=128, catalog=None, theme_profile=None, recognition_boosts=None, candidate_pool=None):
     """Retrieve after coarse logic; a result never replaces BuildTask.pool.
 
     Explicit counts, graph functions and actual missing components determine
@@ -48,6 +48,11 @@ def candidate_ids(task, assets, graph, *, base=None, scopes=(), cursor=0, limit=
                       if (kind := g['function']['kind']) in LABELS)
     start = cursor % len(task.pool)
     ordered = task.pool[start:] + task.pool[:start]
+    pool_scores = {}
+    if isinstance(candidate_pool, dict):
+        for row in candidate_pool.get('candidates') or ():
+            if isinstance(row, dict) and isinstance(row.get('card_id'), int):
+                pool_scores[int(row['card_id'])] = float(row.get('score') or 0.0)
     rank, scoped_matches = {}, {node.node_id: set() for node in qualified}
     for position, code in enumerate(ordered):
         scoped = [node for node in qualified if dependencies.holder_matches(code, node)]
@@ -61,7 +66,16 @@ def candidate_ids(task, assets, graph, *, base=None, scopes=(), cursor=0, limit=
         hits = [node.node_id for node in scoped if dependencies.draft_matches(code, node, records=records)]
         for node_id in hits:
             scoped_matches[node_id].add(code)
-        boost = round(float(recognition_boosts.get(code, 0.0)), 4) if recognition_boosts is not None else None
+        boost = None
+        if recognition_boosts is not None or candidate_pool is not None:
+            rec_boost = float(recognition_boosts.get(code, 0.0)) if recognition_boosts is not None else 0.0
+            pool_boost = min(2.0, max(0.0, pool_scores.get(code, 0.0) / 3.0)) if candidate_pool is not None else 0.0
+            boost = round(
+                min(3.0, rec_boost + pool_boost)
+                if (recognition_boosts is not None and candidate_pool is not None)
+                else max(rec_boost, pool_boost),
+                4,
+            )
         if boost is None:
             rank[code] = (int(any(matches(assets.rows[code], p) for p in requests)),
                           len(hits), len(wanted & tags),
@@ -106,8 +120,13 @@ def candidate_ids(task, assets, graph, *, base=None, scopes=(), cursor=0, limit=
         selected.add(code)
     recalled, recall = recall_dependencies(catalog, selected, task.pool, limit=limit-len(selected))
     result = tuple(sorted(recalled))
-    return result, dict(task_sha256=task.sha256, logic_sha256=graph.sha256,
+    meta = dict(task_sha256=task.sha256, logic_sha256=graph.sha256,
         source='task_pool_public_functions_and_missing_components', universe_count=len(task.pool),
         candidate_ids=list(result), cursor=cursor, next_cursor=cursor+max(1, min(16, len(task.pool))),
         dependency_recall=recall, query_count=len(requests), task_pool_unchanged=True,
         exhaustive_construction_search=False)
+    if isinstance(candidate_pool, dict):
+        meta['candidate_pool_sha256'] = candidate_pool.get('construction_pool_sha256')
+        meta['candidate_pool_screened_count'] = int(candidate_pool.get('screened_count') or len(pool_scores))
+        meta['candidate_pool_supplemented'] = bool(candidate_pool.get('supplement_round', 0))
+    return result, meta

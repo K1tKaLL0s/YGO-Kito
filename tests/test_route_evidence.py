@@ -50,6 +50,41 @@ class RouteEvidenceTests(unittest.TestCase):
         credit_route_materials(ledger, [{"status": "missing", "materials": [100]}])
         self.assertEqual(ledger["cards"]["main:100"]["status"], "proven_no_contribution")
 
+    def test_credit_route_materials_accounts_for_multiple_copies(self):
+        ledger = {
+            "cards": {
+                "main:100": {
+                    "card_id": 100,
+                    "copies": 3,
+                    "status": "proven_no_contribution",
+                    "reasons": ["all_uses_missing"],
+                },
+                "main:200": {
+                    "card_id": 200,
+                    "copies": 1,
+                    "status": "undetermined",
+                    "reasons": ["no_observed_use"],
+                },
+            },
+            "zones": {
+                "main": {
+                    "copies": 4,
+                    "proven_no_contribution": 3,
+                    "contributed": 0,
+                    "undetermined": 1,
+                }
+            },
+            "main_no_contribution": 3,
+            "main_undetermined": 1,
+            "main_contribution_interval": [3, 4],
+        }
+        credit_route_materials(ledger, [{"status": "present", "materials": [100]}])
+        self.assertEqual(ledger["cards"]["main:100"]["status"], "contributed")
+        self.assertEqual(ledger["zones"]["main"]["proven_no_contribution"], 0)
+        self.assertEqual(ledger["zones"]["main"]["contributed"], 3)
+        self.assertEqual(ledger["main_no_contribution"], 0)
+        self.assertEqual(ledger["main_contribution_interval"], [0, 1])
+
 
 if __name__ == "__main__":
     unittest.main()

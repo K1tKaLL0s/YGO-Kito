@@ -533,9 +533,13 @@ class AutonomousConstructionKernel:
             if reference_id in historical_ids or unrelated_reference:
                 reference_id = None
         requested = {} if request else self.source_binding.get('construction_logic_requirements', {})
-        return host_construction_quality(task, period_id=period, theme_id=theme_id,
-            catalog=self.mechanisms, theme=selected['theme'] if selected else None,
-            goal_tags=requested.get('tags', ()), reference_id=reference_id)
+        scoring_profile = self.source_binding.get('construction_scoring_profile')
+        kwargs = dict(period_id=period, theme_id=theme_id, catalog=self.mechanisms,
+                      theme=selected['theme'] if selected else None,
+                      goal_tags=requested.get('tags', ()), reference_id=reference_id)
+        if scoring_profile:
+            kwargs['scoring_profile'] = scoring_profile
+        return host_construction_quality(task, **kwargs)
 
     def run_selected(self, selection, *, feedback=(), base=None, verifier=existing_goal_verifier,basic_cb_recorder=None,budget=None,basic_cb_verifier=None,basic_cb_enabled=False, optimization_feedback=(), **iteration_options):
         if type(basic_cb_enabled) is not bool:

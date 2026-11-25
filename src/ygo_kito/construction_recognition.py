@@ -78,6 +78,7 @@ class AxisCognitionRecognitionProvider:
         self._analysis_cache = {}
         self._boost_cache = {}
         self._group_cache = {}
+        self._screen_cache = {}
         self.stats = {
             "analyze_calls": 0,
             "analyze_seconds": 0.0,
@@ -86,6 +87,10 @@ class AxisCognitionRecognitionProvider:
             "retrieval_seconds": 0.0,
             "group_calls": 0,
             "group_seconds": 0.0,
+            "screen_calls": 0,
+            "screen_seconds": 0.0,
+            "supplement_calls": 0,
+            "supplement_seconds": 0.0,
         }
 
     @classmethod
@@ -468,6 +473,228 @@ class AxisCognitionRecognitionProvider:
         self.stats["group_seconds"] = round(self.stats["group_seconds"] + (time.perf_counter() - t0), 4)
         self._group_cache[key] = res
         return res
+
+    def screen_candidates(
+        self,
+        task,
+        logic,
+        base,
+        assets,
+        *,
+        scopes=(),
+        theme_profile=None,
+        limit=128,
+        catalog=None,
+    ):
+        """D4 workflow: project a card-ID-free ConstructionPool onto legal task.pool via AxisCognitionRuntime."""
+        from .build_contracts import digest
+
+        construction_pool = build_construction_pool(
+            task,
+            logic,
+            scopes=scopes,
+            theme_profile=theme_profile,
+        )
+        base_sig = (
+            (
+                tuple(sorted(Counter(int(c) for c in base.main).items())),
+                tuple(sorted(Counter(int(c) for c in base.extra).items())),
+            )
+            if base is not None
+            else ()
+        )
+        cache_key = (
+            task.sha256,
+            getattr(logic, "sha256", None),
+            base_sig,
+            digest(construction_pool),
+            int(limit),
+        )
+        if cache_key in self._screen_cache:
+            return dict(self._screen_cache[cache_key])
+
+        t0 = time.perf_counter()
+        current_deck = (
+            dict(Counter(int(c) for c in (list(base.main) + list(base.extra))))
+            if base is not None
+            else None
+        )
+        ban_limits = self._banlist_limits(assets)
+        out = self.runtime.screen_candidates_for_pool(
+            construction_pool,
+            task.pool,
+            banlist_section=str(task.environment),
+            banlist_limits=ban_limits,
+            theme_predicates=tuple(construction_pool.get("theme_predicates") or ()),
+            current_deck=current_deck,
+            limit=int(limit),
+            catalog=catalog,
+            assets=assets,
+        )
+        res = dict(out)
+        res["construction_pool"] = construction_pool
+        self.stats["screen_calls"] += 1
+        self.stats["screen_seconds"] = round(self.stats["screen_seconds"] + (time.perf_counter() - t0), 4)
+        self._screen_cache[cache_key] = res
+        return dict(res)
+
+    def supplement_candidates(
+        self,
+        task,
+        logic,
+        base,
+        assets,
+        existing_candidate_pool,
+        gaps,
+        *,
+        scopes=(),
+        theme_profile=None,
+        limit=48,
+        catalog=None,
+    ):
+        """D4 gap supplement: re-screen full legal task.pool for unfilled functions or review slots."""
+        t0 = time.perf_counter()
+        construction_pool = (
+            existing_candidate_pool.get("construction_pool")
+            if isinstance(existing_candidate_pool, dict)
+            else None
+        ) or build_construction_pool(
+            task,
+            logic,
+            scopes=scopes,
+            theme_profile=theme_profile,
+        )
+        current_deck = (
+            dict(Counter(int(c) for c in (list(base.main) + list(base.extra))))
+            if base is not None
+            else None
+        )
+        ban_limits = self._banlist_limits(assets)
+        out = self.runtime.supplement_candidates_for_gaps(
+            construction_pool,
+            task.pool,
+            existing_candidate_pool,
+            gaps,
+            banlist_section=str(task.environment),
+            banlist_limits=ban_limits,
+            current_deck=current_deck,
+            limit=int(limit),
+            catalog=catalog,
+            assets=assets,
+        )
+        res = dict(out)
+        if isinstance(res.get("merged_candidate_pool"), dict):
+            merged = dict(res["merged_candidate_pool"])
+            merged["construction_pool"] = construction_pool
+            merged["supplement_round"] = res.get("supplement_round", 1)
+            res["merged_candidate_pool"] = merged
+        self.stats["supplement_calls"] += 1
+        self.stats["supplement_seconds"] = round(self.stats["supplement_seconds"] + (time.perf_counter() - t0), 4)
+        return res
+
+
+def build_construction_pool(task, logic, scopes=(), theme_profile=None):
+    """Build a strictly card-ID-free ConstructionPool descriptor for D4 screening."""
+    from .effect_blocks import LABELS
+
+    theme_predicates = []
+    seen_preds = set()
+
+    def _add_pred(pred):
+        if not isinstance(pred, dict):
+            return
+        field = pred.get("field")
+        value = pred.get("value")
+        if not field or value is None:
+            return
+        key = (str(field), repr(value))
+        if key not in seen_preds:
+            seen_preds.add(key)
+            theme_predicates.append({"field": str(field), "value": value})
+
+    for scope in (scopes or ()):
+        if hasattr(scope, "field") and hasattr(scope, "value"):
+            _add_pred({"field": scope.field, "value": scope.value})
+        elif isinstance(scope, dict):
+            _add_pred(scope)
+
+    goal = getattr(task, "goal", None) or {}
+    if isinstance(goal, dict) and goal.get("kind") == "deck_constraints":
+        for constraint in (goal.get("constraints") or ()):
+            if isinstance(constraint, dict) and int(constraint.get("minimum") or 0) > 0:
+                _add_pred(constraint.get("predicate"))
+
+    desired_functions = []
+    seen_fns = set()
+
+    def _add_fn(fn):
+        if isinstance(fn, str):
+            val = fn.strip()
+            if val and val not in seen_fns:
+                seen_fns.add(val)
+                desired_functions.append(val)
+
+    nodes = []
+    for node in (getattr(logic, "nodes", ()) or ()):
+        raw = node.to_dict() if hasattr(node, "to_dict") else (dict(node) if isinstance(node, dict) else {})
+        clean_tags = []
+        for tag in (raw.get("tags") or ()):
+            if not isinstance(tag, dict):
+                continue
+            dim = tag.get("dimension")
+            val = tag.get("value")
+            if dim and val is not None:
+                clean_tags.append({"dimension": str(dim), "value": val})
+                if str(dim) in ("effect", "effect_type", "role"):
+                    _add_fn(str(val))
+        node_entry = {
+            "node_id": str(raw.get("node_id") or getattr(node, "node_id", "")),
+            "tags": clean_tags,
+        }
+        reqs = raw.get("requirements")
+        if isinstance(reqs, dict) and reqs:
+            node_entry["requirements"] = {k: v for k, v in reqs.items() if "card" not in str(k).lower()}
+        nodes.append(node_entry)
+
+    connectors = []
+    for conn in (getattr(logic, "connectors", ()) or ()):
+        if hasattr(conn, "connector_id"):
+            connectors.append({
+                "connector_id": str(conn.connector_id),
+                "source": str(conn.source),
+                "target": str(conn.target),
+                "kind": str(conn.kind),
+            })
+        elif isinstance(conn, dict):
+            connectors.append({
+                "connector_id": str(conn.get("connector_id") or ""),
+                "source": str(conn.get("source") or ""),
+                "target": str(conn.get("target") or ""),
+                "kind": str(conn.get("kind") or ""),
+            })
+
+    if isinstance(theme_profile, dict):
+        for pred in (theme_profile.get("predicates") or ()):
+            _add_pred(pred)
+        for tag in (theme_profile.get("goal_tags") or ()):
+            if isinstance(tag, dict) and tag.get("dimension") in ("effect", "effect_type", "role"):
+                _add_fn(tag.get("value"))
+        for goal_item in (theme_profile.get("goals") or ()):
+            if not isinstance(goal_item, dict):
+                continue
+            fn_spec = goal_item.get("function") or {}
+            kind = fn_spec.get("kind") if isinstance(fn_spec, dict) else None
+            if kind in LABELS:
+                _add_fn(LABELS[kind])
+
+    return {
+        "schema_version": "construction-pool-v1",
+        "environment": str(getattr(task, "environment", "") or ""),
+        "theme_predicates": theme_predicates,
+        "desired_functions": desired_functions,
+        "nodes": nodes,
+        "connectors": connectors,
+    }
 
 
 def _goal(task):
