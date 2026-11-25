@@ -2,7 +2,9 @@
 
 本页维护优化系列以外的项目事项。18 项优化的实施、状态、验收和本轮授权统一在[全链路优化方案](../plans/2026-11-12-comprehensive-optimization-plan.md#order-18)维护。设计以[统一设计书](../current/design.md)为准。
 
-2026-11-14 CB 设计定稿：轻量 Transformer 分段推理、资源利用、关键分岔学习、构筑反馈和本机预算已写入 [统一设计书的 CB 章节](../current/design.md#5-基础与进阶-cb)及[同版图谱](../current/design-atlas.json)。本次为设计交付，源码实现和实际运行验收另行安排。
+2026-11-26 工作流设计确认。构筑池同时交优化和认知，认知筛出候选卡池。构筑主推基础 CB，决斗识牌并检验接续，统筹收到就绪结果后派正式对战任务，并在赛后用认知辅助复盘。已同步[统一设计](../current/design.md#从任务到正式对战的交接)、[认知专题](2026-11-14-cognition-design-and-training-proposal.md#构筑池筛卡与跨模型调用)及[同版图谱](../current/design-atlas.json)。2207 的 v1.3.2 试运行证据覆盖构筑 `assist` 和首次准入，CB 记录为 `cb_run=false`。其他接线按各自的实际运行验收。[本地试运行回执](../../../.cache/axis-cognition-2207-ab-20261125/ab_comparison_report.json)
+
+2026-11-14 CB 设计定稿。轻量 Transformer 分段推理、资源利用、关键分岔学习、构筑反馈和本机预算见[统一设计书的 CB 章节](../current/design.md#5-基础与进阶-cb)，当时的正文和图谱可从 Git 历史查阅。源码实现和实际运行验收另行安排。
 
 2026-11-11 仓库与设计归一：有效未提交源码已保存；旧树成果与全部历史分支归入统一仓库，7棵旧worktree与github-source退役，保留缓存/独有证据。当时的设计归为 docs/current 六份专题，删除 16 份替代稿并分类迁移 46 份资料。决斗/构筑/统筹三树建立；另有认知训练并行WIP留在统筹树。[整合回执](../reports/2026-11-11-baseline-consolidation.md)
 
