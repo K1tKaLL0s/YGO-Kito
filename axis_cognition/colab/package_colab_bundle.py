@@ -51,10 +51,9 @@ def build_bundle(
         for sub in ("docs", "p0_diagnostics", "src", "configs", "tests", "colab"):
             add_tree(zf, mod_root / sub, f"axis_cognition/{sub}", manifest_entries, skip_exts=(".pyc",))
 
-        # 2. Core repo dependencies (src/ygo_kito, configs, pyproject.toml, scripts/prepare_native_engine.py, training/axis_generic)
+        # 2. Core repo dependencies (src/ygo_kito, configs, pyproject.toml, scripts/prepare_native_engine.py)
         add_tree(zf, worktree_root / "src", "src", manifest_entries, skip_exts=(".pyc",))
         add_tree(zf, worktree_root / "configs", "configs", manifest_entries)
-        add_tree(zf, worktree_root / "training/axis_generic", "training/axis_generic", manifest_entries, skip_dirs=("runs", "historical", "semantic_audit"), skip_exts=(".pyc",))
         for single in ("pyproject.toml", "scripts/prepare_native_engine.py"):
             fp = worktree_root / single
             if fp.exists():

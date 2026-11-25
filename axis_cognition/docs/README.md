@@ -17,3 +17,9 @@
 
 - **禁止在本机擅自启动正式训练**：本地只执行有界小规模烟雾试跑（`--mode smoke`），正式训练在 Colab 等云端算力平台使用 `--mode formal --confirm-formal-training` 启动。
 - **既有资产保全**：`N:\YGO-Kito\_publish_20261030` 及其余工作树、暂停状态 `training.hold.json` 与原 b19 实验产物均只读不改。
+
+## 双轨边界说明（治理）
+
+- `axis_cognition`（及稳定重导出入口 `ygo_kito.axis_cognition`）为当前唯一的正式认知运行时（含 `analyze_deck`、`assess_unit`、`compare_copy_change`、`screen_candidates_for_pool`、`supplement_candidates_for_gaps` 及下游适配）。
+- `src/ygo_kito/multifactor/` 作为构筑关系校验、条件/库存约束求解及 CPU CI 契约测试（`construction_relations` / `construction_recognition`）所依赖的公共契约与求解基础层予以保留，不再作为独立的外部训练主干扩展。
+- 历史未提交的 `training/axis_generic` 在途实验已与本模块解耦（`axis_cognition` 独立闭环且不再依赖 `training.axis_generic`）。
