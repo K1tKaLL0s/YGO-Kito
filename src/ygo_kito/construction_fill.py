@@ -1025,7 +1025,7 @@ def _construction_cycle(session, assets, providers, *, scopes=(), base=None, mod
                        max_candidates=None, pause_requested=None, cb_authorized=False,
                        recognition_provider=None, recognition_mode="off", quality_factory=None, retrieval_limit=128,
                        _validate_saved=True, _comparisons=None, optional_graph_binding=False,
-                       feedback_duel_verifier=None):
+                       feedback_duel_verifier=None, _on_stage3_complete=None):
     """Draft once, then fill and optimize until the pre-CB gate passes."""
     import time
     from .build_pipeline import candidate_limit
@@ -1467,6 +1467,20 @@ def _construction_cycle(session, assets, providers, *, scopes=(), base=None, mod
             quality_summary=_quality_summary(row['quality_evaluation']),
             reference_feedback=deepcopy(state.get('reference_feedback')),
             optimization_feedback=deepcopy(receipts), acceptance='passed' if gate['status'] == 'passed' else 'working_candidate_only')
+        if _on_stage3_complete is not None:
+            _on_stage3_complete({
+                'iteration': iteration,
+                'initial_draft': initial_draft,
+                'stage_3': result,
+                'best_row': row,
+                'gate': gate,
+                'reference': reference,
+                'reference_hint': reference_hint,
+                'reference_feedback': deepcopy(state.get('reference_feedback')),
+                'policy': policy,
+                'quality_reference': quality_reference,
+                'state': state,
+            })
         phase = compact_optimizer_phase(phase, task=session.task, _comparisons=_comparisons)
         phases[-1] = phase
         state.update(candidate=row, gate=gate, retained_candidates=[],
@@ -1684,7 +1698,7 @@ def _construction_cycle(session, assets, providers, *, scopes=(), base=None, mod
                     recognition_provider=recognition_provider, recognition_mode=recognition_mode,
                     retrieval_limit=retrieval_limit, _validate_saved=False, _comparisons=_comparisons,
                     optional_graph_binding=optional_graph_binding,
-                    feedback_duel_verifier=feedback_duel_verifier)
+                    feedback_duel_verifier=feedback_duel_verifier, _on_stage3_complete=_on_stage3_complete)
                 following['phases'] = phases + following['phases']
                 return following
     elif candidate is not None:
