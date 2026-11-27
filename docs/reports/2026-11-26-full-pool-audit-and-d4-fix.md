@@ -150,3 +150,18 @@
   - `axis_cognition` 全测：`30 / 30 OK`（`220.924s`）
   - CUDA 集成、识别、正式请求与 Order 06 训练测试：`30 / 30 OK`（`78.147s`）
   - **合计：`1,854 / 1,854 OK`（`0` Failures、`0` Errors、`0` Skipped）**。
+
+### 8.3 Colab T4 v5 正式训练与本地重载终验（基于 `1719c2d`）
+
+- **运行配置与产物**：基于 `codex/construction` `1719c2d` 从零启动 8 轮独立纯构筑训练（`ygo-construction-v5`，Tesla T4，`cb_run=false`、`duel_run=false`、`coordinator_run=false`、`reference_used_in_training_pairs=false`），`2022-07` `0x181` 珠泪正式请求、`v11p` + `copy_discount`、D4 `assist`（`m1-plan-c-v1.3.2`）、`gpu_128`、S5 80% `main-01-source-v1` 门槛（`ref=118.6552`，`threshold=94.9241`）。产物目录：`N:\YGO-Kito\.cache\construction-colab-20261126\outputs\ygo-construction-v5\`。
+- **训练指标（总耗时 `2693.42s`，全部 8/8 轮 `dead_slots=0` 且 S5 `PASSED`）**：
+  - 轮次轨迹：R1 `106.9736`（`90.16%`）→ R2 `116.8767`（`98.50%`）→ R3 `118.1352`（`99.56%`）→ R4 `118.7739`（`100.10%`）→ R5 `119.7311`（`100.91%`）→ **R6 `123.1535`（`103.79%`，峰值且 `best_deck == best_admitted`）** → R7 `106.3518`（`89.63%`）→ R8 `108.4316`（`91.38%`）；总更新次数 `build_goal=14 / build_optimizer=14`，`round-1` 断点恢复校验 `hashes_match=true`。
+  - Pairwise 准确率（71 对严格偏好）：Step 0 `29/71 = 40.85%`（`margin=-0.001344`）→ Final **`61/71 = 85.92%`**（`margin=+0.040241`，**`+45.07 pp`**，高于 v4 的 `81.69%`）。
+  - 留出评估（`held_out_eval`）：`model = 106.9736` vs `baseline = 103.5896`（**`score_delta = +3.383992`**，`dead_slots=0`，均通过 S5 门槛）。
+- **本地跨机 CUDA 重载与 VM 清理**：
+  - 本地 WSL `NVIDIA GeForce RTX 4060 Laptop GPU`（`cuda:0`）重载 `checkpoints/portable_final.pt` 通过（`PORTABLE_RELOAD_VERIFIED=1`），参数 SHA-256 与 `summary.json` 完全一致（`build_goal=b9b3631b...`，`build_optimizer=9a13b325...`），前向输出有限且合法。
+  - Colab VM `ygo-construction-v5` 已终止销毁，独立核验 `/home/chaos/.local/bin/colab --auth adc sessions` 确认 **`0` 个活跃会话**。
+- **v5 最优卡组全表与 v4 → v5 额外收敛对比（`best_deck == best_admitted`，`123.1535` / `103.79%` ref，`0` 死位）**：
+  - **Main（40 / 19 unique）**：`3x 珠泪哀歌族·小美人鱼`、`3x 珠泪哀歌族·雷诺哈特`、`3x 珠泪哀歌族·梅洛人鱼`、`1x 珠泪哀歌族·塞壬人鱼`、`2x 古尖兵 凯尔柏克`、`1x 沼地的魔神王`、`3x 壹世坏-珍珠世界`、`3x 劈穿壹世坏的弦声`、`3x 壹世坏涡旋的反响`、`3x 超越融合`、`1x 摇撼壹世坏的鼓动`、`1x 融合`、`1x 大融合`、`1x 增援`、`1x 星球改造`、`3x 壹世坏清澈的残响`、`3x 壹世坏摩擦的爪音`、`3x 壹世坏奏响的哀唱`、`1x 海造贼-夸示`。
+  - **Extra（15 / 8 unique — 明显破除主题额外 3 满刷分并引入系统外泛用/配合单挂）**：`2x 珠泪哀歌族·水仙女人鱼`（v4 `3 -> 2`）、`2x 珠泪哀歌族·鲁莎卡人鱼`（v4 `3 -> 2`）、`3x 珠泪哀歌族·卡雷多哈特`、`2x 守护者·奇美拉`、`3x 海造贼-静寂之暗夜号`、**`1x I：P百变莱娜`**（新增泛用 Link-2）、**`1x 凶饿毒融合龙`**（新增暗属性泛用融合解场）、`1x 深渊的潜伏者`（R4 墓地封锁）；受限于 6 轮局部步长尚余个别 3 满，整体已显著向多样泛用工具箱收敛且虚高比值由 `111.05%` 降至 `103.79%`。
+  - **Side（15 / 6 unique — 15/15 合格）**：`3x 神之通告`、`3x 神之宣告`、`3x 神之警告`、`3x 冥王结界波`、`2x 墓穴的指名者`、`1x 抹杀之指名者`。
