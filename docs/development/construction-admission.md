@@ -7,7 +7,7 @@
 维护入口为`scripts/run_construction.py`，使用当前源码及已有课程资源。该入口使用现有权重进行构筑推理，默认运行于 `cuda:0`，CUDA 不可用时报错。`--basic-cb` 授权静态 Gate 通过后的基础 CB，默认关闭。`device.json` 保存实际模型设备、前向调用及显存证据。默认开发模式自动续算并按片保存 kernel／session。`--slice-seconds` 和 `--iterations` 只控制片内工作；`--seconds` 仅用于 `--mode online`，开发模式拒绝将它设为任务时限。上线到期先排空静态评价，CB 仍按实际授权及预算执行。按 `--period` 使用[三期正式任务](../current/training-and-acceptance.md#三期课程与数量)。可用 `--request` 提供统筹支持的中文、英文或日文表述，原文和解析结果一并保存。`--theme` 只核对选定的主题。以下命令在现有 WSL 环境执行：
 
 ```sh
-cd /mnt/c/Users/27499/.codex/worktrees/ygo-construction/_publish_20261030
+cd /mnt/n/YGO-Kito/worktrees/ygo-construction/_publish_20261030
 PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
 PYTHONPATH="$PWD/src:$PWD/scripts" \
 /home/chaos/.local/share/ygo-kito/cuda312/bin/python -u scripts/run_construction.py \
@@ -15,7 +15,7 @@ PYTHONPATH="$PWD/src:$PWD/scripts" \
   --model-binding /mnt/n/YGO-Kito/_local_cpu_20261027/reports/optimization-20261031/2207-course-006/model-binding.json \
   --environment /mnt/n/YGO-Kito/_local_cpu_20261027/source/.cache/local-base-training-20261027/2207-base-005/active-environment.local.json \
   --workspace /mnt/n/YGO-Kito/_local_cpu_20261027 \
-  --native-root /mnt/n/YGO-Kito/_local_cpu_20261027/assets/native \
+  --native-root /home/chaos/.local/share/ygo-kito/native \
   --period 2022-07 --theme setcode-181 --device cuda:0 --candidate-budget 5 --mode development --slice-seconds 120 --iterations 4 \
   --output .cache/construction-next-slice
 ```

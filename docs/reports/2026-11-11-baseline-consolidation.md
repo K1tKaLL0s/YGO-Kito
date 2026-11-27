@@ -49,8 +49,10 @@ GPU补检结果见 [GPU环境报告](2026-11-11-gpu-environment.md)：四角色C
 | 职责 | 分支 | 实际目录 |
 | --- | --- | --- |
 | 统筹、跨模块整合与当前并行作业 | codex/coordinator | N:\YGO-Kito\_publish_20261030 |
-| 决斗 | codex/duel | C:\Users\27499\.codex\worktrees\ygo-duel\_publish_20261030 |
-| 构筑 | codex/construction | C:\Users\27499\.codex\worktrees\ygo-construction\_publish_20261030 |
+| 决斗 | codex/duel | N:\YGO-Kito\worktrees\ygo-duel\_publish_20261030 |
+| 构筑 | codex/construction | N:\YGO-Kito\worktrees\ygo-construction\_publish_20261030 |
+
+2026-11-15 路径更新：构筑与决斗工作树的全部文件实体已迁至上表的 N 盘目录，Git 登记同步修正。旧 C 盘位置仅保留指向 N 盘的目录联接，以兼容历史聊天和旧路径；新命令直接使用 N 盘路径。
 
 后两棵由Codex应用创建和登记，只含受版本控制的源码与文档；模型、数据、运行日志和大体积生成物继续使用N盘现有资源路径，不复制进新树。三分支以本次整合提交统一，main用于稳定整合基线。发布代码基线1a9e1d2包含保存297da84、设计归一2e9aaad和入口修正2ea50bf。统筹树保留并行认知工作的未提交内容；其未完成部分不进入另两树。三个树的既有配置引用同一批N盘资源与状态路径；需要并行运行时，给各作业使用独立run_id/output，避免同时写入现有训练状态。
 
