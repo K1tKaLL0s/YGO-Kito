@@ -530,56 +530,301 @@ def physical_sources(inventory, aliases=None, extra_card_ids=()):
 
 SLOT_LEDGER_VERSION = "construction-slot-ledger-v1"
 _SLOT_STATUSES = ("supported", "missing", "unknown")
+_MONSTER_TYPE_BIT = 0x1
+_EFFECT_MONSTER_TYPE_BIT = 0x20
+_PENDULUM_MONSTER_TYPE_BIT = 0x1000000
+_EXTRA_DECK_TYPE_BITS = 0x4802040  # Fusion | Synchro | Xyz | Link
+_SELF_LOOP_OPERATION_KINDS = frozenset({
+    "search", "recover", "add_hand", "search_or_recover",
+    "send_grave", "special_summon", "return_hand", "return_deck",
+    "banish", "place", "set", "set_card",
+})
+_CATEGORY_QUERY_KEYS = frozenset({
+    "setcode", "race", "race_any", "attribute_any", "name_contains",
+    "level", "level_between", "rank", "link_rating", "type_all",
+    "atk_min", "atk_max", "def_min", "def_max", "mentions_name",
+})
+_SIDE_STANDALONE_POSITIVE_OPS = frozenset({
+    "draw", "search", "recover", "add_hand",
+    "send_grave", "banish", "return_deck", "return_hand", "send_extra",
+    "swap_deck_grave", "extra_normal_summon_supply",
+    "summon", "special_summon", "fusion_summon", "ritual_summon",
+    "synchro_summon", "xyz_summon", "link_summon", "pendulum_summon",
+    "set", "set_card", "copy_effect", "win_condition",
+})
 
 
-def _scarce_support_cards(value, out):
+def _is_non_contributing_operation(op):
+    """Self-harm own_destruction or opponent-only draw never counts as positive value."""
+    if not isinstance(op, dict):
+        return False
+    if op.get("own_destruction") is True and op.get("owner") == "self":
+        return True
+    if op.get("kind") == "draw" and op.get("owner") == "opponent":
+        return True
+    return False
+
+
+def _is_effectless_monster_type(card_type):
+    """Non-Effect, non-Pendulum monsters (Normal or non-Effect Ritual/Extra) have zero card effects."""
+    return (isinstance(card_type, int)
+            and bool(card_type & _MONSTER_TYPE_BIT)
+            and not (card_type & _EFFECT_MONSTER_TYPE_BIT)
+            and not (card_type & _PENDULUM_MONSTER_TYPE_BIT))
+
+
+def _predicate_mentions_card_id(predicate, code):
+    if not isinstance(predicate, dict):
+        return False
+    if predicate.get("field") == "card_ids":
+        return code in (predicate.get("value") or ())
+    for op in ("all", "any"):
+        if op in predicate and isinstance(predicate[op], (list, tuple)):
+            if any(_predicate_mentions_card_id(child, code) for child in predicate[op]):
+                return True
+    return False
+
+
+def _predicate_has_category_filter(predicate):
+    if not isinstance(predicate, dict):
+        return False
+    field = predicate.get("field")
+    if field is not None:
+        return field not in ("card_ids", "type")
+    if "not" in predicate:
+        return _predicate_has_category_filter(predicate["not"])
+    for op in ("all", "any"):
+        if op in predicate and isinstance(predicate[op], (list, tuple)):
+            if any(_predicate_has_category_filter(child) for child in predicate[op]):
+                return True
+    return False
+
+
+def _is_explicit_self_query(query, code):
+    """True when a selector explicitly targets this card by exact name or card ID."""
+    if not isinstance(query, dict):
+        return False
+    if "exact_name" in query:
+        return True
+    if _predicate_mentions_card_id(query.get("predicate"), code):
+        return True
+    if isinstance(query.get("any"), (list, tuple)):
+        return any(_is_explicit_self_query(sub, code) for sub in query["any"])
+    return False
+
+
+def _has_category_filter(query):
+    """True when a selector filters by archetype, race, attribute, level, stats, or subtype."""
+    if not isinstance(query, dict):
+        return False
+    if _CATEGORY_QUERY_KEYS & query.keys():
+        return True
+    if _predicate_has_category_filter(query.get("predicate")):
+        return True
+    if isinstance(query.get("any"), (list, tuple)):
+        return any(_has_category_filter(sub) for sub in query["any"])
+    return False
+
+
+def _iter_check_requirements(checks):
+    if isinstance(checks, dict):
+        reqs = checks.get("requirements")
+        if isinstance(reqs, (list, tuple)):
+            for row in reqs:
+                if isinstance(row, dict):
+                    yield row
+        for key, item in checks.items():
+            if key != "requirements" and isinstance(item, (dict, list, tuple)):
+                yield from _iter_check_requirements(item)
+    elif isinstance(checks, (list, tuple)):
+        for item in checks:
+            yield from _iter_check_requirements(item)
+
+
+def _is_self_only_category_loop(detail, code, aliases, *, distinct_names=2):
+    """Detect a category search/revive/send whose ONLY match is other copies of itself.
+
+    Explicit self-copy cards (e.g. exact-name or card_ids selectors such as
+    Malicious / Thunder Dragon) and single-card synthetic fixtures are exempt.
+    """
+    if distinct_names <= 1 or not isinstance(detail, dict):
+        return False
+    op = detail.get("operation") or {}
+    sem = detail.get("semantics") or {}
+    kind = op.get("kind") or sem.get("kind")
+    if kind not in _SELF_LOOP_OPERATION_KINDS:
+        return False
+    owner = op.get("owner") if op.get("owner") is not None else sem.get("owner")
+    if owner not in (None, "self"):
+        return False
+    if op.get("random") or op.get("subject") == "this_card":
+        return False
+    if _operation_interruption(op) is not None:
+        return False
+    own_name = aliases.get(str(code), aliases.get(code, code))
+    for req in _iter_check_requirements(detail.get("inventory_checks") or {}):
+        if req.get("category") not in ("operations", "targets"):
+            continue
+        ids = req.get("matching_card_ids")
+        if not isinstance(ids, (list, tuple)) or not ids:
+            continue
+        query = req.get("query") or {}
+        if not _has_category_filter(query) or _is_explicit_self_query(query, code):
+            continue
+        if all(isinstance(mid, int) and aliases.get(str(mid), aliases.get(mid, mid)) == own_name for mid in ids):
+            return True
+    return False
+
+
+def _scarce_support_cards(value, out, *, source_code=None, extra_only=(),
+                          main_non_pendulum=(), reachable_extra=()):
     """Card IDs that a supported use needs because its supply is only just enough.
 
     A generic material query listing the whole legal pool is not evidence that
     every listed card contributes. Only a demand whose confirmed supply is at or
-    below its minimum makes the listed copies potentially necessary.
+    below its minimum—and whose zone/origin is actually reachable by the card—
+    makes the listed copies potentially necessary.
     """
     if isinstance(value, dict):
         ids = value.get("matching_card_ids")
         minimum = value.get("minimum")
         available = value.get("confirmed_available", value.get("available"))
-        if (isinstance(ids, (list, tuple)) and isinstance(minimum, int) and isinstance(available, int)
+        if (value.get("category") != "source"
+                and isinstance(ids, (list, tuple)) and isinstance(minimum, int) and isinstance(available, int)
                 and available <= minimum):
-            out.update(code for code in ids if isinstance(code, int))
+            raw_origins = value.get("origins")
+            if isinstance(raw_origins, (list, tuple)) and raw_origins:
+                eff_origins = set(raw_origins)
+            elif value.get("origin") not in (None, "choice", "material"):
+                eff_origins = {value["origin"]}
+            else:
+                eff_origins = set()
+            for code in ids:
+                if not isinstance(code, int):
+                    continue
+                if source_code is not None and code == source_code:
+                    continue
+                if code in extra_only and eff_origins:
+                    if eff_origins <= {"hand", "deck"}:
+                        continue
+                    if "extra" not in eff_origins and code not in reachable_extra:
+                        continue
+                if code in main_non_pendulum and eff_origins == {"extra"}:
+                    continue
+                out.add(code)
         for item in value.values():
             if isinstance(item, (dict, list, tuple)):
-                _scarce_support_cards(item, out)
+                _scarce_support_cards(item, out, source_code=source_code,
+                                      extra_only=extra_only,
+                                      main_non_pendulum=main_non_pendulum,
+                                      reachable_extra=reachable_extra)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            _scarce_support_cards(item, out)
+            _scarce_support_cards(item, out, source_code=source_code,
+                                  extra_only=extra_only,
+                                  main_non_pendulum=main_non_pendulum,
+                                  reachable_extra=reachable_extra)
     return out
 
 def slot_ledger(facts, inventory):
     """Attribute every actual copy from the same normalized use facts that price the deck.
 
-    ``contributed``  — the card has at least one supported use in some legal scope.
+    ``contributed``  — the card has at least one supported contributing use in some legal scope.
                        Scarce supply alone is never proof of contribution.
     ``undetermined`` — an unresolved use, unevaluated coverage or unpriced effect could
                        still change the conclusion.
-    ``proven_no_contribution`` — every related use is missing, coverage is evaluated and
-                       no supported use consumes the card.
+    ``proven_no_contribution`` — every related use is missing/non-contributing (or the card is
+                       an evaluated effectless monster with zero observed use), coverage is
+                       evaluated and no supported use consumes the card.
     """
     details = facts.get("use_details") or {}
     coverage = facts.get("coverage") or {}
+    coverage_details = facts.get("coverage_details") or {}
+    card_types_map = facts.get("card_types") or {}
     aliases = facts.get("source_aliases") or {}
     unpriced = facts.get("unpriced_effects") or []
+    use_contributes = {u.use_id: u.contributes for u in (facts.get("uses") or ()) if hasattr(u, "use_id")}
+
+    def _card_type(zone, code):
+        val = card_types_map.get(code, card_types_map.get(str(code)))
+        if isinstance(val, int):
+            return val
+        cov = coverage_details.get(f"{zone}:{code}")
+        return cov.get("card_type") if isinstance(cov, dict) and isinstance(cov.get("card_type"), int) else None
+
+    main_set = set(inventory.get("main") or ())
+    extra_set = set(inventory.get("extra") or ())
+    extra_only = extra_set - main_set
+    main_non_pendulum = {
+        c for c in (main_set - extra_set)
+        if isinstance(_card_type("main", c), int) and not (_card_type("main", c) & _PENDULUM_MONSTER_TYPE_BIT)
+    }
+    distinct_main_names = len({aliases.get(str(c), aliases.get(c, c)) for c in main_set})
+
     cards = {}
     per_card, scarce = {}, set()
+    supported_details = []
     for uid, detail in details.items():
         code = detail.get("card_id")
         if not isinstance(code, int):
             continue
         status = (detail.get("relation") or {}).get("status")
-        row = per_card.setdefault(code, {"supported": 0, "missing": 0, "unknown": 0, "refs": set()})
+        row = per_card.setdefault(code, {"supported": 0, "missing": 0, "unknown": 0,
+                                         "non_contributing": 0, "self_loop": 0, "refs": set()})
+        contributes = use_contributes.get(uid, detail.get("contributes", True))
+        if contributes and _is_non_contributing_operation(detail.get("operation")):
+            contributes = False
+        if not contributes:
+            if status == "unknown" and detail.get("operation") is None:
+                row["unknown"] += 1
+            else:
+                row["non_contributing"] += 1
+            continue
+        self_loop = (
+            status == "supported"
+            and (detail.get("self_loop_only") is True
+                 or _is_self_only_category_loop(detail, code, aliases, distinct_names=distinct_main_names))
+        )
+        if self_loop:
+            row["self_loop"] += 1
+            continue
         if status in _SLOT_STATUSES:
             row[status] += 1
         if status == "supported":
-            _scarce_support_cards(detail.get("inventory_checks") or {}, scarce)
+            supported_details.append((code, detail))
+
+    present_route_cards = {
+        r["card_id"] for r in (facts.get("summon_routes") or ())
+        if isinstance(r, dict) and r.get("status") == "present" and isinstance(r.get("card_id"), int)
+    }
+    has_route_info = "summon_routes" in facts or "static_rules" in facts
+    if has_route_info:
+        reachable_extra = set(present_route_cards)
+        for c in extra_only:
+            if per_card.get(c, {}).get("supported", 0) > 0:
+                reachable_extra.add(c)
+        for _, detail in supported_details:
+            op = detail.get("operation") or {}
+            if "extra" in (op.get("from_zones") or ()):
+                for sid in (detail.get("summoned_card_ids") or ()):
+                    if isinstance(sid, int) and sid in extra_only:
+                        reachable_extra.add(sid)
+                for req in _iter_check_requirements(detail.get("inventory_checks") or {}):
+                    for mid in (req.get("matching_card_ids") or ()):
+                        if isinstance(mid, int) and mid in extra_only:
+                            reachable_extra.add(mid)
+    else:
+        reachable_extra = {
+            c for c in extra_only
+            if not (per_card.get(c, {}).get("missing", 0) > 0 and per_card.get(c, {}).get("supported", 0) == 0)
+        }
+
+    for src_code, detail in supported_details:
+        _scarce_support_cards(detail.get("inventory_checks") or {}, scarce,
+                              source_code=src_code, extra_only=extra_only,
+                              main_non_pendulum=main_non_pendulum,
+                              reachable_extra=reachable_extra)
+
     unpriced_cards = {row.get("source_id") if isinstance(row.get("source_id"), int) else None
                       for row in unpriced if isinstance(row, dict)}
     for row in unpriced:
@@ -587,7 +832,8 @@ def slot_ledger(facts, inventory):
             unpriced_cards.add(row["card_id"])
     for zone in ZONE_ORDER:
         for code, copies in sorted(Counter(inventory.get(zone) or ()).items()):
-            counts = per_card.get(code, {"supported": 0, "missing": 0, "unknown": 0, "refs": set()})
+            counts = per_card.get(code, {"supported": 0, "missing": 0, "unknown": 0,
+                                         "non_contributing": 0, "self_loop": 0, "refs": set()})
             coverage_state = coverage.get(f"{zone}:{code}", "deferred")
             # Only a scarce support demand makes a listed copy potentially
             # necessary; abundant supply leaves it a normal dead-slot candidate.
@@ -604,8 +850,16 @@ def slot_ledger(facts, inventory):
                     reasons.append("unpriced_effect")
                 if referenced:
                     reasons.append("scarce_support_supply")
-            elif counts["missing"]:
-                status, reasons = "proven_no_contribution", ["all_uses_missing"]
+            elif counts["missing"] or counts["non_contributing"] or counts["self_loop"]:
+                status, reasons = "proven_no_contribution", []
+                if counts["missing"]:
+                    reasons.append("all_uses_missing")
+                if counts["non_contributing"]:
+                    reasons.append("non_contributing_uses_only")
+                if counts["self_loop"]:
+                    reasons.append("self_loop_only")
+            elif _is_effectless_monster_type(_card_type(zone, code)):
+                status, reasons = "proven_no_contribution", ["no_effect_normal_monster"]
             else:
                 status, reasons = "undetermined", ["no_observed_use"]
             cards[f"{zone}:{code}"] = dict(zone=zone, card_id=code,
@@ -741,19 +995,26 @@ def dead_penalty_value(config, ledger):
     return dead * float(config["per_copy"])
 
 
-def credit_route_materials(ledger, routes):
-    """Credit cards that enable a present summon route (material role)."""
+def credit_route_materials(ledger, routes, *, summonable_extra=None):
+    """Credit cards that enable a present summon route (material role).
+
+    An Extra Deck card (``zone == "extra"``) cannot enter the field unless it
+    has a present summon route of its own (or a supported special-summon effect
+    targeting it from the Extra Deck). An unsummonable Extra Deck card is
+    therefore never credited merely for appearing in another route's materials.
+    """
     if not routes or not isinstance(ledger, dict):
         return ledger
-    credited = set()
+    route_targets, material_ids = set(), set()
     for route in routes:
         if not isinstance(route, dict) or route.get("status") != "present":
             continue
-        credited.update(route.get("materials") or ())
+        material_ids.update(route.get("materials") or ())
         if route.get("card_id"):
             # A present route means the card itself can enter the field.
-            credited.add(route["card_id"])
-    if not credited:
+            route_targets.add(route["card_id"])
+    extra_allowed = set(route_targets) | set(summonable_extra or ())
+    if not (route_targets or material_ids or extra_allowed):
         return ledger
     cards = ledger.get("cards")
     zones = ledger.get("zones")
@@ -762,10 +1023,14 @@ def credit_route_materials(ledger, routes):
     for key, entry in cards.items():
         if not isinstance(entry, dict) or entry.get("status") != "proven_no_contribution":
             continue
-        if entry.get("card_id") not in credited:
+        zone = key.split(":", 1)[0]
+        cid = entry.get("card_id")
+        if zone == "extra":
+            if cid not in extra_allowed:
+                continue
+        elif cid not in route_targets and cid not in material_ids:
             continue
         copies = int(entry.get("copies") or 1)
-        zone = key.split(":", 1)[0]
         entry["status"] = "contributed"
         entry["reasons"] = ["material_route"]
         counts = zones.get(zone)
@@ -815,35 +1080,126 @@ def _operation_interruption(operation):
     return interruption_class(operation.get("kind"), operation.get("owner"))
 
 
-def side_card_scores(side_codes, *, records, specs, inventory, rows, config, coverage=None):
+def side_card_scores(side_codes, *, records, specs, inventory, rows, config, coverage=None,
+                     summonable_extra=None):
     """Score each Side copy by the user's two Side rules.
 
-    Base score applies when at least one of the card's effects can work with the
-    existing Main/Extra/Side supply, or when it provides interruption. All
-    effects applicable adds 30%; interruption without a self-negative effect adds
-    another 30%. A card with neither interruption nor any workable effect costs
-    200%. Unread, unknown, or pending-DB Side cards fail closed to base score,
-    never as a penalty.
+    Base score applies when at least one of the card's positive effects can work
+    with the existing Main/Extra/Side supply, or when it provides interruption.
+    Extra Deck monsters in Side must satisfy their summon materials (and native
+    summonability when provided) from Resident Main+Extra. Non-contributing
+    effects (self-harm own_destruction or opponent-only draw) and pure no-op
+    utility placeholders never qualify a Side copy. Unread, unknown, or
+    pending-DB Side cards fail closed to base score, never as a penalty.
     """
+    from .card_identity import rule_name_id
     from .construction_inventory import matches, query_supported
     config = side_scoring_config(config)
     base = float(config["base_score"])
-    support = Counter(inventory.get("main", ())) + Counter(inventory.get("extra", ())) + Counter(inventory.get("side", ()))
-    support_codes = sorted(support)
+    resident = Counter(inventory.get("main", ())) + Counter(inventory.get("extra", ()))
+    side_support = Counter(
+        c for c in inventory.get("side", ())
+        if c not in rows
+        or not (rows[c].get("type", 0) & _EXTRA_DECK_TYPE_BITS)
+        or (summonable_extra is not None and c in summonable_extra)
+    )
+    support = resident + side_support
+    resident_monster_copies = [
+        (code, i) for code, count in sorted(resident.items()) for i in range(count)
+        if code in rows and (rows[code].get("type", 0) & _MONSTER_TYPE_BIT)
+    ]
+
+    def _name_key(code):
+        return rule_name_id(rows, code) if code in rows else code
+
+    def materials_met(materials):
+        if not materials:
+            return True
+        slots = []
+        for need in materials:
+            query = need.get("query")
+            if not query or not query_supported(query):
+                return False
+            group = [pair for pair in resident_monster_copies if matches(rows[pair[0]], query)]
+            minimum = max(1, int(need.get("minimum") or 1))
+            if len(group) < minimum:
+                return False
+            slots.extend([group] * minimum)
+        owners = {}
+        def assign(slot, seen):
+            for copy in slots[slot]:
+                if copy in seen:
+                    continue
+                seen.add(copy)
+                if copy not in owners or assign(owners[copy], seen):
+                    owners[copy] = slot
+                    return True
+            return False
+        return all(assign(i, set()) for i in range(len(slots)))
+
+    def extra_summonable(code, entries):
+        if not (rows[code].get("type", 0) & _EXTRA_DECK_TYPE_BITS):
+            return True
+        materials = entries[1] if len(entries) > 1 else ()
+        if materials and not materials_met(materials):
+            return False
+        if summonable_extra is not None and code not in summonable_extra:
+            return False
+        return True
 
     def requirements_met(requirements, owner_code):
+        owner_name = _name_key(owner_code)
         for need in requirements or ():
             query = need.get("query")
             if not query or not query_supported(query):
                 return False
-            pool = [owner_code] if need.get("category") == "source" else [
-                code for code in support_codes if code != owner_code]
-            if not any(code in rows and matches(rows[code], query) for code in pool):
+            if need.get("category") == "source":
+                if owner_code not in rows or not matches(rows[owner_code], query):
+                    return False
+                continue
+            explicit_self = _is_explicit_self_query(query, owner_code)
+            origin = need.get("origin")
+            minimum = max(1, int(need.get("minimum") or 1))
+            matched_copies = 0
+            for code, cnt in support.items():
+                if code == owner_code:
+                    continue
+                if not explicit_self and _name_key(code) == owner_name:
+                    continue
+                if code not in rows:
+                    continue
+                ctype = rows[code].get("type", 0)
+                if origin in ("hand", "deck") and (ctype & _EXTRA_DECK_TYPE_BITS):
+                    continue
+                if origin == "extra" and not (ctype & (_EXTRA_DECK_TYPE_BITS | _PENDULUM_MONSTER_TYPE_BIT)):
+                    continue
+                if matches(rows[code], query):
+                    matched_copies += cnt
+                    if matched_copies >= minimum:
+                        break
+            if matched_copies < minimum:
                 return False
         return True
 
+    def effect_applicable(entry, owner_code):
+        ops = (entry.get("record") or {}).get("operations") or ()
+        pos_ops = [op for op in ops if not _is_non_contributing_operation(op)]
+        if not pos_ops:
+            return False
+        if all(op.get("kind") == "linkage" for op in pos_ops):
+            return False
+        reqs = entry.get("requirements") or ()
+        non_source_reqs = [r for r in reqs if r.get("category") != "source"]
+        if not non_source_reqs:
+            if not any(_operation_interruption(op) is not None
+                       or op.get("kind") in _SIDE_STANDALONE_POSITIVE_OPS
+                       for op in pos_ops):
+                return False
+        return requirements_met(reqs, owner_code)
+
     def interruption_class(operations):
-        classes = [_operation_interruption(operation) for operation in operations]
+        classes = [_operation_interruption(operation) for operation in operations
+                   if not _is_non_contributing_operation(operation)]
         if "hard" in classes:
             return "hard"
         return "soft" if "soft" in classes else None
@@ -871,13 +1227,16 @@ def side_card_scores(side_codes, *, records, specs, inventory, rows, config, cov
             continue
         effects = [entry for entry in (entries[0] or ())
                    if (entry.get("record") or {}).get("operations")]
-        applicable = [entry for entry in effects if requirements_met(entry.get("requirements"), code)]
+        can_summon_extra = extra_summonable(code, entries)
+        applicable = ([entry for entry in effects if effect_applicable(entry, code)]
+                      if can_summon_extra else [])
         any_applicable = bool(applicable)
         cov_known = cov_state in (None, "evaluated")
         all_applicable = bool(effects) and len(applicable) == len(effects) and cov_known
         card_records = [entry.get("record") or {} for entry in effects]
-        operations = [operation for record in card_records for operation in record.get("operations", ())]
-        interruption_kind = interruption_class(operations)
+        applicable_records = [entry.get("record") or {} for entry in applicable]
+        operations = [operation for record in applicable_records for operation in record.get("operations", ())]
+        interruption_kind = interruption_class(operations) if can_summon_extra else None
         has_interruption = interruption_kind is not None
         negative = any(self_negative(record) for record in card_records)
         qualifies = any_applicable or has_interruption
@@ -1644,7 +2003,17 @@ def evaluate_functional_quality(evaluation, *, policy, facts, should_stop=None, 
             attribution[str(card)] = None if without is None else round(full_value - without, 6)
         facts["_card_attribution"] = attribution
     side = facts.get("side_scoring")
-    ledger = credit_route_materials(slot_ledger(facts, inventory), facts.get("summon_routes"))
+    summoned_extra = {
+        sid
+        for uid, detail in (facts.get("use_details") or {}).items()
+        if (detail.get("relation") or {}).get("status") == "supported"
+        and (by_id[uid].contributes if uid in by_id else detail.get("contributes", True))
+        and "extra" in ((detail.get("operation") or {}).get("from_zones") or ())
+        for sid in (detail.get("summoned_card_ids") or ())
+        if isinstance(sid, int)
+    }
+    ledger = credit_route_materials(slot_ledger(facts, inventory), facts.get("summon_routes"),
+                                    summonable_extra=summoned_extra or None)
     side_weight = float(config.get("side_weight", 1.0))
     adjustment = side_weight * (float(side["total"]) if side is not None else 0.0)
     adjustment -= dead_penalty_value(config.get("dead_penalty"), ledger)

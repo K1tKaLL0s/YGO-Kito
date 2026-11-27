@@ -1,0 +1,99 @@
+# 全本地原生卡池静态规则审计、评分账本防逃逸与 D4 候选池修复报告
+
+日期：2026-11-26  
+工作树：`N:\YGO-Kito\worktrees\ygo-construction\_publish_20261030`（分支 `codex/construction`，基线 `c7f3a4a`）  
+定位：针对早期 Colab v3 构筑产出（`130.20` 杂牌堆虚高分）溯源出的全池静态提取、评分账本与 D4 筛选系统性缺陷，在全本地原生卡池（`15,071` 张数据库卡片 / `13,572` 个 Lua 脚本）实施通用机制级修复、重评、真实 2 轮 WSL CUDA 构筑验真与四套 CI 全量验证。全过程零单卡特判、不改禁碰文档、不推送远端/不合并 `main`。
+
+---
+
+## 1. 根因汇总与通用机制修复
+
+### 1.1 静态规则与位掩码提取（`effect_lua.py`、`construction_static_rules.py`、`construction_inventory.py`）
+- **复合/子类型 `type` 位掩码污染（Bug 1a/1b）**：新增 `_type_mask_query`（仅基础类型非空子集 `{1,2,3,4,5,6,7}` 保持 `type`，单比特子类型发射 `type_all`，多比特非基础掩码展开为单比特 `any`）；修复 `_selection_query`、`_builtin_card_query`、`_extract_filter_expr`、`_not_type_mask_predicate` 与 `_merge_queries`（合取 `and` 时仅对 `type_all` 按位或，绝不对 `type`/`race`/`race_any`/`attribute_any` 按位或）；在 `construction_inventory.matches()` 对越界 `type` 掩码强制全位匹配兜底。
+- **早退守卫反转与自排除丢失（Bug 1c & Bug 2）**：修复 `_extract_filter_query` 对 `if <cond> then return false end` 早退守卫未取反的反转缺陷（德摩根律 `_extract_negated_filter_expr` + 末尾 `return` 解析）；保留 `not c:IsCode(...)` 与 `GetID()` 绑定 `id` 为 `{"predicate": {"not": {"field": "card_ids", "value": [...]}}}`。
+- **硬阻抗误报与漏报修正（Bug 4）**：加固 `_is_self_protection_target`、`_is_self_protection_continuous`、`_is_battle_only_rule`；移除 `EFFECT_SET_ATTACK_FINAL` 到 `negate_effect` 的误映射；改用词边界正则 `\bEFFECT_DISABLE(?:_EFFECT)?\b`；阻止 `_coarse_capability_record` 将 `utility_only` 回升为硬阻抗；`_append_derived_operations` 卡组盲除严格要求 `Duel.GetDecktopGroup`，融合素材 `Duel.SendtoDeck`（`REASON_MATERIAL`/`REASON_FUSION`）不再误标 `return_deck(opponent)`（全库 `18 -> 0`）；修复 `CATEGORY_DISABLE` + `EFFECT_DISABLE` 群体无效被 `EFFECT_CHANGE_DAMAGE` 吞没为 `continuous_utility` 的缺陷（`54693926 冥王结界波` 恢复 `negate_effect`）。
+- **静态前置条件与离场负面代价补齐（Gap 2A/2B/2C & Round 4）**：实现原生 `card::is_summonable_card()` 语义（`29` 个 `IsSummonableCard` 脚本，如 `混沌领域`）、`Duel.{Synchro,Xyz,Link}Summon` 额外目标与调整前置需求、融合目标过滤条件（`filter2` 写入 `selector_query` 与 `extra` 需求，消除 `雷龙融合` `unknown`）、`Duel.SelectTarget` 非平凡对象保留及 `Duel.AnnounceCard` 猜错分支不误发盲堆（`真实之名`）；新增 `_is_field_self_removal_drawback` 将强制阶段离场自回手/自回卡组负面代价（灵魂灵摆、接触融合、强制阶段自回手等，`-29` 项 `PHASE_END` 自离场）归为 `continuous_utility` 而不计正收益，并在 `construction_inventory.py` 补齐灵魂/同盟/二重/反转/卡通子类型选择器。
+
+### 1.2 评分账本与 Side 严格化（`construction_quality.py`、`construction_layer_flow.py`）
+- **`slot_ledger` 尊重 `FunctionalUse.contributes`**：非贡献用途（`own_destruction` 自伤、仅对方抽卡）不计 `uses.supported`、不授予 `scarce_support_supply`，仅含非贡献/缺失用途的卡归为 `proven_no_contribution`。
+- **无效果通常怪兽与稀缺供给可达性**：已评估的非效果非灵摆怪兽在零用途、零稀缺供给、零未定价且无召唤路线引用时记为 `proven_no_contribution`（保留未评估与效果怪兽的 fail-closed 安全阀）；`_scarce_support_cards` 过滤 `category=="source"` 与自引用，仅采纳 `contributes=True` 的受支持用途并校核区域可达性。
+- **不可召唤额外怪兽不充当路线素材**：`summon_route_evidence` 对原生召唤 stock 执行不动点可达性检查，排除依赖不可召唤额外卡的场上/墓地素材选项；`credit_route_materials` 对 `zone == "extra"` 仅在自身路线成立或受支持特召指向时记贡献。
+- **类别自循环去重与 Side 防逃逸**：`_is_self_only_category_loop` 排除多卡名牌组中仅靠同名副本满足的类别查询（豁免显式同名 `exact_name`/`card_ids`）；`side_card_scores` 校验 Side 额外卡组怪兽的常驻 `Main + Extra` 素材及锁定内核 `summon_stock` 可召唤性，过滤非贡献/纯被动占位效果，仅由 `applicable` 效果判定阻抗，禁止未显式自引的同名自满足。
+
+### 1.3 D4 候选池筛选与检索/构筑交接（`pool_screening.py`、`construction_retrieval.py`、`build_pipeline.py`、`build_semantics.py`）
+- **根治 `setcode:181` 十进制误解析**：修复 `_extract_pool_spec` 将无 `a-f` 字母的 `LogicTag("field", "setcode:181")` 误按十进制 `181`（即 `0xB5` 灵兽！）解析的重大缺陷（统一 `int(sc_str, 16)`），彻底消除 `圣灵兽骑 雷鹰` 与 `内向尼特魔术师` 在 Round 1 混入核心与额外的问题。
+- **通用分层筛选、异系列锁定与缺失子类型过滤**：修正 `_match_predicate` 的 YGOPro `is_set_card` 位掩码语义；`screen_candidates_for_pool` 与 `supplement_candidates_for_gaps` 统一从 `spec["predicates"]` 推导核心上下文（主卡/额外分别统计种族与属性，提高 `core_quoted_anchors` 门槛防止低频世界观串台）；收紧 `_UNIVERSAL_MECHANIC_SETCODES = {0x46}`（同时携带异系列或异种族锁定的融合魔法如 `雷龙融合` 判为异系列锁定）；新增 `_has_absent_subtype_lock` 过滤依赖核心缺失子类型（`灵魂怪兽`/`卡通怪兽`/`二重怪兽`/`同盟怪兽`/`反转怪兽`/`仪式怪兽`/`灵摆怪兽`）的检索与辅助卡（如 `16889337 荒魂`）；收紧手坑/泛用魔陷/泛用额外/跨效果桥接通用规则；建立 `axis_core` > `theme_support`/`summon_companion` > `generic_utility` > `cross_effect_bridge` 清晰分层。
+- **D4 交接去污染**：D4 `assist` 模式下，`candidate_ids` 以已筛选 `candidate_pool` 为主宇宙并保留筛选排序、不注入未筛选游标 0 杂卡；`edit_candidates` (`review_slots`) 优先在 `pool` 内寻找替换；`_goal_candidates` 与 MILP `solve_candidates` 在 `side` 优先主卡并注入温和单调 `rank_prior`。
+
+---
+
+## 2. 全本地原生卡池审计前后对照（15,071 DB 卡 / 13,572 脚本）
+
+基线：`N:\YGO-Kito\.cache\construction-colab-20261126\full_pool_audit_20261126.json`（`c7f3a4a`）  
+终版实测：`N:\YGO-Kito\.cache\construction-colab-20261126\audit-baselines\full_pool_audit_postfix_20261126.json` 及 `audit_static_rules_2207_postfix.json`
+
+| 指标 | 修复前（`c7f3a4a`） | 终版修复后（2026-11-26） | 变化 |
+| --- | ---: | ---: | --- |
+| 原生 DB 总卡数 / Lua 脚本数 | `15,071` / `13,572` | `15,071` / `13,572` | 全池覆盖 |
+| `evaluable` / `pending_period_db` | `13,572` / `0` | `13,572` / `0` | 0 漏扫 |
+| `card_scope_regs` / `unknown_card_regs` | `36,454` / `0` | `36,454` / `0` | 100% 分类 |
+| `exception_count` / `open_worklist_count` | `0` / `0` | `0` / `0` | 零异常 / 零敞口 |
+| 非基础 `type` 掩码污染卡数 / 查询数 | **`1,075`** / **`3,432`** | **`0`** / **`0`** | **-100%** |
+| 其中多比特复合卡 / 单比特子类型卡 | `88` / `999` | **`0`** / **`0`** | **清零** |
+| 含早退守卫（`if not ... return false`）脚本 | `583`（反转缺陷） | `583`（德摩根律修正） | 全修复 |
+| 硬阻抗标注卡数 / 操作数 | `1,238` / `1,406` | `1,150` / `1,293` | `-88` 卡 / `-113` 操作（含修复 `冥王结界波`） |
+| 硬阻抗疑似误报（战阶 / 自保 / 仅改攻） | `76` / `41` / `7` | `27` / `26` / `5` | 显著收敛 |
+| 非来源需求自匹配卡数（含 Lua 自排除） | `4,792`（`1,070`） | `4,200`（`547`） | `-592`（自排除 `-523`） |
+| 融合效果误标敌方回卡组（全库） | `18` | **`0`** | **清零** |
+| 哨兵 `40251688` / `1953925` / `122520` / `84330567` | compound=T / `[neg,prev]` / `[neg]` / `[neg_act]` | **compound=F / `[]` / `[]` / `[neg_act]`** | 全通过 |
+
+`scripts/audit_static_rules.py`（2022-07 时期 DB）：`scripts_total=13,572`、`evaluable=13,572`、`pending_period_db=0`、`card_scope_regs=36,454`（`function=19,375`、`continuous_utility=7,146`）、`unknown_card_regs=0`、`open_worklist_count=0`、`exception_count=0`。
+
+---
+
+## 3. 旧 v3 `130.20` 杂牌堆 vs 参考牌表 `main-01-source-v1` 重评（`v11p`）
+
+证据文件：`N:\YGO-Kito\.cache\construction-colab-20261126\audit-baselines\rescore_old_vs_ref_20261126.json`
+
+| 牌表 | 修复前分数 | 终版修复后分数 | 相对参考比值 | 80% S5 门槛 | Side 原始分 | 死位情况 |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| `old_v3_130_deck.json`（旧 Colab v3 杂牌堆） | `130.203192` | **`99.311199`**（`-30.892`） | **`0.779824`**（`-28.04`） | **FAIL**（< 0.80） | `+10.5 -> -10.2`（`9/15` 罚扣） | `extra:3134857` 判死（`all_uses_missing`） |
+| `main-01-source-v1`（2207 珠泪参考） | `127.529086` | **`127.350749`** | `1.000000` | PASS | `22.8 -> 22.8`（`15/15` 合格） | Main `0` 死位 |
+
+---
+
+## 4. 本地 2 轮 WSL CUDA 验证（`local-verify-fixed-2r`）
+
+输出目录：`N:\YGO-Kito\.cache\construction-colab-20261126\local-verify-fixed-2r`  
+配置：`2022-07` `0x181`、`v11p`、`assist` D4、`gpu_128`、S5 80% 参考门槛（`101.880599`）、`--verify-restore`、`--export-portable-weights`。
+
+- **训练与门槛结果**：
+  - Round 1：`best_score = 126.674052`（`0.994686x` 参考，S5 **PASS**，`dead_slots = 0`，`strict_pairs = 6`，`restore_verified = true` `hashes_match = true`）。
+  - Round 2：**`best_score = 137.152932`**（**`1.076970x`** 参考，S5 **PASS**，`dead_slots = 0`，`strict_pairs = 10`，`updates = 3`）。
+  - 账本核验：**Main `40/40` contributed（`0` dead, `0` undetermined）**、**Extra `15/15` contributed（`0` dead, `0` undetermined）**、**Side `15/15` qualified（`21.3` raw，`0` penalized）**。
+  - 便携权重已导出：`checkpoints/portable_final.pt`。
+- **终版生成卡组全表（40 Main / 15 Extra / 15 Side — 现冥珠泪 + 零死位、零杂卡）**：
+  - **Main（40 / 17 unique — 珠泪本家 + 珍珠世界 29/40 + 现冥/融合/检索配套 10/40 + 1x 夸示配套）**：
+    `2x [572850] 珠泪哀歌族·塞壬人鱼`、`3x [37961969] 珠泪哀歌族·小美人鱼`、`3x [73956664] 珠泪哀歌族·雷诺哈特`、`3x [74078255] 珠泪哀歌族·梅洛人鱼`、`3x [77103950] 壹世坏-珍珠世界`、`3x [74920585] 壹世坏奏响的哀唱`、`3x [6767771] 劈穿壹世坏的弦声`、`3x [1329620] 壹世坏清澈的残响`、`3x [38436986] 壹世坏摩擦的爪音`、`3x [33878367] 壹世坏涡旋的反响`、`2x [25926710] 古尖兵 凯尔柏克`、`2x [79109599] 沼地的魔神王`、`3x [76647978] 超越融合`、`1x [24094653] 融合`、`1x [32807846] 增援`、`1x [73628505] 星球改造`、`1x [17016131] 海造贼-夸示`（`16889337 荒魂` 已彻底清除）。
+  - **Extra（15 / 5 unique — 全部真实可召唤）**：
+    `3x [92731385] 珠泪哀歌族·水仙女人鱼`、`3x [84330567] 珠泪哀歌族·鲁莎卡人鱼`、`3x [28226490] 珠泪哀歌族·卡雷多哈特`、`3x [11321089] 守护者·奇美拉`、`3x [20248754] 海造贼-静寂之暗夜号`（泛用 4 阶超量，与 `海造贼-夸示` 构成真实小轴）。
+  - **Side（15 / 6 unique — 15/15 竞技泛用、零额外、零游标 0 杂卡）**：
+    `2x [24224830] 墓穴的指名者`（`+1.6`）、`1x [65681983] 抹杀之指名者`（`+1.6`）、`3x [54693926] 冥王结界波`（`+1.6`）、`3x [40605147] 神之通告`（`+1.3`）、`3x [41420027] 神之宣告`（`+1.3`）、`3x [84749824] 神之警告`（`+1.3`）。
+
+---
+
+## 5. 四套 CI 全量验证结果（终版工作树）
+
+日志目录：`N:\YGO-Kito\.cache\construction-colab-20261126\ci-validation-fixed-20261126`
+
+| CI 套件 | 测试数 | Failures | Errors | Skipped | 耗时 | 结论 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 1. `scripts/check_merge_candidate.py`（CPU CI） | `1,689` | `0` | `0` | `0` | `422.80s` | **PASS** |
+| 2. v10/v11 评分单测（14 模块含 `test_slot_ledger` / `test_static_rule_mechanisms`） | `99` | `0` | `0` | `0` | `1.05s` | **PASS** |
+| 3. `axis_cognition` 全部单测与引擎/回放测试 | `30` | `0` | `0` | `0` | `217.44s` | **PASS** |
+| 4. CUDA 集成、识别、正式请求与 Order 06 训练测试 | `30` | `0` | `0` | `0` | `79.32s` | **PASS** |
+| **合计（`ALL_4_CI_SUITES_PASSED=1`）** | **`1,848`** | **`0`** | **`0`** | **`0`** | — | **ALL PASSED** |
+
+## 6. 结论
+
+所有 4 轮审计中暴露的静态规则、强制离场代价、评分账本、召唤素材可达性及 D4 候选池筛选/交接漏洞均已按通用机制修复完毕，四套 CI 全绿通过（`1,848/1,848 OK`），真实 2 轮 WSL CUDA 构筑在 2207 珠泪任务上产出了零死位、零杂卡、15/15 竞技 Side、达到 `137.15`（`1.0770x` 参考）的纯正现冥珠泪构筑，**已完全具备提交代码并启动新一轮 Colab T4 v4 正式训练的条件**。

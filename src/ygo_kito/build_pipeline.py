@@ -318,7 +318,13 @@ def _goal_candidates(task, assets, base=None, *, skeleton=None, candidate_ids=No
             raise ContractError('candidate query exceeds original task card pool')
         pool = list(allowed[rotation:] + allowed[:rotation])
         for zone in ZONES:
-            priority = ([] if base is None else list(getattr(base, zone))) + pool
+            base_zone = [] if base is None else list(getattr(base, zone))
+            if zone == "side":
+                main_pool = [c for c in pool if c in assets.rows and not (assets.rows[c]["type"] & EXTRA_TYPES)]
+                extra_pool = [c for c in pool if c in assets.rows and (assets.rows[c]["type"] & EXTRA_TYPES)]
+                priority = base_zone + main_pool + extra_pool
+            else:
+                priority = base_zone + pool
             while len(parts[zone]) < task.sizes[zone]:
                 progressed = False
                 for code in priority:
@@ -402,22 +408,27 @@ def edit_candidates(task, assets, base, *, require_edit=False, feedback=(), retu
     # exchanges. These records contain only the cards that would change.
     found = []
     if review_slots:
-        # Recall against the whole period. Prefer candidates retrieved by S2,
-        # and try another eligible card when retrieval missed this section.
-        ranked_pool = tuple(dict.fromkeys((*pool, *task.pool)))
+        # Try all eligible replacements inside the screened S2 `pool` first;
+        # ONLY fall back to `task.pool` if `pool` contains zero valid replacements for that zone.
+        pool_set = set(pool)
         for slot in review_slots:
             zone, outgoing = slot['zone'], slot['card']
             if not edits.counts[zone].get(outgoing):
                 continue
-            for incoming in ranked_pool:
-                if incoming == outgoing or bool(assets.rows[incoming]['type'] & EXTRA_TYPES) != (zone == 'extra'):
-                    continue
-                change = {z: dict(removed=[], added=[]) for z in ZONES}
-                change[zone] = dict(removed=[outgoing], added=[incoming])
-                if not edits.rejection(change):
-                    found.append(dict(changes=change, strategy='quality_slot', edited_zones=[zone],
-                        proposal_basis=slot['reason'], generation=dict(kind='quality_slot', zone=zone,
-                            removed=outgoing, added=incoming, reason=slot['reason'])))
+            replaced = False
+            for source_pool in (pool, (c for c in task.pool if c not in pool_set)):
+                for incoming in source_pool:
+                    if incoming == outgoing or bool(assets.rows[incoming]['type'] & EXTRA_TYPES) != (zone == 'extra'):
+                        continue
+                    change = {z: dict(removed=[], added=[]) for z in ZONES}
+                    change[zone] = dict(removed=[outgoing], added=[incoming])
+                    if not edits.rejection(change):
+                        found.append(dict(changes=change, strategy='quality_slot', edited_zones=[zone],
+                            proposal_basis=slot['reason'], generation=dict(kind='quality_slot', zone=zone,
+                                removed=outgoing, added=incoming, reason=slot['reason'])))
+                        replaced = True
+                        break
+                if replaced:
                     break
             if len(found) >= candidate_limit(task) - 1:
                 break

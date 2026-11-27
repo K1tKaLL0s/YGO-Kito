@@ -165,6 +165,29 @@ def _integer_value(node, bindings):
     return value if type(value) is int else None
 
 
+_VALID_BASE_TYPE_MASKS = frozenset({1, 2, 3, 4, 5, 6, 7})
+
+
+def _type_mask_query(mask):
+    """Map YGOPro `Card.IsType(mask)` (`(card.type & mask) != 0`) to a query dict."""
+    if type(mask) is not int or mask <= 0:
+        return None
+    if mask in _VALID_BASE_TYPE_MASKS:
+        return {"type": mask}
+    if mask & (mask - 1) == 0:
+        return {"type_all": mask}
+    options = []
+    base = mask & 0x7
+    if base:
+        options.append({"type": base})
+    sub = mask & ~0x7
+    while sub:
+        bit = sub & -sub
+        options.append({"type_all": bit})
+        sub ^= bit
+    return options[0] if len(options) == 1 else {"any": options}
+
+
 def _selection_query(node, card, constants, depth=0):
     if node is None or depth > 8:
         return None
@@ -178,7 +201,14 @@ def _selection_query(node, card, constants, depth=0):
             return None
         if operator == "or":
             return {"any": [a, b]}
-        return dict(a, **b) if not a.keys() & b.keys() else None
+        overlap = a.keys() & b.keys()
+        if not overlap:
+            return dict(a, **b)
+        if overlap == {"type_all"} and type(a["type_all"]) is int and type(b["type_all"]) is int:
+            merged = dict(a, **b)
+            merged["type_all"] = a["type_all"] | b["type_all"]
+            return merged
+        return None
     if node.type == "unary_expression" and _text(node.child_by_field_name("operator")) == "not":
         name, args = _call(_unwrapped(node.child_by_field_name("operand")))
         ids = [_integer_value(arg, constants) for arg in args]
@@ -200,7 +230,9 @@ def _selection_query(node, card, constants, depth=0):
         return options[0] if len(options) == 1 else {"any": options}
     if len(values) == 1:
         value, = values
-        fields = {"IsType": "type", "IsRace": "race_any", "IsAttribute": "attribute_any"}
+        if method == "IsType":
+            return _type_mask_query(value)
+        fields = {"IsRace": "race_any", "IsAttribute": "attribute_any"}
         if method in fields:
             return {fields[method]: value}
         if method == "IsLevelBelow" and value <= 255:
@@ -2389,7 +2421,7 @@ class LuaEffectSource:
             query["any"] = options
         excluded = set(query.pop("exclude_rule_codes", ()))
         if excluded:
-            if self._second_codes is None or "predicate" in query:
+            if self._second_codes is None:
                 return None
             from .card_identity import native_card_identity
 
@@ -2400,8 +2432,16 @@ class LuaEffectSource:
                 if (bool({printed, second} & excluded) if second is not None else name in excluded):
                     ids.append(code)
             if ids:
-                query["predicate"] = {"not": {"field": "card_ids", "value": ids}}
-            else:
+                excl = {"not": {"field": "card_ids", "value": ids}}
+                if "predicate" in query:
+                    prev = query["predicate"]
+                    if isinstance(prev, dict) and list(prev.keys()) == ["all"] and len(prev["all"]) < 4:
+                        query["predicate"] = {"all": [*prev["all"], excl]}
+                    else:
+                        query["predicate"] = {"all": [prev, excl]}
+                else:
+                    query["predicate"] = excl
+            elif "predicate" not in query:
                 # With no locked rows to exclude, this part is true for all cards.
                 query.setdefault("selector", "卡")
         return query

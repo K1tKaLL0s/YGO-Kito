@@ -123,11 +123,15 @@ def _draft_priorities(task, assets, graph, catalog, pool, variables, skeleton):
     hits = {code: {node_id: pairs for node_id, node in nodes.items() if (pairs := node_hits(code, node))}
             for code in pool}
     draft_hits = {code: {demands[node_id] for node_id in by_node} for code, by_node in hits.items()}
-    useful = {'检索', '抽卡', '回收', '特召', '破坏', '除外', '回手', '效果无效', '发动无效', '召唤无效'}
-    interaction = {'破坏', '除外', '回手', '效果无效', '发动无效', '召唤无效'}
+    useful = {'检索', '抽卡', '回收', '特召', '破坏', '除外', '回手', '效果无效', '发动无效', '召唤无效', '卡组送墓', '融合召唤', '墓地融合', '响应限制'}
+    interaction = {'破坏', '除外', '回手', '效果无效', '发动无效', '召唤无效', '响应限制'}
     functions = {code: {b['tag']['value'] for record in records
                         for b in record.get('block_view', {}).get('blocks', ())}
                  for code, records in effects.items()}
+    reactive_draw = {
+        code for code in pool
+        if '抽卡' in functions[code] and '对方回合' in (assets.rows[code].get('desc') or '')
+    }
     groups = {}
     for demand in dict.fromkeys(demands.values()):
         eligible = tuple(j for j, (zone, code) in enumerate(variables) if zone != 'side' and demand in draft_hits[code])
@@ -197,7 +201,7 @@ def _draft_priorities(task, assets, graph, catalog, pool, variables, skeleton):
                       and any(matches(assets.rows[code], predicate) for predicate in axis)}
     priorities = [
         (len(draft_hits[code]), min(3, len(functions[code] & useful)),
-         min(3, len(functions[code] & interaction)), int(code in axis_functions))
+         min(3, len(functions[code] & interaction) + (1 if code in reactive_draw else 0)), int(code in axis_functions))
         for _, code in variables
     ]
     return priorities, groups
@@ -426,12 +430,21 @@ def solve_candidates(task,assets,base=None,*,max_edits=None,seconds=3.,candidate
         if remaining<=0:break
         effect_weight, utility_weight, side_weight = directions[variant]
         objective = np.zeros(dimensions)
-        for i, (zone, _) in enumerate(variables):
+        from .build_pipeline import EXTRA_TYPES
+        pool_rank = {code: idx for idx, code in enumerate(pool)} if candidate_ids is not None else None
+        pool_denom = max(1, len(pool))
+        for i, (zone, code) in enumerate(variables):
             draft, useful, response, axis_function = priorities[i]
+            # Mild monotonic prior preserving upstream D4 screened ranking when candidate_ids is supplied
+            rank_prior = 0.75 * (1.0 - pool_rank[code] / pool_denom) if pool_rank is not None else 0.0
             if zone == 'side':
-                strength = side_weight * response
+                is_extra = bool(assets.rows[code]['type'] & EXTRA_TYPES)
+                # Extra Deck monsters remain legal in Side, but Main-deck Side cards are
+                # strongly preferred unless explicit task constraints/preferences favor Extra.
+                extra_side_penalty = -1.5 if (is_extra and preferred[i] <= 0.0) else 0.0
+                strength = side_weight * response + rank_prior + extra_side_penalty
             else:
-                strength = effect_weight * (draft + axis_function) + utility_weight * (useful + axis_function)
+                strength = effect_weight * (draft + axis_function) + utility_weight * (useful + axis_function) + rank_prior
             order = i if variant % 2 == 0 else size - i
             objective[i] = -(strength + preferred[i]) + order * (1e-4 / max(1, size))
         objective[size + overlap:] = -np.array(group_weights)

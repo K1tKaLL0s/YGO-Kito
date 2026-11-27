@@ -558,13 +558,28 @@ def _route_materials(option):
     return [m.get("card_id") for m in materials if isinstance(m, dict) and m.get("card_id")]
 
 
+def _route_material_entries(option):
+    if not isinstance(option, dict):
+        return []
+    entries = []
+    for field in ("materials", "tuners"):
+        items = option.get(field)
+        if not isinstance(items, (list, tuple)):
+            continue
+        for m in items:
+            if isinstance(m, dict) and m.get("card_id"):
+                entries.append((m.get("card_id"), m.get("location")))
+    return entries
+
+
 def summon_route_evidence(deck, available, dependencies, catalog):
     """Present summon routes (stock-backed) plus Tribute Summon eligibility.
 
     Routes are aggregated per (kind, card): a route needs at least one legal
     material set, not every alternative the stock enumerates, and the ledger
-    only needs the union of materials. This keeps pathological stock
-    enumerations from inflating evaluation.
+    only needs the union of materials. Extra Deck cards cannot serve as field
+    materials for another route unless they have a reachable summon route of
+    their own (or are consumed directly from LOCATION_EXTRA, 0x40).
     """
     merged, order = {}, []
 
@@ -593,6 +608,8 @@ def summon_route_evidence(deck, available, dependencies, catalog):
     scopes = [("resident", available["resident"])] if "resident" in available else list(available.items())[:1]
     for scope, view in scopes:
         identity = (tuple(view.main), tuple(view.extra))
+        extra_only = set(view.extra) - set(view.main)
+        raw_options = []
         for stock, default_kind in ((dependencies.native_summon_stock.get(identity) or {}, None),
                                     (dependencies.native_fusion_stock.get(identity) or {}, "fusion")):
             for key, value in (stock.items() if isinstance(stock, dict) else ()):
@@ -604,7 +621,25 @@ def summon_route_evidence(deck, available, dependencies, catalog):
                 for option in options_of(value):
                     code = option.get("target") or option.get("card_id")
                     if code:
-                        add(scope, f"{kind}_summon", code, _route_materials(option))
+                        raw_options.append((scope, f"{kind}_summon", code,
+                                            _route_materials(option),
+                                            _route_material_entries(option)))
+        reachable_extra = set()
+        def _option_reachable(mat_entries):
+            return all(
+                mid not in extra_only or loc == 0x40 or mid in reachable_extra
+                for mid, loc in mat_entries
+            )
+        changed = True
+        while changed:
+            changed = False
+            for _, _, code, _, mat_entries in raw_options:
+                if code in extra_only and code not in reachable_extra and _option_reachable(mat_entries):
+                    reachable_extra.add(code)
+                    changed = True
+        for opt_scope, opt_kind, code, mats, mat_entries in raw_options:
+            if _option_reachable(mat_entries):
+                add(opt_scope, opt_kind, code, mats)
     for code in sorted(set(deck.main)):
         row = catalog.assets.rows.get(code) or {}
         level = int(row.get("level") or 0) & 0xFF
@@ -3445,6 +3480,17 @@ def normalize_function_uses(task, deck, catalog, *, policy, budget=None, context
                             and not (observed.get("own_destruction") and observed.get("owner") == "self")
                             and not (use_semantics.get("kind") == "draw" and use_semantics.get("owner") == "opponent")
                         )
+                        self_loop_only = False
+                        if static_rule and use_contributes and checked is not None:
+                            from .construction_quality import _is_self_only_category_loop
+                            distinct_main_names = len({aliases[str(c)] for c in deck.main})
+                            if _is_self_only_category_loop(
+                                {"operation": used_operation, "semantics": use_semantics,
+                                 "inventory_checks": {"costs": checked}},
+                                code, aliases, distinct_names=distinct_main_names,
+                            ):
+                                use_contributes = False
+                                self_loop_only = True
                         themes, unknown_theme_predicates = [], []
                         for rule in config["theme_rules"] if (operation is not None and use_contributes) else ():
                             if 'task_goal' in rule['predicate']:
@@ -3496,6 +3542,8 @@ def normalize_function_uses(task, deck, catalog, *, policy, budget=None, context
                             facts["use_details"][key]["historical_operation"] = deepcopy(operation)
                         if static_rule:
                             facts["use_details"][key]["rule_registration"] = deepcopy(record["rule_registration"])
+                        if self_loop_only:
+                            facts["use_details"][key]["self_loop_only"] = True
                         from .construction_theme import configured_primary_goal, function_goal, primary_goal
                         facts['use_details'][key].update(operation_key=(code, ri, oi),
                             goal_id=digest(function_goal(record, operation)) if operation is not None else None)
@@ -3552,7 +3600,8 @@ def normalize_function_uses(task, deck, catalog, *, policy, budget=None, context
             else:
                 coverage[card_key] = "evaluated" if not missing_source and all(
                     e["status"] == "evaluated" for e in effect_details) else "unknown"
-            details = dict(status=coverage[card_key], effects=effect_details)
+            details = dict(status=coverage[card_key], effects=effect_details,
+                           card_type=int(catalog.assets.rows[code].get("type") or 0))
             if missing_source:
                 details["rule_source"] = dict(status="missing_rule_source", **missing_source)
             elif native_authority and active and not source_available:
@@ -3628,9 +3677,48 @@ def normalize_function_uses(task, deck, catalog, *, policy, budget=None, context
                                                "called", ("summon-route",), True))
     if config.get("side_scoring") is not None:
         from .construction_quality import side_card_scores
-        facts["side_scoring"] = side_card_scores(deck.side, records=records, specs=specs,
+        side_specs = specs
+        summonable_extra = None
+        side_extra = sorted({c for c in deck.side if catalog.assets.rows[c]["type"] & EXTRA_TYPES})
+        if side_extra:
+            side_specs = dict(specs)
+            for sc in side_extra:
+                entry = side_specs.get(sc)
+                if entry is not None and not entry[1]:
+                    _, cat_mats = dependencies._catalog_specs(sc)
+                    if cat_mats:
+                        side_specs[sc] = (entry[0], cat_mats)
+            if native_authority and has_summon_stock:
+                resident_set = set(deck.main) | set(deck.extra)
+                f_req_res = {k: row for k, row in fusion_rows.items() if row[0] in resident_set}
+                try:
+                    side_stock = registration.summon_stock(
+                        tuple(deck.main), tuple(deck.extra) + tuple(side_extra),
+                        f_req_res, {}, alternate=alternate,
+                    )
+                except NativeRegistryError:
+                    side_stock = None
+                if isinstance(side_stock, dict):
+                    summonable_extra = set()
+                    side_extra_set = set(side_extra)
+                    for skey in ("contact_fusion", "fusion", "synchro", "xyz", "link"):
+                        raw_val = side_stock.get(skey)
+                        opts = (raw_val if isinstance(raw_val, list) else
+                                [opt for row in raw_val.values() if isinstance(row, dict)
+                                 for opt in (row.get("options") or ())]
+                                if isinstance(raw_val, dict) else ())
+                        for opt in opts:
+                            if not isinstance(opt, dict):
+                                continue
+                            target_id = opt.get("target") or opt.get("card_id")
+                            if target_id not in side_extra_set:
+                                continue
+                            mats = _route_materials(opt)
+                            if all(m in resident_set for m in mats):
+                                summonable_extra.add(target_id)
+        facts["side_scoring"] = side_card_scores(deck.side, records=records, specs=side_specs,
             inventory=deck.to_dict(), rows=catalog.assets.rows, config=config["side_scoring"],
-            coverage=coverage)
+            coverage=coverage, summonable_extra=summonable_extra)
     facts.pop('inventory')
     facts.pop('card_properties')
     if quality_evidence is not None:

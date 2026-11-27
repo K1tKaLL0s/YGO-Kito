@@ -2,6 +2,7 @@
 import unittest
 
 from ygo_kito.construction_quality import (dead_penalty_config, dead_penalty_value,
+                                           credit_route_materials, slot_ledger,
                                            DEAD_PENALTY_FLAT, DEAD_PENALTY_PROGRESSIVE,
                                            DEAD_PENALTY_SLOT, DEAD_PENALTY_STAGED,
                                            DEAD_PENALTY_THEN_FLAT, DEAD_PENALTY_TWO_BAND)
@@ -77,6 +78,35 @@ class DeadPenaltyTests(unittest.TestCase):
             dead_penalty_config({"mode": DEAD_PENALTY_SLOT, "main": 1.0})
         with self.assertRaises(ContractError):
             dead_penalty_config({"mode": DEAD_PENALTY_FLAT, "per_copy": -1.0})
+
+    def test_two_band_penalty_charges_normal_self_loop_non_contributing_and_dead_extra(self):
+        inventory = {"main": [1, 2, 3, 3, 3, 4], "extra": [9], "side": []}
+        facts = {
+            "use_details": {
+                "1:ok": {"card_id": 1, "relation": {"status": "supported"}, "inventory_checks": {}},
+                "3:loop": {"card_id": 3, "relation": {"status": "supported"},
+                           "operation": {"kind": "search", "owner": "self"},
+                           "inventory_checks": {"costs": {"requirements": [
+                               {"category": "operations", "origin": "deck",
+                                "query": {"race_any": 65536},
+                                "matching_card_ids": [3], "minimum": 1, "confirmed_available": 2}]}}},
+                "4:harm": {"card_id": 4, "relation": {"status": "supported"},
+                           "operation": {"kind": "destroy", "owner": "self", "own_destruction": True},
+                           "inventory_checks": {}},
+                "9:dead": {"card_id": 9, "relation": {"status": "missing"}, "inventory_checks": {}},
+            },
+            "coverage": {f"{z}:{c}": "evaluated" for z, cs in inventory.items() for c in cs},
+            "coverage_details": {"main:2": {"status": "evaluated", "effects": [], "card_type": 0x11}},
+            "source_aliases": {},
+            "unpriced_effects": [],
+            "summon_routes": [],
+        }
+        ledger = credit_route_materials(slot_ledger(facts, inventory), [])
+        # Dead copies: main:2 (x1 Normal) + main:3 (x3 self-loop) + main:4 (x1 non-contributing) + extra:9 (x1) = 6 dead -> high band 40.0!
+        cfg = {"mode": DEAD_PENALTY_TWO_BAND, "start": 1.0, "step": 0.5, "threshold": 5, "high": 40.0}
+        self.assertEqual(ledger["zones"]["main"]["proven_no_contribution"], 5)
+        self.assertEqual(ledger["zones"]["extra"]["proven_no_contribution"], 1)
+        self.assertAlmostEqual(dead_penalty_value(cfg, ledger), 40.0, places=6)
 
 
 if __name__ == "__main__":

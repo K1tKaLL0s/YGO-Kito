@@ -10,7 +10,7 @@ from .effect_lua import (
     _binary, _call, _check_body, _children, _conjuncts, _integer_value,
     _literal_arguments, _literal_call, _local_value, _member_call, _name,
     _nonempty_group, _parse, _processing_statements, _return_expression,
-    _selection_query, _text,
+    _selection_query, _text, _type_mask_query,
 )
 
 # Standard YGOPro core constants so mock _constants dicts work identically to full constant.lua.
@@ -241,13 +241,26 @@ _DEFAULT_CONSTANTS = {
     "TYPE_MONSTER": 0x1,
     "TYPE_SPELL": 0x2,
     "TYPE_TRAP": 0x4,
+    "TYPE_NORMAL": 0x10,
     "TYPE_EFFECT": 0x20,
     "TYPE_FUSION": 0x40,
     "TYPE_RITUAL": 0x80,
-    "TYPE_QUICKPLAY": 0x10000,
+    "TYPE_SPIRIT": 0x200,
+    "TYPE_UNION": 0x400,
+    "TYPE_DUAL": 0x800,
+    "TYPE_TUNER": 0x1000,
     "TYPE_SYNCHRO": 0x2000,
-    "TYPE_PENDULUM": 0x1000000,
+    "TYPE_TOKEN": 0x4000,
+    "TYPE_QUICKPLAY": 0x10000,
+    "TYPE_CONTINUOUS": 0x20000,
+    "TYPE_EQUIP": 0x40000,
+    "TYPE_FIELD": 0x80000,
+    "TYPE_COUNTER": 0x100000,
+    "TYPE_FLIP": 0x200000,
+    "TYPE_TOON": 0x400000,
     "TYPE_XYZ": 0x800000,
+    "TYPE_PENDULUM": 0x1000000,
+    "TYPE_SPSUMMON": 0x2000000,
     "TYPE_LINK": 0x4000000,
     "RESET_CHAIN": 0x40000000,
     "RESET_PHASE": 0x10000000,
@@ -408,8 +421,7 @@ def _builtin_card_query(fn_name, extra_args, constants, env=None):
     if fn_name in ("Card.IsSetCard", "Card.IsLinkSetCard"):
         return {"setcode": vals[0]} if len(vals) == 1 else {"any": [{"setcode": v} for v in vals]}
     if fn_name == "Card.IsType":
-        t = vals[0]
-        return {"type": t} if t in (1, 2, 4, 6) else {"type_all": t}
+        return _type_mask_query(vals[0])
     if fn_name == "Card.IsRace":
         return {"race_any": vals[0]}
     if fn_name == "Card.IsAttribute":
@@ -951,6 +963,112 @@ def _mask_zones(mask, constants, *, normalize_field=False):
     return zones
 
 
+_VALID_BASE_TYPE_MASKS = frozenset({1, 2, 3, 4, 5, 6, 7})
+# Exact static bitmasks matching native `card::is_summonable_card()` (card.cpp:3204):
+# a monster is summonable iff TYPE_MONSTER and none of {FUSION, RITUAL, SYNCHRO, TOKEN, XYZ, SPSUMMON, LINK}.
+_SUMMONABLE_EXCLUDED_BITS = 0x40 | 0x80 | 0x2000 | 0x4000 | 0x800000 | 0x2000000 | 0x4000000
+_NON_SUMMONABLE_PRED = {
+    "any": [
+        {"any": [
+            {"field": "type_all", "value": 0x2000000},
+            {"field": "type_all", "value": 0x80},
+            {"field": "type_all", "value": 0x40},
+            {"field": "type_all", "value": 0x2000},
+        ]},
+        {"any": [
+            {"field": "type_all", "value": 0x800000},
+            {"field": "type_all", "value": 0x4000000},
+            {"field": "type_all", "value": 0x2},
+            {"field": "type_all", "value": 0x4},
+        ]},
+    ]
+}
+_EFFECT_DISABLE_RE = re.compile(r"\bEFFECT_DISABLE(?:_EFFECT)?\b")
+_BATTLE_ONLY_TOKENS = (
+    "GetAttacker", "GetAttackTarget", "GetBattleTarget",
+    "GetBattleMonster", "GetBattlingCard", "GetBattledGroup", "IsRelateToBattle",
+)
+
+
+def _has_effect_disable(text):
+    return bool(text and _EFFECT_DISABLE_RE.search(text))
+
+
+def _not_type_mask_predicate(mask):
+    """Map YGOPro `not c:IsType(mask)` (`(card.type & mask) == 0`) to a predicate dict."""
+    if type(mask) is not int or mask <= 0:
+        return None
+    if mask & (mask - 1) == 0:
+        return {"not": {"field": "type_all", "value": mask}}
+    bits = []
+    rem = mask
+    while rem:
+        bit = rem & -rem
+        bits.append({"not": {"field": "type_all", "value": bit}})
+        rem ^= bit
+    if len(bits) <= 4:
+        return {"all": bits}
+    chunks = [
+        {"all": bits[i:i + 4]} if len(bits[i:i + 4]) > 1 else bits[i]
+        for i in range(0, len(bits), 4)
+    ]
+    return {"all": chunks} if len(chunks) <= 4 else None
+
+
+def _predicate_depth(pred):
+    if not isinstance(pred, dict) or "field" in pred:
+        return 0
+    if "not" in pred:
+        return 1 + _predicate_depth(pred["not"])
+    children = pred.get("all") or pred.get("any") or ()
+    return 1 + max((_predicate_depth(ch) for ch in children), default=0)
+
+
+def _and_predicates(left, right):
+    if left is None:
+        return right
+    if right is None or left == right:
+        return left
+    items = [
+        *(left["all"] if isinstance(left, dict) and list(left.keys()) == ["all"] else [left]),
+        *(right["all"] if isinstance(right, dict) and list(right.keys()) == ["all"] else [right]),
+    ]
+    deduped = []
+    for item in items:
+        if item not in deduped:
+            deduped.append(item)
+    if len(deduped) == 1:
+        return deduped[0]
+    if len(deduped) <= 4:
+        candidate = {"all": deduped}
+        if _predicate_depth(candidate) <= 3:
+            return candidate
+    candidate = {"all": [left, right]}
+    return candidate if _predicate_depth(candidate) <= 3 else None
+
+
+def _any_list_to_predicate(branches):
+    if not isinstance(branches, list) or not (1 <= len(branches) <= 4):
+        return None
+    preds = []
+    for br in branches:
+        if not isinstance(br, dict) or len(br) != 1:
+            return None
+        k, v = next(iter(br.items()))
+        if k in ("type_all", "setcode", "race_any", "attribute_any", "level_between"):
+            preds.append({"field": k, "value": v})
+        elif k == "race":
+            preds.append({"field": "race_any", "value": v})
+        elif k == "type" and v in (1, 2, 4):
+            preds.append({"field": "type_all", "value": v})
+        elif k == "predicate":
+            preds.append(v)
+        else:
+            return None
+    candidate = preds[0] if len(preds) == 1 else {"any": preds}
+    return candidate if _predicate_depth(candidate) <= 2 else None
+
+
 def _merge_queries(left, right):
     if not left:
         return dict(right) if right else {}
@@ -959,20 +1077,93 @@ def _merge_queries(left, right):
     merged = dict(left)
     for k, v in right.items():
         if k == "predicate" and "predicate" in merged:
-            if merged["predicate"] != v:
-                merged["predicate"] = {"all": [merged["predicate"], v]}
-        elif k == "any" and "any" in merged:
-            # Conjunction of two separate 'or' clauses can be represented via nested any only inside predicate,
-            # so avoid dropping either side: keep left if identical, else prefer more specific side.
-            if merged["any"] != v:
+            combined = _and_predicates(merged["predicate"], v)
+            if combined is None:
                 return None
+            merged["predicate"] = combined
+        elif k == "any" and "any" in merged:
+            if merged["any"] != v:
+                lifted = _any_list_to_predicate(v)
+                if lifted is not None:
+                    combined = _and_predicates(merged.get("predicate"), lifted)
+                    if combined is not None:
+                        merged["predicate"] = combined
+                        continue
+                lifted_left = _any_list_to_predicate(merged["any"])
+                if lifted_left is not None:
+                    combined = _and_predicates(merged.get("predicate"), lifted_left)
+                    if combined is not None:
+                        merged["predicate"] = combined
+                        merged["any"] = v
+                        continue
+                return None
+        elif k == "type_all" and "type_all" in merged:
+            if isinstance(merged["type_all"], int) and isinstance(v, int):
+                merged["type_all"] = merged["type_all"] | v
+            else:
+                return None
+        elif k == "type" and "type" in merged:
+            if not (isinstance(merged["type"], int) and isinstance(v, int)):
+                return None
+            if merged["type"] != v:
+                inter = merged["type"] & v
+                if inter in _VALID_BASE_TYPE_MASKS:
+                    merged["type"] = inter
+                elif inter == 0:
+                    # Disjoint base-type conjunction (e.g. TYPE_MONSTER and TYPE_TRAP):
+                    # never bitwise-OR into `type`; require both via type_all or predicate.
+                    old = merged.pop("type")
+                    if (old & (old - 1)) == 0 and (v & (v - 1)) == 0:
+                        merged["type_all"] = merged.get("type_all", 0) | old | v
+                    else:
+                        return None
+                else:
+                    merged.pop("type")
+                    sub = _type_mask_query(inter)
+                    if sub is None:
+                        return None
+                    merged = _merge_queries(merged, sub)
+                    if merged is None:
+                        return None
+        elif k in ("race", "race_any") and ("race" in merged or "race_any" in merged):
+            existing_key = "race_any" if "race_any" in merged else "race"
+            old = merged[existing_key]
+            if not (isinstance(old, int) and isinstance(v, int)):
+                return None
+            if old != v:
+                inter = old & v
+                if inter:
+                    merged.pop(existing_key)
+                    merged["race_any"] = inter
+                else:
+                    merged.pop(existing_key)
+                    both = {"all": [{"field": "race_any", "value": old}, {"field": "race_any", "value": v}]}
+                    combined = _and_predicates(merged.get("predicate"), both)
+                    if combined is None:
+                        return None
+                    merged["predicate"] = combined
+        elif k == "attribute_any" and "attribute_any" in merged:
+            old = merged["attribute_any"]
+            if not (isinstance(old, int) and isinstance(v, int)):
+                return None
+            if old != v:
+                inter = old & v
+                if inter:
+                    merged["attribute_any"] = inter
+                else:
+                    merged.pop("attribute_any")
+                    both = {"all": [{"field": "attribute_any", "value": old}, {"field": "attribute_any", "value": v}]}
+                    combined = _and_predicates(merged.get("predicate"), both)
+                    if combined is None:
+                        return None
+                    merged["predicate"] = combined
         elif k in merged and merged[k] != v:
-            if k in ("type", "race", "attribute_any", "type_all") and isinstance(merged[k], int) and isinstance(v, int):
-                merged[k] = merged[k] | v
-            elif k == "level_between" and isinstance(v, list):
+            if k == "level_between" and isinstance(v, list):
                 merged[k] = [max(merged[k][0], v[0]), min(merged[k][1], v[1])]
                 if merged[k][0] > merged[k][1]:
                     return None
+            elif k == "exclude_rule_codes" and isinstance(merged[k], list) and isinstance(v, list):
+                merged[k] = sorted(set(merged[k]) | set(v))
             else:
                 return None
         else:
@@ -989,6 +1180,80 @@ def _strip_parens(node):
     return node
 
 
+def _extract_negated_filter_expr(expr, card_param, functions, constants, code, meta, *, env=None, depth=0):
+    """Extract an inventory query dict for `not (expr)` over `card_param`."""
+    expr = _strip_parens(expr)
+    if expr is None or depth > 6:
+        return {}
+    if expr.type == "unary_expression" and _text(expr.child_by_field_name("operator")) == "not":
+        inner = _strip_parens(expr.child_by_field_name("operand"))
+        return _extract_filter_expr(inner, card_param, functions, constants, code, meta, env=env, depth=depth + 1)
+    if expr.type == "binary_expression":
+        op = _text(expr.child_by_field_name("operator"))
+        left_n = expr.child_by_field_name("left")
+        right_n = expr.child_by_field_name("right")
+        if op == "or":
+            # De Morgan: not (A or B) == (not A) and (not B)
+            lq = _extract_negated_filter_expr(left_n, card_param, functions, constants, code, meta, env=env, depth=depth + 1)
+            rq = _extract_negated_filter_expr(right_n, card_param, functions, constants, code, meta, env=env, depth=depth + 1)
+            if lq is None or rq is None:
+                return None
+            return _merge_queries(lq, rq)
+        if op == "and":
+            # De Morgan: not (A and B) == (not A) or (not B); only emit if BOTH halves yield constraints.
+            lq = _extract_negated_filter_expr(left_n, card_param, functions, constants, code, meta, env=env, depth=depth + 1)
+            rq = _extract_negated_filter_expr(right_n, card_param, functions, constants, code, meta, env=env, depth=depth + 1)
+            if lq and rq:
+                items = [*(lq["any"] if list(lq.keys()) == ["any"] else [lq]),
+                         *(rq["any"] if list(rq.keys()) == ["any"] else [rq])]
+                return {"any": items}
+            return {}
+    name, args = _call_parts(expr)
+    if name == f"{card_param}:IsSummonableCard" and not args:
+        return {"predicate": deepcopy(_NON_SUMMONABLE_PRED)}
+    if name == f"{card_param}:IsTuner":
+        return {"predicate": {"not": {"field": "type_all", "value": 0x1000}}}
+    if name in (f"{card_param}:IsCode", f"{card_param}:IsOriginalCodeRule") and args:
+        codes = sorted({v for a in args if (v := _eval_int(a, constants, env)) is not None and 0 < v < 2**32})
+        if codes:
+            if code is not None and code in codes:
+                meta["exclude_this_card"] = True
+            return {"predicate": {"not": {"field": "card_ids", "value": codes}}}
+    if name in (f"{card_param}:IsType", f"{card_param}:IsLinkType") and len(args) == 1:
+        t = _eval_int(args[0], constants, env)
+        pred = _not_type_mask_predicate(t) if t else None
+        if pred:
+            return {"predicate": pred}
+    if name in (f"{card_param}:IsSetCard", f"{card_param}:IsLinkSetCard",
+                f"{card_param}:IsFusionSetCard", f"{card_param}:IsOriginalSetCard") and args:
+        scs = [v for a in args if (v := _eval_int(a, constants, env)) is not None and 0 < v <= 0xffff]
+        if len(scs) == 1:
+            return {"predicate": {"not": {"field": "setcode", "value": scs[0]}}}
+        if 1 < len(scs) <= 4:
+            return {"predicate": {"all": [{"not": {"field": "setcode", "value": sc}} for sc in scs]}}
+    if name == f"{card_param}:IsAttribute" and len(args) == 1:
+        attr = _eval_int(args[0], constants, env)
+        if attr and 0 < attr < 2**32:
+            return {"predicate": {"not": {"field": "attribute_any", "value": attr}}}
+    if name == f"{card_param}:IsRace" and len(args) == 1:
+        rc = _eval_int(args[0], constants, env)
+        if rc and 0 < rc < 2**32:
+            return {"predicate": {"not": {"field": "race_any", "value": rc}}}
+    if name == f"{card_param}:IsLevel" and len(args) == 1:
+        lv = _eval_int(args[0], constants, env)
+        if lv is not None and 1 <= lv <= 255:
+            return {"exclude_level": lv}
+    if name == f"{card_param}:IsLevelAbove" and len(args) == 1:
+        lv = _eval_int(args[0], constants, env)
+        if lv is not None and 2 <= lv <= 13:
+            return {"level_between": [1, lv - 1]}
+    if name == f"{card_param}:IsLevelBelow" and len(args) == 1:
+        lv = _eval_int(args[0], constants, env)
+        if lv is not None and 1 <= lv <= 12:
+            return {"level_between": [lv + 1, 13]}
+    return {}
+
+
 def _extract_filter_expr(expr, card_param, functions, constants, code, meta, *, env=None, depth=0):
     """Extract an inventory query dict from a Lua boolean expression over `card_param`."""
     expr = _strip_parens(expr)
@@ -996,31 +1261,7 @@ def _extract_filter_expr(expr, card_param, functions, constants, code, meta, *, 
         return {}
     if expr.type == "unary_expression" and _text(expr.child_by_field_name("operator")) == "not":
         inner = _strip_parens(expr.child_by_field_name("operand"))
-        name, args = _call_parts(inner)
-        if name == f"{card_param}:IsCode" and args:
-            codes = [v for a in args if (v := _eval_int(a, constants, env)) is not None]
-            if code is not None and codes == [code]:
-                meta["exclude_this_card"] = True
-                return {}
-            if codes:
-                return {"predicate": {"not": {"field": "card_ids", "value": codes}}}
-        if name == f"{card_param}:IsType" and len(args) == 1:
-            t = _eval_int(args[0], constants, env)
-            if t:
-                return {"predicate": {"not": {"field": "type_all", "value": t}}}
-        if name == f"{card_param}:IsSetCard" and args:
-            sc = _eval_int(args[0], constants, env)
-            if sc is not None:
-                return {"predicate": {"not": {"field": "setcode", "value": sc}}}
-        if name == f"{card_param}:IsAttribute" and len(args) == 1:
-            attr = _eval_int(args[0], constants, env)
-            if attr:
-                return {"predicate": {"not": {"field": "attribute_any", "value": attr}}}
-        if name == f"{card_param}:IsRace" and len(args) == 1:
-            rc = _eval_int(args[0], constants, env)
-            if rc:
-                return {"predicate": {"not": {"field": "race_any", "value": rc}}}
-        return {}
+        return _extract_negated_filter_expr(inner, card_param, functions, constants, code, meta, env=env, depth=depth + 1)
     if expr.type == "binary_expression":
         op = _text(expr.child_by_field_name("operator"))
         left_n = expr.child_by_field_name("left")
@@ -1045,9 +1286,21 @@ def _extract_filter_expr(expr, card_param, functions, constants, code, meta, *, 
         return dict(part)
 
     name, args = _call_parts(expr)
+    if name:
+        if name == f"{card_param}:IsSummonableCard" and not args:
+            pred = _not_type_mask_predicate(_SUMMONABLE_EXCLUDED_BITS)
+            return {"type": 1, "predicate": pred} if pred else {"type": 1}
+        if name == f"{card_param}:IsTuner":
+            return {"type_all": 0x1000}
+        if name == f"{card_param}:IsFaceup":
+            meta["face_up"] = True
+            return {}
+        if name == f"{card_param}:IsFacedown":
+            meta["face_up"] = False
+            return {}
     if name and args:
-        if name == f"{card_param}:IsCode":
-            codes = [v for a in args if (v := _eval_int(a, constants, env)) is not None]
+        if name in (f"{card_param}:IsCode", f"{card_param}:IsOriginalCodeRule"):
+            codes = sorted({v for a in args if (v := _eval_int(a, constants, env)) is not None and 0 < v < 2**32})
             if codes:
                 return {"predicate": {"field": "card_ids", "value": codes}}
         if name == f"{card_param}:IsLevel" and len(args) == 1:
@@ -1070,6 +1323,10 @@ def _extract_filter_expr(expr, card_param, functions, constants, code, meta, *, 
             lk = _eval_int(args[0], constants, env)
             if lk is not None and 1 <= lk <= 8:
                 return {"link_rating": lk}
+        if name == f"{card_param}:IsAttack" and len(args) == 1:
+            v = _eval_int(args[0], constants, env)
+            if v is not None and v >= 0:
+                return {"atk_min": v, "atk_max": v}
         if name == f"{card_param}:IsAttackAbove" and len(args) == 1:
             v = _eval_int(args[0], constants, env)
             if v is not None:
@@ -1078,6 +1335,10 @@ def _extract_filter_expr(expr, card_param, functions, constants, code, meta, *, 
             v = _eval_int(args[0], constants, env)
             if v is not None:
                 return {"atk_max": v}
+        if name == f"{card_param}:IsDefense" and len(args) == 1:
+            v = _eval_int(args[0], constants, env)
+            if v is not None and v >= 0:
+                return {"def_min": v, "def_max": v}
         if name == f"{card_param}:IsDefenseAbove" and len(args) == 1:
             v = _eval_int(args[0], constants, env)
             if v is not None:
@@ -1086,12 +1347,6 @@ def _extract_filter_expr(expr, card_param, functions, constants, code, meta, *, 
             v = _eval_int(args[0], constants, env)
             if v is not None:
                 return {"def_max": v}
-        if name == f"{card_param}:IsFaceup":
-            meta["face_up"] = True
-            return {}
-        if name == f"{card_param}:IsFacedown":
-            meta["face_up"] = False
-            return {}
         if name == f"{card_param}:IsPreviousLocation" and len(args) == 1:
             loc = _eval_int(args[0], constants, env)
             if loc:
@@ -1107,16 +1362,17 @@ def _extract_filter_expr(expr, card_param, functions, constants, code, meta, *, 
             if st is not None:
                 meta["summon_type_code"] = st
             return {}
-        if name == f"{card_param}:IsSetCard" and args:
-            vals = [v for a in args if (v := _eval_int(a, constants, env)) is not None]
+        if name in (f"{card_param}:IsSetCard", f"{card_param}:IsLinkSetCard",
+                    f"{card_param}:IsFusionSetCard", f"{card_param}:IsOriginalSetCard") and args:
+            vals = [v for a in args if (v := _eval_int(a, constants, env)) is not None and 0 < v <= 0xffff]
             if len(vals) == 1:
                 return {"setcode": vals[0]}
             if len(vals) > 1:
                 return {"any": [{"setcode": v} for v in vals]}
-        if name == f"{card_param}:IsType" and len(args) == 1:
+        if name in (f"{card_param}:IsType", f"{card_param}:IsLinkType") and len(args) == 1:
             t = _eval_int(args[0], constants, env)
             if t:
-                return {"type": t} if t in (1, 2, 4, 6) else {"type_all": t}
+                return _type_mask_query(t) or {}
         if name == f"{card_param}:IsRace" and len(args) == 1:
             r = _eval_int(args[0], constants, env)
             if r:
@@ -1150,28 +1406,40 @@ def _extract_filter_query(fn_node, functions, constants, code, *, extra_args=(),
         card_param = params[0]
         bind_params = params[1:]
     local_env = dict(env or {})
+    if code is not None and isinstance(code, int) and "id" not in params and "id" not in local_env and "id" not in constants:
+        assigned_locals = {_local_value(s)[0] for s in body if _local_value(s)[0]}
+        if "id" not in assigned_locals:
+            local_env["id"] = code
     for pname, arg in zip(bind_params, extra_args):
         val = _eval_int(arg, constants, local_env)
         if val is not None:
             local_env[pname] = val
 
     queries = []
-    # Collect top-level early negative guards (`if not c:IsType(...) then return false end`) + final return
-    ret_expr = _return_expression(body)
+    # Collect top-level early `if <cond> then return false end` guards (negating `<cond>`!)
+    # before any early positive return, plus the final `return <expr>` statement.
+    saw_early_positive = False
     if body:
-        for stmt in body:
+        for stmt in body[:-1]:
             if stmt.type == "if_statement":
                 cond = stmt.child_by_field_name("condition")
                 then_b = _check_body(stmt)
                 r = _return_expression(then_b)
-                if r is not None and _text(r) == "false" and cond is not None:
-                    guard_q = _extract_filter_expr(cond, card_param, functions, constants, code, meta,
-                                                   env=local_env, depth=depth + 1)
+                if r is not None and _text(r) == "false" and cond is not None and not saw_early_positive:
+                    guard_q = _extract_negated_filter_expr(cond, card_param, functions, constants, code, meta,
+                                                           env=local_env, depth=depth + 1)
+                    if guard_q is None:
+                        return None, meta
                     if guard_q:
                         queries.append(guard_q)
-    if ret_expr is not None:
+                elif r is not None and _text(r) != "false":
+                    saw_early_positive = True
+    ret_expr = _return_expression([body[-1]]) if body else None
+    if ret_expr is not None and not saw_early_positive:
         rq = _extract_filter_expr(ret_expr, card_param, functions, constants, code, meta,
                                   env=local_env, depth=depth + 1)
+        if rq is None:
+            return None, meta
         if rq:
             queries.append(rq)
 
@@ -1268,14 +1536,58 @@ def _is_self_protection_target(lua, rule):
     node, _ = lua.registered_callback(cbs["target"])
     if node is None:
         return False
-    for call_node in _walk(node):
-        name, _ = _call(call_node)
-        if name and ("GetCardTarget" in name or "GetHandler" in name):
-            for other in _walk(node):
-                oname, _ = _call(other)
-                if oname and oname.endswith(":IsContains"):
-                    return True
+    text = _text(node)
+    if ("GetCardTarget" in text or "GetHandler" in text) and (
+            ":IsContains(" in text or ":IsHasCardTarget(" in text):
+        return True
+    if "GetEquipTarget" in text and "GetHandler" in text:
+        return True
     return False
+
+
+def _is_battle_only_rule(lua, rule):
+    """Detect battle-only activation locks or battle-target-only negates (e.g. Ancient Gear, Sky Pupil)."""
+    cbs = rule.get("callbacks", {})
+    for role in ("condition", "target"):
+        if role not in cbs:
+            continue
+        node, _ = lua.registered_callback(cbs[role])
+        if node is None:
+            continue
+        text = _text(node)
+        if any(tok in text for tok in _BATTLE_ONLY_TOKENS):
+            return True
+        if role == "condition" and any(tok in text for tok in ("PHASE_DAMAGE", "PHASE_DAMAGE_CAL")):
+            return True
+    return False
+
+
+def _is_self_protection_continuous(lua, rule):
+    """Detect continuous EVENT_CHAIN_SOLVING negates that only protect self/own card from targeting effects."""
+    cbs = rule.get("callbacks", {})
+    texts = []
+    for role in ("condition", "operation"):
+        if role in cbs:
+            node, _ = lua.registered_callback(cbs[role])
+            if node is not None:
+                texts.append(_text(node))
+    if not texts:
+        return False
+    combined = "\n".join(texts)
+    has_target_info = (
+        "CHAININFO_TARGET_CARDS" in combined
+        or "EFFECT_FLAG_CARD_TARGET" in combined
+        or "GetCardTarget" in combined
+        or "GetFirstTarget" in combined
+    )
+    if not has_target_info:
+        return False
+    return (
+        ":IsContains(" in combined
+        or ("GetHandler" in combined and "IsRelateToEffect(re)" in combined.replace(" ", ""))
+        or "==e:GetHandler()" in combined.replace(" ", "")
+        or "e:GetHandler()==" in combined.replace(" ", "")
+    )
 
 
 def _named_const_match(constants, names, value):
@@ -1290,7 +1602,11 @@ def _continuous_negation(lua, rule):
     node, _ = lua.registered_callback(source)
     if node is None:
         return None
+    if _is_battle_only_rule(lua, rule) or _is_self_protection_continuous(lua, rule):
+        return None
     text = _text(node)
+    if any(tok in text for tok in _BATTLE_ONLY_TOKENS):
+        return None
     if "Duel.NegateActivation" in text:
         return "negate_activation"
     if "Duel.NegateEffect" in text:
@@ -1314,14 +1630,14 @@ def _append_derived_operations(op_node, extracted, *, constants=None, rule=None,
     op_calls = [(cn, ca, n) for n in _walk(op_node) for cn, ca in (_call_parts(n),) if cn]
     call_names = {cn for cn, _, _ in op_calls}
     operations = extracted.setdefault("operations", [])
-    if "Duel.Remove" in call_names and ("Duel.GetDecktopGroup" in call_names or "LOCATION_DECK" in text):
+    if "Duel.Remove" in call_names and "Duel.GetDecktopGroup" in call_names:
         dg_call = next(((cn, ca) for cn, ca, _ in op_calls if cn == "Duel.GetDecktopGroup" and len(ca) >= 2), None)
         if dg_call is not None:
             owner = "opponent" if "1-" in _text(dg_call[1][0]).replace(" ", "") else "self"
             quantity = max(1, _eval_int(dg_call[1][1], constants) or 1)
             is_random = True
         else:
-            owner, quantity, is_random = ("opponent" if "1-tp" in text else "self"), 1, ("GetDecktopGroup" in text)
+            owner, quantity, is_random = ("opponent" if "1-tp" in text else "self"), 1, True
         if not any(op.get("kind") == "banish" and "deck" in (op.get("from_zones") or ())
                    for op in operations):
             operations.append(dict(kind="banish", from_zones=["deck"], to_zone="banished",
@@ -1335,11 +1651,18 @@ def _append_derived_operations(op_node, extracted, *, constants=None, rule=None,
     if ("Duel.SendtoDeck" in call_names
             and not any(op.get("kind") == "return_deck" for op in operations)
             and not any(r.get("kind") == "return_deck" for r in extracted.get("extra_reqs", ()))):
-        sd_calls = [ca for cn, ca, _ in op_calls if cn == "Duel.SendtoDeck"]
-        if (sd_calls and not all(ca and _is_handler_arg(ca[0], handler_info) for ca in sd_calls)
-                and ("1-tp" in text or "1-tp" in tgt_text
+        sd_calls = [
+            ca for cn, ca, n in op_calls
+            if cn == "Duel.SendtoDeck"
+            and "REASON_MATERIAL" not in _text(n)
+            and "REASON_FUSION" not in _text(n)
+        ]
+        opp_text = re.sub(r"Duel\.ConfirmCards\(\s*1\s*-\s*tp\b[^)]*\)", "", text)
+        if (sd_calls and not extracted.get("fusion")
+                and not all(ca and _is_handler_arg(ca[0], handler_info) for ca in sd_calls)
+                and ("1-tp" in opp_text or "1-tp" in tgt_text
                      or "0,LOCATION_" in tgt_text.replace(" ", "")
-                     or "0,LOCATION_" in text.replace(" ", ""))):
+                     or "0,LOCATION_" in opp_text.replace(" ", ""))):
             operations.append(dict(kind="return_deck", from_zones=["field", "grave"], to_zone="deck",
                                    quantity=1, random=False, owner="opponent", reason="effect"))
     cat_negate = _const(constants, "CATEGORY_NEGATE")
@@ -1402,9 +1725,11 @@ def _classify_non_scoring(lua, rule, code, constants):
 
         floodgate_op = next((v for k, v in _FLOODGATE_EVENTS.items() if _const(constants, k) == event), None)
         if floodgate_op is not None and (kind & _const(constants, "EFFECT_TYPE_TARGET")):
+            if _is_self_protection_target(lua, rule) or _is_battle_only_rule(lua, rule):
+                return dict(rule=rule, status="continuous_utility")
             return "floodgate:" + floodgate_op
         if floodgate_op is not None and (kind & _const(constants, "EFFECT_TYPE_FIELD")):
-            if _is_self_protection_target(lua, rule):
+            if _is_self_protection_target(lua, rule) or _is_battle_only_rule(lua, rule):
                 return dict(rule=rule, status="continuous_utility")
             ranges = _initial_effect_field_info(lua, rule, code, constants)
             if ranges and ranges.get("o_range") == 0:
@@ -2210,6 +2535,7 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
     restrictions = _extract_restrictions_in_op(op_node, all_funcs, constants, code, ref)
     extra_reqs = []
     target_param = None
+    tgt_own_selects = []
     if tgt_node is not None:
         for tnode in _walk(tgt_node):
             tname, targs = _call_parts(tnode)
@@ -2217,6 +2543,69 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
                 pval = _eval_int(targs[0], constants, env)
                 if pval and pval > 0:
                     target_param = pval
+            elif tname == "Duel.SelectTarget" and len(targs) >= 6 and "Duel.SelectOption" not in tgt_text:
+                tq, tsz, toz, tqty = _extract_filter_from_selection(tnode, all_funcs, constants, code, env)
+                if tsz and not toz and tq and tq not in ({"type": 7}, {"type": 1}) and query_supported(tq):
+                    ex_txt = _text(targs[7]) if len(targs) >= 8 else ""
+                    exclude_self = not (trigger["zone"] == "field" and ex_txt in ("nil", ""))
+                    tgt_own_selects.append(dict(
+                        category="targets", query=tq, selector_query=tq,
+                        quantity=tqty, minimum=tqty, from_zones=tsz,
+                        origin=tsz[0] if len(tsz) == 1 else "choice", origins=tsz,
+                        owner="self", exclude_source_copy=exclude_self,
+                        source_card_id=code, source=ref,
+                    ))
+
+    # Preserve non-trivial activation-target prerequisites when operation selections
+    # only carry generic/runtime-bound queries (e.g. `c:IsCode(tc:GetCode())` -> `{"type": 7}`).
+    op_own_sels, _ = _collect_selections(op_roots, all_funcs, constants, code, env)
+    if tgt_own_selects and op_own_sels and all(
+            s.get("query") in (None, {"type": 7}, {"type": 1}) for s in op_own_sels):
+        for treq in tgt_own_selects:
+            extra_reqs.append(treq)
+
+    # Extra-Deck summon calls (`Duel.SynchroSummon` / `XyzSummon` / `LinkSummon`) require
+    # matching Extra Deck targets (and a Tuner for Synchro) whenever not behind an optional
+    # SelectOption/SelectYesNo branch (or when target chk==0 enforces `Is*Summonable`).
+    def _extra_summon_query(ex_mask):
+        base_q = {"type_all": ex_mask}
+        extra_sels = [s for s in own_sels if "extra" in (s.get("from_zones") or ())]
+        sub_bit = ex_mask & ~0x7
+        ex_sel = (
+            next((s for s in extra_sels if sub_bit and ((s.get("query") or {}).get("type_all", 0) & sub_bit)), None)
+            or (extra_sels[0] if len(extra_sels) == 1 else None)
+        )
+        if ex_sel and ex_sel.get("query") and ex_sel["query"] not in ({"type": 7}, {"type": 1}):
+            merged_ex = _merge_queries(base_q, ex_sel["query"])
+            if merged_ex and query_supported(merged_ex):
+                return merged_ex
+        return base_q
+
+    extra_summon_specs = (
+        ("Duel.SynchroSummon", "synchro_summon", "IsSynchroSummonable",
+         _const(constants, "TYPE_SYNCHRO") | _const(constants, "TYPE_MONSTER")),
+        ("Duel.XyzSummon", "xyz_summon", "IsXyzSummonable",
+         _const(constants, "TYPE_XYZ") | _const(constants, "TYPE_MONSTER")),
+        ("Duel.LinkSummon", "link_summon", "IsLinkSummonable",
+         _const(constants, "TYPE_LINK") | _const(constants, "TYPE_MONSTER")),
+    )
+    optional_extra_branch = ("Duel.SelectOption" in op_text or "Duel.SelectYesNo" in op_text)
+    for api_name, op_kind, check_tok, ex_mask in extra_summon_specs:
+        if api_name in call_names and (not optional_extra_branch or check_tok in tgt_text):
+            ex_q = _extra_summon_query(ex_mask)
+            extra_reqs.append(dict(
+                category="operations", kind=op_kind, query=ex_q, selector_query=ex_q,
+                quantity=1, minimum=1, from_zones=["extra"], origin="extra", origins=["extra"],
+                owner="self", exclude_source_copy=True, source_card_id=code, source=ref,
+                _extra_summon_kind=op_kind,
+            ))
+            if op_kind == "synchro_summon":
+                tuner_q = {"type_all": _const(constants, "TYPE_TUNER") | _const(constants, "TYPE_MONSTER")}
+                extra_reqs.append(dict(
+                    category="operations", kind="synchro_tuner_material", query=tuner_q, selector_query=tuner_q,
+                    quantity=1, minimum=1, from_zones=["field"], origin="field", origins=["field"],
+                    owner="self", exclude_source_copy=False, source_card_id=code, source=ref,
+                ))
 
     handler_info = _handler_vars(op_roots)
 
@@ -2226,9 +2615,16 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
     # 2. Check Fusion summon inside operation
     if (rule["category"] & _const(constants, "CATEGORY_FUSION_SUMMON")) or (
             "SUMMON_TYPE_FUSION" in op_text and ("Duel.SpecialSummon" in call_names or "Duel.SpecialSummonStep" in call_names)):
+        fus_q = _extra_summon_query(_const(constants, "TYPE_FUSION") | _const(constants, "TYPE_MONSTER"))
+        fus_reqs = [dict(
+            category="operations", kind="fusion_summon", query=fus_q, selector_query=fus_q,
+            quantity=1, minimum=1, from_zones=["extra"], origin="extra", origins=["extra"],
+            owner="self", exclude_source_copy=True, source_card_id=code, source=ref,
+        )]
         return dict(
-            operations=[dict(kind="fusion_summon", from_zones=["extra"], to_zone="field", quantity=1, random=False)],
-            extra_reqs=[], restrictions=restrictions, fusion=True,
+            operations=[dict(kind="fusion_summon", from_zones=["extra"], to_zone="field", quantity=1, random=False,
+                             selector_query=fus_q)],
+            extra_reqs=fus_reqs, restrictions=restrictions, fusion=True,
             fusion_returns_to_deck=("SendtoDeck" in op_text or "PlaceCardsOnDeck" in op_text), ritual=False,
         )
 
@@ -2405,13 +2801,22 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
                                  quantity=1, random=False)],
                 extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
             )
-        if "EFFECT_DISABLE" in op_text and rule["category"] == 0:
+        if ((_has_effect_disable(op_text) or "Duel.NegateRelatedChain" in call_names)
+                and not _is_battle_only_rule(lua, rule)
+                and (rule["category"] == 0
+                     or (rule["category"] & _const(constants, "CATEGORY_DISABLE"))
+                     or opp_sels
+                     or "0,LOCATION_" in compact_op
+                     or "0,LOCATION_" in tgt_text.replace(" ", "")
+                     or "NegateMonsterFilter" in op_text
+                     or "NegateEffectMonsterFilter" in op_text)):
             return dict(
                 operations=[dict(kind="negate_effect", from_zones=[], to_zone=None, owner="opponent",
                                  quantity=1, random=False)],
                 extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
             )
-        if (any(tok in op_text for tok in _lingering_utility)
+        if not ((rule["category"] & _const(constants, "CATEGORY_DISABLE")) and _has_effect_disable(op_text)) and (
+                any(tok in op_text for tok in _lingering_utility)
                 or re.search(r"\bEFFECT_SET_ATTACK\b", op_text)
                 or re.search(r"\bEFFECT_SET_DEFENSE\b", op_text)
                 or "SetChainLimit" in op_text
@@ -2428,30 +2833,41 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
             and not any(cn.endswith((":GetOperation", ":CopyEffect")) for cn in call_names)):
         compact_tgt = tgt_text.replace(" ", "")
         compact_op = op_text.replace(" ", "")
+        battle_only_trigger = (
+            rule["event"] in {
+                _const(constants, k) for k in (
+                    "EVENT_BATTLED", "EVENT_BATTLE_START", "EVENT_BATTLE_CONFIRM",
+                    "EVENT_PRE_DAMAGE_CALCULATE", "EVENT_DAMAGE_STEP_END", "EVENT_BATTLE_DESTROYING",
+                )
+            }
+            and any(tok in (op_text + "\n" + tgt_text) for tok in _BATTLE_ONLY_TOKENS)
+        )
         if "EFFECT_SET_CONTROL" in op_text:
             return dict(
                 operations=[dict(kind="control_change", from_zones=["field"], to_zone="field", quantity=1,
                                  random=False, owner="opponent")],
                 extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
             )
-        if "EFFECT_FORBIDDEN" in op_text:
+        if "EFFECT_FORBIDDEN" in op_text and not battle_only_trigger:
             return dict(
                 operations=[dict(kind="prevent_activation", from_zones=[], to_zone=None, owner="opponent",
                                  quantity=1, random=False)],
                 extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
             )
-        if ("EFFECT_DISABLE" in op_text or "EFFECT_DISABLE_EFFECT" in op_text) and (
-                opp_sels or "0,LOCATION_" in compact_tgt or "LOCATION_MZONE,LOCATION_MZONE" in compact_op
-                or "IsRelateToEffect" in op_text or "1-tp" in compact_op or "1-tp" in compact_tgt
-                or "Duel.NegateRelatedChain" in op_text or "GetBattleMonster" in op_text):
+        if _has_effect_disable(op_text) and not battle_only_trigger and (
+                "Duel.NegateRelatedChain" in op_text
+                or (not _is_battle_only_rule(lua, rule) and (
+                    opp_sels or "0,LOCATION_" in compact_tgt or "LOCATION_MZONE,LOCATION_MZONE" in compact_op
+                    or "IsRelateToEffect" in op_text or "1-tp" in compact_op or "1-tp" in compact_tgt))):
             return dict(
                 operations=[dict(kind="negate_effect", from_zones=[], to_zone=None, owner="opponent",
                                  quantity=1, random=False)],
                 extra_reqs=[], restrictions=restrictions, fusion=False, ritual=False,
             )
         if ("EFFECT_CANNOT_TRIGGER" in op_text or "EFFECT_CANNOT_ACTIVATE" in op_text) and (
-                opp_sels or "0,LOCATION_" in compact_tgt or "SetTargetRange(1,1)" in compact_op
-                or "SetTargetRange(0," in compact_op):
+                not battle_only_trigger and not _is_battle_only_rule(lua, rule) and (
+                    opp_sels or "0,LOCATION_" in compact_tgt or "SetTargetRange(1,1)" in compact_op
+                    or "SetTargetRange(0," in compact_op)):
             return dict(
                 operations=[dict(kind="prevent_activation", from_zones=[], to_zone=None, owner="opponent",
                                  quantity=1, random=False)],
@@ -2490,15 +2906,19 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
         )
         if (rule["category"] == 0 or (rule["category"] & ~allowed_cat) == 0) and (
                 "Duel.NegateRelatedChain" not in op_text
-                and (any(tok in op_text for tok in _lingering_utility)
+                and (battle_only_trigger
+                     or any(tok in op_text for tok in _lingering_utility)
                      or re.search(r"\bEFFECT_SET_(?:ATTACK|DEFENSE)\b", op_text))):
             return dict(utility_only=True, status="continuous_utility")
 
     # Non-scoring lingering self-stat / overlay maintenance (e.g. Mudragon attribute shift, Downerd detach)
     if rule["category"] == 0 and not has_ss_or_move and not opp_sels:
-        if any(tok in op_text for tok in ("EFFECT_CHANGE_ATTRIBUTE", "EFFECT_INDESTRUCTABLE", "RemoveOverlayCard")):
+        if any(tok in op_text for tok in (
+                "EFFECT_CHANGE_ATTRIBUTE", "EFFECT_INDESTRUCTABLE", "RemoveOverlayCard",
+                "EFFECT_SET_ATTACK_FINAL", "EFFECT_SET_DEFENSE_FINAL")):
             return dict(utility_only=True, status="continuous_utility")
-        if any(tok in op_text for tok in ("EFFECT_DISABLE", "EFFECT_SET_ATTACK_FINAL")):
+        if _has_effect_disable(op_text) and not _is_battle_only_rule(lua, rule) and not any(
+                tok in op_text for tok in _BATTLE_ONLY_TOKENS):
             return dict(
                 operations=[dict(kind="negate_effect", from_zones=[], to_zone=None, owner="opponent",
                                  quantity=1, random=False)],
@@ -2556,7 +2976,7 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
 
     # 7b. Targeted CATEGORY_DISABLE + NegateRelatedChain / EFFECT_DISABLE (e.g. Freezing Curses, Sulliek)
     if ((rule["category"] & _const(constants, "CATEGORY_DISABLE"))
-            and ("Duel.NegateRelatedChain" in call_names or "EFFECT_DISABLE" in op_text)):
+            and ("Duel.NegateRelatedChain" in call_names or _has_effect_disable(op_text))):
         ops_out = [dict(kind="negate_effect", from_zones=[], to_zone=None, owner="opponent", quantity=1, random=False)]
         if ("Duel.SendtoGrave" in call_names
                 and (rule["category"] & _const(constants, "CATEGORY_TOGRAVE"))
@@ -2616,7 +3036,7 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
             sel = pick_own(("deck",))
             ops_out = [dict(kind="search", from_zones=["deck"], to_zone="hand", quantity=1, random=False,
                             owner="self", selector_query=(sel["query"] if sel else {"type": 7}))]
-            if has_effect_send_grave:
+            if has_effect_send_grave and not ("Duel.AnnounceCard" in call_names or "Duel.AnnounceCard" in tgt_text):
                 ops_out.append(dict(kind="send_grave", from_zones=["deck"], to_zone="grave",
                                     quantity=dg_qty, random=True, owner=dg_owner))
             return dict(operations=[*ops_out, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
@@ -2707,16 +3127,57 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
 
     # 11. Primary Search / Foolish / Recovery (`SendtoHand`, `SendtoGrave`, `SendtoDeck`, `Remove`, `SpecialSummon`, `LinkSummon`)
     if "Duel.LinkSummon" in call_names:
+        link_q = _extra_summon_query(_const(constants, "TYPE_LINK") | _const(constants, "TYPE_MONSTER"))
         op = dict(kind="link_summon", from_zones=["extra"], to_zone="field", quantity=1, random=False,
-                  owner="self", selector_query={"type_all": _const(constants, "TYPE_LINK") | _const(constants, "TYPE_MONSTER")})
-        return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+                  owner="self", selector_query=link_q)
+        dedup_reqs = [r for r in extra_reqs if r.get("_extra_summon_kind") != "link_summon"]
+        return dict(operations=[op, *extra_ns_ops], extra_reqs=dedup_reqs, restrictions=restrictions, fusion=False, ritual=False)
+
+    def _is_field_self_removal_drawback(primary_call):
+        """Detect pure field-departure self-return/self-bounce/self-banish drawbacks
+        (e.g. mandatory End-Phase Spirit/Yosenju/Dragon Ruler self-bounce, Neos
+        End-Phase Extra-Deck return, Spirit-Pendulum mandatory PZone self-bounce,
+        or mandatory End-Phase self-banish from field). Never suppresses GY/banished
+        self-recovery or effects carrying additional substantive operations.
+        """
+        if trigger["zone"] not in ("field", "spell_trap", "pzone"):
+            return False
+        if extra_ns_ops or extra_reqs:
+            return False
+        substantive_calls = ss_calls | {
+            "Duel.SendtoHand", "Duel.SendtoGrave", "Duel.SendtoDeck", "Duel.Remove",
+            "Duel.Destroy", "Duel.Release", "Duel.Draw", "Duel.DiscardHand",
+            "Duel.ChangePosition", "Duel.GetControl", "Duel.SwapControl",
+            "Duel.Damage", "Duel.Recover", "Duel.NegateActivation", "Duel.NegateEffect",
+            "Duel.NegateAttack", "Duel.Equip", "Duel.MoveToField", "Duel.SSet",
+            "Duel.Overlay", "Duel.SendtoExtraP", "Duel.LinkSummon",
+            "Duel.SynchroSummon", "Duel.XyzSummon",
+        }
+        if call_names & (substantive_calls - {primary_call}):
+            return False
+        is_forced = bool(rule["type"] & _const(constants, "EFFECT_TYPE_TRIGGER_F"))
+        ev = rule["event"]
+        ev_phase = _const(constants, "EVENT_PHASE")
+        is_phase_ev = bool(ev_phase) and ((ev & 0xf000) == ev_phase)
+        is_phase_end = ev == (ev_phase | _const(constants, "PHASE_END"))
+        if is_forced and is_phase_ev:
+            return True
+        if is_forced and trigger["zone"] == "pzone" and primary_call == "Duel.SendtoHand":
+            return True
+        if primary_call == "Duel.SendtoDeck" and is_phase_end:
+            return True
+        return False
 
     if "Duel.SendtoHand" in call_names:
         own_sel = pick_own(("deck", "grave", "banished", "field"))
-        self_move = any(cn == "Duel.SendtoHand" and args and _is_self_expr(args[0]) and not own_sel
-                        for cn, args, _ in calls)
+        sh_calls = [args for cn, args, _ in calls if cn == "Duel.SendtoHand"]
+        self_move = any(args and _is_self_expr(args[0]) and not own_sel for args in sh_calls)
         if self_move:
-            src_zone = trigger["zone"] if trigger["zone"] in ("grave", "banished", "field") else "grave"
+            if (sh_calls and all(args and _is_self_expr(args[0]) for args in sh_calls)
+                    and not opp_sels and _is_field_self_removal_drawback("Duel.SendtoHand")):
+                return dict(utility_only=True, status="continuous_utility")
+            src_zone = (_normalize_cost_zone(trigger["zone"], "grave")
+                        if trigger["zone"] in ("grave", "banished", "field", "spell_trap", "pzone") else "grave")
             op = dict(kind="recover", from_zones=[src_zone], to_zone="hand", quantity=1, random=False,
                       owner="self", subject="this_card")
             return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
@@ -2839,8 +3300,12 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
             dg_qty = max(1, (_eval_int(dg_call[1], constants, env) if dg_call else None) or target_param or 1)
             op = dict(kind="banish", from_zones=["deck"], to_zone="banished", quantity=dg_qty, random=True, owner=dg_owner)
             return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
-        self_banish = any(cn == "Duel.Remove" and args and _is_self_expr(args[0]) for cn, args, _ in calls)
+        rm_calls = [args for cn, args, _ in calls if cn == "Duel.Remove"]
+        self_banish = any(args and _is_self_expr(args[0]) for args in rm_calls)
         if self_banish and not opp_sels and not own_sels:
+            if (rm_calls and all(args and _is_self_expr(args[0]) for args in rm_calls)
+                    and _is_field_self_removal_drawback("Duel.Remove")):
+                return dict(utility_only=True, status="continuous_utility")
             src_z = _normalize_cost_zone(trigger["zone"], "grave") if trigger["zone"] in ("grave", "hand", "field", "spell_trap", "pzone") else "grave"
             op = dict(kind="banish", from_zones=[src_z], to_zone="banished", quantity=1, random=False,
                       owner="self", subject="this_card")
@@ -2858,6 +3323,8 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
     if "Duel.SendtoDeck" in call_names:
         sd_calls = [args for cn, args, _ in calls if cn == "Duel.SendtoDeck"]
         if sd_calls and all(args and _is_self_expr(args[0]) for args in sd_calls):
+            if not opp_sels and not own_sels and _is_field_self_removal_drawback("Duel.SendtoDeck"):
+                return dict(utility_only=True, status="continuous_utility")
             src_z = _normalize_cost_zone(trigger["zone"], "field") if trigger["zone"] in ("grave", "banished", "hand", "field", "spell_trap", "pzone") else "field"
             op = dict(kind="return_deck", from_zones=[src_z], to_zone="deck", quantity=1, random=False,
                       owner="self", subject="this_card")
@@ -2936,14 +3403,18 @@ def _extract_general_operations(lua, rule, code, constants, trigger, cost_info):
         return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
 
     if "Duel.SynchroSummon" in call_names:
+        syn_q = _extra_summon_query(_const(constants, "TYPE_SYNCHRO") | _const(constants, "TYPE_MONSTER"))
         op = dict(kind="synchro_summon", from_zones=["extra"], to_zone="field", quantity=1, random=False,
-                  owner="self", selector_query={"type_all": _const(constants, "TYPE_SYNCHRO") | _const(constants, "TYPE_MONSTER")})
-        return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+                  owner="self", selector_query=syn_q)
+        dedup_reqs = [r for r in extra_reqs if r.get("_extra_summon_kind") != "synchro_summon"]
+        return dict(operations=[op, *extra_ns_ops], extra_reqs=dedup_reqs, restrictions=restrictions, fusion=False, ritual=False)
 
     if "Duel.XyzSummon" in call_names:
+        xyz_q = _extra_summon_query(_const(constants, "TYPE_XYZ") | _const(constants, "TYPE_MONSTER"))
         op = dict(kind="xyz_summon", from_zones=["extra"], to_zone="field", quantity=1, random=False,
-                  owner="self", selector_query={"type_all": _const(constants, "TYPE_XYZ") | _const(constants, "TYPE_MONSTER")})
-        return dict(operations=[op, *extra_ns_ops], extra_reqs=extra_reqs, restrictions=restrictions, fusion=False, ritual=False)
+                  owner="self", selector_query=xyz_q)
+        dedup_reqs = [r for r in extra_reqs if r.get("_extra_summon_kind") != "xyz_summon"]
+        return dict(operations=[op, *extra_ns_ops], extra_reqs=dedup_reqs, restrictions=restrictions, fusion=False, ritual=False)
 
     if "Duel.Equip" in call_names:
         if opp_sels and not own_sels:
@@ -3557,8 +4028,11 @@ def _coarse_capability_record(lua, rule, code, ordinal, force_kind=None):
     if "Duel.Win" in text:
         operations.append(dict(kind="win_condition", from_zones=[], to_zone=None,
                                owner="self", quantity=1, random=False, reason="effect"))
-    if ("EFFECT_DISABLE" in text or "EFFECT_DISABLE_EFFECT" in text) and not any(
-            op.get("kind") == "negate_effect" for op in operations):
+    if (_has_effect_disable(text)
+            and not _is_battle_only_rule(lua, rule)
+            and not _is_self_protection_target(lua, rule)
+            and not any(tok in text for tok in _BATTLE_ONLY_TOKENS)
+            and not any(op.get("kind") == "negate_effect" for op in operations)):
         operations.append(dict(kind="negate_effect", from_zones=["field"], to_zone=None,
                                owner="opponent", quantity=1, random=False, reason="effect"))
     if any(token in text for token in ("EFFECT_CANNOT_BE_EFFECT_TARGET",
@@ -3677,8 +4151,7 @@ def static_rule_specs(assets, code, initialized, dependencies):
         if isinstance(record, dict) and "_utility_status" in record:
             coarse = _coarse_capability_record(lua, rule, code, ordinal)
             if coarse is not None and any(
-                    op.get("kind") in ("negate_effect", "negate_activation", "protect",
-                                       "copy_effect", "destroy", "release", "win_condition")
+                    op.get("kind") in ("protect", "copy_effect", "destroy", "release", "win_condition")
                     for op in coarse.get("operations", ())):
                 coarse_requirements = _build_requirements(code, coarse, dependencies)
                 if coarse_requirements is None:

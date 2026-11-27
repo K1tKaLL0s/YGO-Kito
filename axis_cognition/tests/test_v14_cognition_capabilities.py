@@ -412,6 +412,107 @@ class V14CognitionCapabilitiesTests(unittest.TestCase):
         self.assertNotIn(screened["candidate_ids"][-1], supp["merged_candidate_pool"]["candidate_ids"])
         self.assertTrue(set(supp["merged_candidate_pool"]["candidate_ids"]) <= set(legal_pool))
 
+    def test_d4_screening_rejects_foreign_archetype_junk_and_keeps_theme_support_and_staples(self):
+        # Full-store legal pool check across multiple themes (Tearlaments, Sky Striker sub-setcode, Branded)
+        store = self.runtime.store
+        limits_2207 = store.get_banlist_limits("2022.7")
+        legal_pool = sorted(
+            cid for cid, f in store.facts.items()
+            if (f.ot & 1) and not (f.card_type & 0x4000) and store.limit_for(cid, custom_limits=limits_2207) > 0
+        )
+
+        # 1. Tearlaments (0x181): Perlereino (explicit ref_hit), staples, Super Poly, Agido enter;
+        #    include hex-only-digit field tag "setcode:181" (0x181, NOT decimal 181 == 0xB5 Ritual Beast!)
+        #    and verify unrelated foreign archetypes & gimmicks do NOT enter pool.
+        cpool_tear = {
+            "theme_predicates": [{"field": "setcode", "value": 0x181}],
+            "desired_functions": ["卡组送墓", "墓地融合", "融合召唤", "检索", "特召", "效果无效"],
+            "nodes": [
+                {"node_id": "n0", "requirements": {"from_zone": "deck", "reason": "effect", "to_zone": "grave"}, "tags": [{"dimension": "effect", "value": "卡组送墓"}]},
+                {"node_id": "n1", "requirements": {"trigger": "sent_to_grave", "trigger_reason": "effect"}, "tags": [{"dimension": "effect", "value": "墓地融合"}, {"dimension": "field", "value": "setcode:181"}]},
+                {"node_id": "n2", "tags": [{"dimension": "effect", "value": "检索"}]},
+            ],
+            "connectors": ["卡组送墓", "墓地融合"],
+        }
+        screened_tear = self.runtime.screen_candidates_for_pool(
+            cpool_tear,
+            legal_pool,
+            banlist_section="2022.7",
+            limit=128,
+        )
+        tear_ids = set(screened_tear["candidate_ids"])
+        for must_cid in (77103950, 23434538, 14558127, 81439173, 24224830, 10045474, 21044178, 48130397, 62320425, 54757758):
+            if must_cid in store.facts and store.limit_for(must_cid, custom_limits=limits_2207) > 0:
+                self.assertIn(must_cid, tear_ids, f"Missing expected Tearlaments candidate {must_cid} ({store.get(must_cid).name})")
+        # Perlereino (theme_support) must outscore every generic_utility card
+        row_by_id = {r["card_id"]: r for r in screened_tear["candidates"]}
+        if 77103950 in row_by_id:
+            self.assertEqual(row_by_id[77103950]["role_bucket"], "theme_support")
+            max_gen = max(r["score"] for r in screened_tear["candidates"] if r["role_bucket"] == "generic_utility")
+            self.assertGreater(row_by_id[77103950]["score"], max_gen)
+        # Foreign-archetype / lore-leak / tribal-locked / absent-subtype / narrow-gimmick cards must NOT enter screened pool
+        for leaked_cid in (16889337, 48063985, 58058134, 95238394, 15792576, 45869829, 96363153, 56063182, 51852507, 39913299, 23269426, 29735721, 24838456, 7165085, 99266988):
+            self.assertNotIn(leaked_cid, tear_ids, f"Leaked gimmick/foreign/subtype card {leaked_cid} entered Tearlaments pool")
+        forbidden_arch = ("灵兽", "半龙女仆", "电脑堺", "变形斗士", "光波", "森罗", "毛绒动物", "溟界", "方界", "战华", "肆世坏", "恐吓爪牙族")
+        for r in screened_tear["candidates"]:
+            self.assertFalse(any(bad in r["name"] for bad in forbidden_arch), f"Foreign junk leaked: {r['card_id']} {r['name']}")
+
+        # 2. supplement_candidates_for_gaps must derive core refs strictly from spec['predicates'],
+        #    NEVER from foreign cards accidentally present in existing_candidate_pool.
+        polluted_existing = dict(
+            screened_tear,
+            candidate_ids=list(screened_tear["candidate_ids"]) + [16960120],  # 半龙女仆·蒸馏室龙女
+            candidates=list(screened_tear["candidates"]) + [{"card_id": 16960120, "name": "半龙女仆·蒸馏室龙女", "filled_functions": []}],
+        )
+        supp = self.runtime.supplement_candidates_for_gaps(
+            cpool_tear,
+            legal_pool,
+            polluted_existing,
+            gaps=[{"kind": "dead_slot", "card_id": 16960120}, {"kind": "missing_function", "function": "效果无效"}],
+            banlist_section="2022.7",
+            limit=24,
+        )
+        for added_row in supp["added_candidates"]:
+            self.assertNotIn("半龙女仆", added_row["name"])
+
+        # 3. Sky Striker (0x115) must match sub-setcode 0x1115 (闪刀姬-零衣) via YGOPro is_set_card semantics
+        cpool_ss = {
+            "theme_predicates": [{"field": "setcode", "value": 0x115}],
+            "desired_functions": ["检索", "抽卡", "破坏", "效果无效", "连接召唤"],
+            "nodes": [{"node_id": "n0", "tags": [{"dimension": "effect", "value": "检索"}]}],
+            "connectors": [],
+        }
+        screened_ss = self.runtime.screen_candidates_for_pool(
+            cpool_ss,
+            legal_pool,
+            banlist_section="2022.7",
+            limit=128,
+        )
+        ss_ids = set(screened_ss["candidate_ids"])
+        if 26077387 in store.facts:
+            self.assertIn(26077387, ss_ids)  # 闪刀姬-零衣 (0x1115)
+        if 63166095 in store.facts:
+            self.assertIn(63166095, ss_ids)  # 闪刀起动-交闪 (0x115)
+        if 23434538 in store.facts:
+            self.assertIn(23434538, ss_ids)  # 增殖的G
+        self.assertNotIn(16889337, ss_ids)  # Spirit-locked searcher excluded when core has 0 Spirit monsters
+
+        # 4. Positive subtype check: when Spirit (TYPE_SPIRIT=0x200) IS in axis_core, 16889337 (荒魂) IS allowed!
+        if 16889337 in store.facts:
+            cpool_spirit = {
+                "theme_predicates": [{"field": "type_all", "value": 0x201}],
+                "desired_functions": ["检索", "特召"],
+                "nodes": [{"node_id": "n0", "tags": [{"dimension": "effect", "value": "检索"}]}],
+                "connectors": [],
+            }
+            screened_spirit = self.runtime.screen_candidates_for_pool(
+                cpool_spirit,
+                legal_pool,
+                banlist_section="2022.7",
+                limit=64,
+            )
+            self.assertIn(16889337, set(screened_spirit["candidate_ids"]))
+
 
 if __name__ == "__main__":
     unittest.main()

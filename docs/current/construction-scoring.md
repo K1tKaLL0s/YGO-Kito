@@ -249,3 +249,25 @@ $$u_{\text{vol}}(x) = \begin{cases} s \cdot x, & 0 \le x \le K \\ s \cdot K + t 
 
 - **脚本与回调规模**：共扫描 `13,572` 个脚本（`evaluable = 13,572`，`pending_period_db = 0`），覆盖 `72,307` 个回调、`36,454` 条 `card` 级注册与 `853` 条非阻塞 `field` 辅助注册，`exception_count = 0`。
 - **机制修补前后对照**：`unknown` 卡片级注册由修补前的 **`1,461`** 条降至 **`122`** 条（下降 **`91.6%`**，覆盖率达 **`99.67%`**），`open_worklist_count = 0`。剩余 `122` 条全部归入 5 类机制级白名单（运行时 `:GetOperation`/`:CopyEffect` 动态借效 52 条、不可静态回溯的动态 `Duel.Destroy` 47 条、缺少静态 `operation` 回调的可发动效果 17 条、纯提示/改玩家/自定分岔 `Hint`/`SelectOption`/`ChangeTargetPlayer`/`PayLPCost` 5 条、运行时向他卡授予主动触发效果 1 条）并严格失败关闭。
+
+### 11.3 全本地原生卡池语义与评分账本加固（2026-11-26）
+
+针对全本地原生卡池（`15,071` 张数据库卡片 / `13,572` 个 Lua 脚本、`36,454` 条卡片级注册）的语义审计，统一以通用机制修复以下 4 类系统性失真，不引入任何单卡特判：
+
+1. **复合/子类型 `type` 位掩码与查询合取（`_type_mask_query` / `_merge_queries` / `construction_inventory.matches`）**：
+   - YGOPro `Card.IsType(mask)` 语义为 `(card.type & mask) != 0`：仅基础类型掩码 `{1, 2, 3, 4, 5, 6, 7}`（`TYPE_MONSTER`/`TYPE_SPELL`/`TYPE_TRAP` 及其非空子集）保持 `{"type": mask}`；单比特子类型（如 `TYPE_EQUIP`/`TYPE_PENDULUM`/`TYPE_NORMAL` 等）发射 `{"type_all": mask}`；多比特非基础掩码展开为单比特 `any` 析取；
+   - `_merge_queries` 在合取（`and`）时仅对 `type_all` 做按位或，严禁对 `type`/`race`/`race_any`/`attribute_any` 做按位或（改为交集或提升至 `predicate`）；`matches()` 对超出 `{1,2,3,4,5,6,7}` 的 `type` 掩码强制全位匹配兜底。全原生卡池非基础 `type` 污染由 `1,075` 张卡 / `3,432` 条查询降至 **`0` / `0`**。
+2. **早退守卫与显式自排除（`_extract_filter_query` / `_extract_negated_filter_expr`）**：
+   - 修复 `if <cond> then return false end` 早退守卫未对 `<cond>` 取反的反转缺陷（覆盖 `583` 个含早退守卫脚本），按德摩根律正确提取所需条件并解析末尾 `return`；
+   - 保留 `not c:IsCode(...)` 与 `GetID()` 绑定的 `id` 为 `{"predicate": {"not": {"field": "card_ids", "value": [...]}}}`，避免显式排除自身卡名的检索/苏生选择器误匹配自身。
+3. **硬阻抗误报与漏报修正（`_is_battle_only_rule` / `_is_self_protection_target` / `_is_self_protection_continuous` / `CATEGORY_DISABLE`）**：
+   - 排除仅限战斗阶段/战斗对象（`GetAttacker`/`GetBattleTarget` 等）、仅保护自身免受取对象效果（`GetCardTarget():IsContains(e:GetHandler())` / `EVENT_CHAIN_SOLVING` 自保）、以及攻击力变更（`EFFECT_SET_ATTACK_FINAL`）被误标为 `negate_effect`/`prevent_activation`；词边界匹配 `EFFECT_DISABLE(?:_EFFECT)?` 防止 `EFFECT_DISABLE_FIELD` 子串误判；伴生卡组盲除严格要求 `Duel.GetDecktopGroup`；融合素材洗回（`SendtoDeck` 含 `REASON_MATERIAL`/`REASON_FUSION`）不误标为敌方回卡组，同时提取融合额外卡组目标过滤条件；含 `CATEGORY_DISABLE` + `EFFECT_DISABLE` 的群体无效（如带 `EFFECT_CHANGE_DAMAGE` 副作用的卡）不被 `continuous_utility` 吞没；补齐 `IsSummonableCard`（原生 `card::is_summonable_card()` 语义）、`Duel.{Synchro,Xyz,Link}Summon` 的额外卡组/调整前置需求、`Duel.AnnounceCard` 猜错分支不误发盲堆，以及强制离场自回手/自回卡组负面代价（`_is_field_self_removal_drawback`，含灵魂/接触融合/阶段强制自离场）归为 `continuous_utility` 并在 `construction_inventory` 补齐子类型选择器（灵魂/同盟/二重/反转/卡通）。全原生池硬阻抗标记由 `1,238` 张 / `1,406` 条收敛至 `1,150` 张 / `1,293` 条，`card_scope_regs` 零异常、零未分类（`function = 19,375`，`continuous_utility = 7,146`，`unknown_card_regs = 0`，`open_worklist_count = 0`）。
+4. **死位账本（`slot_ledger`）、召唤素材信用（`credit_route_materials`）与 Side 计分（`side_card_scores`）防逃逸**：
+   - **非贡献用途过滤**：`FunctionalUse.contributes == False`（含 `own_destruction` 自伤与仅对方抽卡）不计入 `uses.supported`，不赋予 `scarce_support_supply`；仅含非贡献/缺失用途的卡归为 `proven_no_contribution`；
+   - **无效果通常怪兽**：已评估的非效果、非灵摆怪兽在零观察用途、零稀缺供给、零未定价效果且未被召唤路线引用时记为 `proven_no_contribution`（仍保留未评估卡与效果怪兽的失败关闭原则）；
+   - **不可召唤额外怪兽不充当路线素材**：`summon_route_evidence` 对原生召唤 stock 执行不动点可达性检查，不可被本牌组召唤的额外专属卡不能作为其他召唤路线的场上/墓地素材；`credit_route_materials` 对 `zone == "extra"` 仅在自身路线成立或受支持特召指向时记贡献，不再因列于他卡连接素材而免死；
+   - **稀缺供给可达性**：`_scarce_support_cards` 过滤 `category == "source"` 与自身引用，仅从 `contributes=True` 的受支持用途收集，并检查区域可达性（额外卡组专属卡不能满足 `hand`/`deck` 需求，无可达路径时不满足 `field`/`grave`/`banished` 需求）；
+   - **类别查询自循环去重**：在多卡名牌组中，非随机、非阻抗、非 `this_card` 的类别检索/送墓/苏生若仅靠自身同名副本满足（且非 `exact_name`/`card_ids` 显式同名调用），不计正贡献；
+   - **Side 严格化**：Side 额外卡组怪兽须由常驻 `Main + Extra` 满足真实不同副本素材及锁定内核 `summon_stock` 可召唤性；过滤非贡献操作与无需求纯被动占位效果；阻抗等级仅由实际适用（`applicable`）效果汇总，并尊重区域来源且禁止未显式自引的同名自满足。
+
+详见专项审计与修复报告：[`docs/reports/2026-11-26-full-pool-audit-and-d4-fix.md`](file:///N:/YGO-Kito/worktrees/ygo-construction/_publish_20261030/docs/reports/2026-11-26-full-pool-audit-and-d4-fix.md)。

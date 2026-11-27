@@ -86,6 +86,7 @@ def selector(text):
     types = {'怪兽':1, '魔法卡':2, '陷阱卡':4, '魔法·陷阱卡':6, '卡':0, '':0,
         '效果怪兽':0x21,'通常怪兽':0x11,'融合怪兽':0x41,'同调怪兽':0x2001,
         '超量怪兽':0x800001,'连接怪兽':0x4000001,'灵摆怪兽':0x1000001,'仪式怪兽':0x81,
+        '灵魂怪兽':0x201,'同盟怪兽':0x401,'二重怪兽':0x801,'反转怪兽':0x200001,'卡通怪兽':0x400001,
         '场地魔法卡':0x80002,'装备魔法卡':0x40002,'速攻魔法卡':0x10002}
     if text not in types or not query and text == '':
         if text or name is None:return None
@@ -163,7 +164,17 @@ def matches(row, query):
         if value is not None and value>=0:
             if stat+'_min' in query and value<query[stat+'_min']:return False
             if stat+'_max' in query and value>query[stat+'_max']:return False
-    if not all(key not in query or bool(row.get(key, 0) & query[key]) for key in ('type','race')):
+    if 'type' in query:
+        t_mask = query['type']
+        if t_mask in (1, 2, 3, 4, 5, 6, 7):
+            if not (card_type & t_mask):
+                return False
+        else:
+            # Defend against any compound/subtype mask outside base types {1..7}
+            # silently matching via base-type bit overlap.
+            if (card_type & t_mask) != t_mask:
+                return False
+    if 'race' in query and not (row.get('race', 0) & query['race']):
         return False
     from .build_semantics import matches as predicate_matches
     for key in ('type_all', 'race_any', 'attribute_any', 'level_between'):
@@ -527,7 +538,8 @@ class InventoryDependencies:
         query = deepcopy(query)
         if 'any' in query:query['any']=[self.resolve_query(q) for q in query['any']]
         types = {'monster':1, 'spell':2, 'trap':4, 'fusion':0x41, 'synchro':0x2001,
-                 'xyz':0x800001, 'link':0x4000001, 'ritual':0x81, 'pendulum':0x1000001}
+                 'xyz':0x800001, 'link':0x4000001, 'ritual':0x81, 'pendulum':0x1000001,
+                 'spirit':0x201, 'union':0x401, 'gemini':0x801, 'flip':0x200001, 'toon':0x400001}
         if isinstance(query.get('type'), str) and query['type'] in types:
             query['type_all'] = types[query.pop('type')]
         name=query.get('name_contains')
