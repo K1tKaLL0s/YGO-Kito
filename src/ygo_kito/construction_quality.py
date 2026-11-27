@@ -51,6 +51,9 @@ VOLUME_UTILITY_KNEE_RATIO = 0.60
 VOLUME_UTILITY_LINEAR_SLOPE = 1.0
 VOLUME_UTILITY_TAIL_SCALE = 0.25
 VOLUME_UTILITY_REFERENCE_MAIN = 40.0
+COPY_DISCOUNT_VERSION = "construction-copy-discount-v1"
+COPY_DISCOUNT_MAIN_DEFAULT = (1.0, 0.75, 0.50)
+COPY_DISCOUNT_EXTRA_DEFAULT = (1.0, 0.45, 0.05)
 
 
 def interruption_class(kind, owner):
@@ -97,6 +100,39 @@ def volume_utility_config(value):
     if float(value["tail_scale"]) >= float(value["linear_slope"]):
         raise ContractError("volume utility tail_scale must be smaller than linear_slope")
     return deepcopy(value)
+
+
+def copy_discount_defaults():
+    """Host defaults for stepped same-name copy marginal weights (Main / Extra)."""
+    return dict(
+        version=COPY_DISCOUNT_VERSION,
+        main=list(COPY_DISCOUNT_MAIN_DEFAULT),
+        extra=list(COPY_DISCOUNT_EXTRA_DEFAULT),
+    )
+
+
+def copy_discount_config(value):
+    """Validate optional host-owned same-name copy marginal weight schedules."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"version", "main", "extra"}:
+        raise ContractError("copy discount configuration fields differ")
+    if value["version"] != COPY_DISCOUNT_VERSION:
+        raise ContractError("copy discount version differs")
+    normalized = {}
+    for zone in ("main", "extra"):
+        weights = value[zone]
+        if not isinstance(weights, (list, tuple)) or len(weights) != 3:
+            raise ContractError(f"copy discount {zone} weights must be a 3-element sequence")
+        parsed = []
+        for item in weights:
+            if type(item) not in (int, float) or not isfinite(item):
+                raise ContractError(f"copy discount {zone} weights must be finite numbers")
+            parsed.append(float(item))
+        if abs(parsed[0] - 1.0) > 1e-12 or not (parsed[0] >= parsed[1] >= parsed[2] >= 0.0):
+            raise ContractError(f"copy discount {zone} weights must satisfy 1.0 == w1 >= w2 >= w3 >= 0.0")
+        normalized[zone] = parsed
+    return dict(version=COPY_DISCOUNT_VERSION, **normalized)
 
 
 def utility_curve_for_semantics(semantics):
@@ -155,7 +191,7 @@ def functional_quality_config(value):
         raise ContractError("explicit functional quality configuration required")
     required = {"evaluator_version", "function_dictionary_version", "theme_rules",
                 "side_directions", "required_scope"}
-    optional = {"completion_budget", "theme_profile", "interruption_bonus", "side_scoring", "side_weight", "dead_penalty", "volume_utility"}
+    optional = {"completion_budget", "theme_profile", "interruption_bonus", "side_scoring", "side_weight", "dead_penalty", "volume_utility", "copy_discount"}
     if set(value) - required - optional or required - set(value):
         raise ContractError("functional quality configuration fields differ")
     eval_version = value["evaluator_version"]
@@ -182,6 +218,8 @@ def functional_quality_config(value):
         dead_penalty_config(value["dead_penalty"])
     if "volume_utility" in value:
         volume_utility_config(value["volume_utility"])
+    if "copy_discount" in value:
+        copy_discount_config(value["copy_discount"])
     if value["function_dictionary_version"] != FUNCTION_DICTIONARY_VERSION:
         raise ContractError("functional dictionary version differs")
     rules = value["theme_rules"]
@@ -1273,25 +1311,36 @@ def side_card_scores(side_codes, *, records, specs, inventory, rows, config, cov
     return dict(version=SIDE_SCORING_VERSION, base=base, total=round(total, 6),
                 counts=counts, cards=cards)
 
-def _interruption_B(count, destination, main_size, capacity=None):
+def _copy_increments(count, factor, destination, copy_discount=None):
+    """Per-copy marginal increments sharing legacy 1.0/0.9(M)/0.8(E) or stepped copy_discount."""
+    if count <= 0:
+        return []
+    if copy_discount is None:
+        return [factor] + [factor * (0.8 if destination == "extra" else 0.9)] * (count - 1)
+    weights = copy_discount["extra" if destination == "extra" else "main"]
+    last = len(weights) - 1
+    return [factor * float(weights[i if i < last else last]) for i in range(count)]
+
+
+def _interruption_B(count, destination, main_size, capacity=None, *, copy_discount=None):
     """Compute h(x)=log2(1+x) on same-name interruption investment matching Main/Extra curves."""
     from math import fsum, log2
 
     if count <= 0:
         return 0.0
     factor = 40 / main_size if destination == "main" else 1.0
-    increments = [factor] + [factor * (0.8 if destination == "extra" else 0.9)] * (count - 1)
+    increments = _copy_increments(count, factor, destination, copy_discount)
     limit = capacity.get(destination, len(increments)) if capacity is not None else len(increments)
     return log2(1.0 + fsum(sorted(increments, reverse=True)[:limit]))
 
 
-def _price_family(bins, capacity, main_size, rules, *, curve=UTILITY_CURVE_LOG2, volume_config=None):
+def _price_family(bins, capacity, main_size, rules, *, curve=UTILITY_CURVE_LOG2, volume_config=None, copy_discount=None):
     from math import fsum
 
     candidates, channels = {}, {}
     for (channel, _, destination, mode), count in bins:
         factor = 40 / main_size if mode == 'main_density' else 1.
-        increments = [factor] + [factor * (.8 if destination == 'extra' else .9)] * (count - 1)
+        increments = _copy_increments(count, factor, destination, copy_discount)
         candidates.setdefault((channel, destination), []).extend(increments)
     for (channel, destination), increments in sorted(candidates.items()):
         limit = capacity.get(destination, len(increments)) if capacity is not None else len(increments)
@@ -1421,16 +1470,30 @@ def _functional_inputs(uses, sources, config, completion, stage, scenario, impac
     main_size = config['_main_size']
     volume_cfg = config.get("volume_utility")
     volume_key = tuple(sorted(volume_cfg.items())) if volume_cfg is not None else None
-    pricing = main_size, tuple(sorted(capacity.items())) if capacity is not None else None, tuple(sorted(rules.items())), volume_key
+    copy_discount_cfg = config.get("copy_discount")
+    copy_discount_key = (
+        (copy_discount_cfg["version"], tuple(copy_discount_cfg["main"]), tuple(copy_discount_cfg["extra"]))
+        if copy_discount_cfg is not None
+        else None
+    )
+    pricing = (
+        main_size,
+        tuple(sorted(capacity.items())) if capacity is not None else None,
+        tuple(sorted(rules.items())),
+        volume_key,
+        copy_discount_key,
+    )
     for family, entries in family_bins.items():
         curve = family_curves.get(family, UTILITY_CURVE_LOG2)
         if family_prices is None:
             channels[family], values[family] = _price_family(
-                entries, capacity, main_size, rules, curve=curve, volume_config=volume_cfg)
+                entries, capacity, main_size, rules, curve=curve, volume_config=volume_cfg,
+                copy_discount=copy_discount_cfg)
         else:
             inputs, values[family] = _remember(family_prices, (pricing, curve, tuple(entries)),
                 lambda c=curve, ent=entries: _price_family(
-                    ent, capacity, main_size, rules, curve=c, volume_config=volume_cfg), limit=128)
+                    ent, capacity, main_size, rules, curve=c, volume_config=volume_cfg,
+                    copy_discount=copy_discount_cfg), limit=128)
             channels[family] = dict(inputs)
     interruption_groups, interruption_details = {}, {}
     bonus_cfg = config.get("interruption_bonus")
@@ -1457,8 +1520,8 @@ def _functional_inputs(uses, sources, config, completion, stage, scenario, impac
             gid = f"__interruption__:{name_key}:{dest}"
             n_cnt = len(entry["tier1"])
             m_cnt = len(entry["tier2"])
-            t1 = w_has * _interruption_B(n_cnt, dest, main_size, capacity)
-            t2 = w_sup * _interruption_B(m_cnt, dest, main_size, capacity)
+            t1 = w_has * _interruption_B(n_cnt, dest, main_size, capacity, copy_discount=copy_discount_cfg)
+            t2 = w_sup * _interruption_B(m_cnt, dest, main_size, capacity, copy_discount=copy_discount_cfg)
             total_a = t1 + t2
             interruption_groups[gid] = total_a
             interruption_details[gid] = dict(

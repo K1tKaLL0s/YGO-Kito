@@ -163,12 +163,14 @@ class AxisCognitionConstructionIntegrationTests(unittest.TestCase):
 
     def test_host_construction_quality_scoring_profiles(self):
         from ygo_kito.construction_progress import host_construction_quality
+        from ygo_kito.construction_quality import copy_discount_defaults
         from ygo_kito.validation import ContractError
 
         legacy_policy, _ = host_construction_quality(self.real_task)
         self.assertEqual(legacy_policy["source"], "host:2026-11-08-construction-formal-plan")
         self.assertNotIn("dead_penalty", legacy_policy["quality"])
         self.assertNotIn("volume_utility", legacy_policy["quality"])
+        self.assertNotIn("copy_discount", legacy_policy["quality"])
 
         legacy_explicit, _ = host_construction_quality(self.real_task, scoring_profile="legacy")
         self.assertEqual(legacy_explicit, legacy_policy)
@@ -181,6 +183,7 @@ class AxisCognitionConstructionIntegrationTests(unittest.TestCase):
         self.assertEqual(v11p_policy["quality"]["dead_penalty"]["high"], 40.0)
         self.assertIn("side_scoring", v11p_policy["quality"])
         self.assertIn("volume_utility", v11p_policy["quality"])
+        self.assertEqual(v11p_policy["quality"]["copy_discount"], copy_discount_defaults())
 
         with self.assertRaises(ContractError):
             host_construction_quality(self.real_task, scoring_profile="unknown_profile")

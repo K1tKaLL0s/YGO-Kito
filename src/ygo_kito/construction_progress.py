@@ -240,7 +240,7 @@ def host_construction_quality(task, *, period_id=None, theme_id=None, catalog=No
         DEAD_PENALTY_TWO_BAND, FUNCTIONAL_QUALITY_VERSION, FUNCTIONAL_QUALITY_VERSION_V5,
         FUNCTION_DICTIONARY_VERSION, FUNCTIONAL_SCOPE,
         INTERRUPTION_HAS_WEIGHT, INTERRUPTION_SUPPORTED_WEIGHT,
-        side_scoring_defaults, volume_utility_defaults,
+        copy_discount_defaults, side_scoring_defaults, volume_utility_defaults,
     )
     from .construction_theme import derive_theme_profile, automatic_rules
     if type(interruption_bonus) is not bool:
@@ -271,6 +271,7 @@ def host_construction_quality(task, *, period_id=None, theme_id=None, catalog=No
             'high': 40.0,
         }
         quality_spec['volume_utility'] = volume_utility_defaults()
+        quality_spec['copy_discount'] = copy_discount_defaults()
         source = 'host:2026-11-25-construction-v11p'
     policy = dict(version='construction-host-functional-v2', source=source,
         metrics=[], quality=quality_spec, **{'pass': {'mode': 'none'}})

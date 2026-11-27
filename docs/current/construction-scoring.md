@@ -9,7 +9,7 @@
 | 政策项 | 确定采用的含义 |
 | --- | --- |
 | 正分函数 | `h(x)=log2(1+x)`；基础权重为 1，保留原始功能分，不压到 100 |
-| 同名折算 | Main 首张 1，追加每张 0.9；Extra 首张 1，追加每张 0.8；零张为 0 |
+| 同名折算 | legacy/v4–v5：Main 首张 1、追加每张 0.9；Extra 首张 1、追加每张 0.8。`v11p` 启用阶梯 `copy_discount`（`§10.4`）：Main `[1.0, 0.75, 0.50]`、Extra `[1.0, 0.45, 0.05]`；零张为 0 |
 | 普通 Main 用途 | `x=40E/N`，N 为当前候选实际 Main 张数 |
 | 具体调用用途 | 经可信关系支持的具体功能使用 `x=E`，不把整张可检索卡的所有功能改为调用型 |
 | 主题 | 由原任务、明确功能及主题卡真实配合归纳；默认基础 100%，主要目标额外 +100%、次要目标额外 +50%，同一处理取高档 |
@@ -35,7 +35,7 @@
 
 ### 5.1 投入与分通道聚合
 
-同名组的折算函数为：
+同名组的折算函数（未显式传入 `copy_discount` 的 legacy/v4–v5 口径；`v11p` 阶梯折算见 `§10.4`）为：
 
 ```text
 E_main(0)=0；E_main(n)=1+0.9(n−1)，n≥1
@@ -222,6 +222,17 @@ $$u_{\text{vol}}(x) = \begin{cases} s \cdot x, & 0 \le x \le K \\ s \cdot K + t 
 - **破坏与对象追踪（`_destroy_recipient`）**：沿局部绑定与 `:Filter`/`:GetFirst()`/`:GetNext()` 解包对象；支持 `CHAININFO_TARGET_CARDS` 多对象、`Duel.GetFieldGroup`、战斗对象（`GetAttacker`/`GetAttackTarget`/`GetBattleMonster`、`SetTargetCard`）、事件组 `eg` 及选择集合兜底；同一技能同时波及己方与对方时合并为 `both`；
 - **主提取分支（`_extract_general_operations`）**：区分目标型 `CATEGORY_DISABLE` + (`EFFECT_DISABLE` 或 `Duel.NegateRelatedChain`) 与纯保护卡，并保留伴生己方送墓/除外；支持双方同堆 `Duel.DiscardDeck`；区分 `ConfirmDecktop + SendtoHand` 的检索与 `REASON_RULE`/`REASON_EFFECT` 盲堆；支持 `GetDecktopGroup + Duel.Overlay` 超量素材吸取、`Duel.Draw` 目标玩家追踪与 `N - GetFieldGroupCount`（`quantity_binding="draw_until"`）、伴生自由选发与自跳特召不因 `own_sel` 被遮蔽；区分卡组顶盲除与自身自回卡组，并补齐 `Duel.Release`、`Duel.NegateAttack`、`Duel.SynchroSummon`、`Duel.XyzSummon`、`Duel.Equip`（敌方控制权 vs 自身装备）、非灵摆区 `Duel.MoveToField`、延后 `RegisterEffect` 封锁与纯增益效用分类；
 - **召唤解放（`_summon_release_record`）**：联合扫描 `operation`/`target`/`condition` 回调，在 `Duel.Release` 配对 `1-tp` 或 `s == 0 & o == LOCATION_MZONE` 选场解放怪兽的召唤手续（`SelectTribute`/`SelectMatchingCard`/`SelectReleaseGroup` 等）中记录敌方解放，不误收仅解放己方的普通上级召唤手续。
+
+### 10.4 阶梯式同名折算（`copy_discount`，`v11p`）
+
+针对全池评分中线性后续折算（legacy Main `0.9`、Extra `0.8`）仍易诱发额外卡组 3 同名刷分的问题，`v11p` 通过 `copy_discount_defaults()`（版本 `COPY_DISCOUNT_VERSION = "construction-copy-discount-v1"`）显式配置阶梯式边际折算权重，缺省未传入时仍保持既有 legacy 折算以维持历史回归可比：
+
+| 区域 | 边际权重 `[第1张, 第2张, 第3张]` | 累计等效投入 `E(1) / E(2) / E(3)` | 校准目的 |
+| --- | --- | --- | --- |
+| Main Deck | `[1.0, 0.75, 0.50]` | `1.00 / 1.75 / 2.25` | 加重主卡同名递减边际（对比 legacy `1.00 / 1.90 / 2.80`） |
+| Extra Deck | `[1.0, 0.45, 0.05]` | `1.00 / 1.45 / 1.50` | 保持第 2 张核心主题额外价值的同时，使投入第 3 张同名主题额外卡的价值严格低于投入第 1 张系统外泛用或配合额外卡 |
+
+该配置通过统一辅助函数 `_copy_increments` 同步作用于 `_price_family`（含普通 Main `40/N` 折算与 `volume_utility` 输入）、`_interruption_B`（阻抗加分 tier1/tier2）、可互换副本排位以及 Side 合并口径 `E(n+m)−E(n)`，并纳入 `_functional_inputs` 的 `pricing` 定价缓存键以防止策略间缓存串扰；所有合法配置须满足 `1.0 == w1 >= w2 >= w3 >= 0.0`（共 3 项有限浮点数，不含单卡名称/ID 硬编码）。
 
 ## 11 库级审计、失败关闭安全阀与未来卡入库
 
