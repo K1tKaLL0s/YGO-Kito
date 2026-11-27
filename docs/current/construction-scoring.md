@@ -180,8 +180,8 @@ Side 中的未决不影响死位计数；Side 分与死位惩罚分别计算后�
 
 召唤路线由原生 stock 与锁定 Lua 生成，覆盖融合（含 `EFFECT_FUSION_SUBSTITUTE` 代用素材）、同调、超量、连接、仪式、灵摆与上级召唤。规则：
 
-- 线路成立时，终端与线路素材都记贡献；素材即使自身效果无贡献，也可因线路成立取得贡献；
-- 融合/同调/超量/连接/仪式/灵摆线路生成对应的功能用途并计入 P/V1，替代用途不重复计数；
+- 线路成立时，仅对其自身功能并非已证无贡献的卡生成 `route:<kind>:<code>` 功能用途并计入 P/V1；自身全部已评效果已确认 `missing` 或已评估无效果通常怪兽（`proven_no_contribution`）的终端既不获得 `route:*` 免费正分，也不会凭自身可召唤路线豁免死位惩罚；
+- 原生召唤 stock 枚举（`construction_summon_stock.lua`）与 DAG 入场分组（`wire_extra_proc_group`）优先保留 Main 怪兽素材组合（并为非纯净/攀升 Link 保留双备选分支），防止额外卡组组合挤占 64 项上限或单一共享格子造成通用连接怪兽入场假死；`credit_route_materials` 仅对实际服务于“非死位”且“纯额外递进路线”的可召唤额外踏板卡（如先出超量再叠放《天霆号 阿宙斯》）及有效路线的主卡素材赋予 `material_route` 贡献；
 - 上级召唤只为通常召唤可能的 Main 怪兽生成（仪式、融合、同调、超量、连接怪兽排除，灵摆怪兽保留，并尊重“不能通常召唤”的限制）；其证据用于死位与素材贡献，不单独以 `normal_summon` 功能族进入 P/V1，避免重上级召唤牌组的搜索膨胀；祭品为通用代价，不作为具体素材贡献；
 - 路线证据只来自原生 stock 与 Lua，不使用卡文文本、卡名或主题分支；证据不足时保持未决，不伪造成立。
 
@@ -276,7 +276,7 @@ $$u_{\text{vol}}(x) = \begin{cases} s \cdot x, & 0 \le x \le K \\ s \cdot K + t 
 4. **死位账本（`slot_ledger`）、召唤素材信用（`credit_route_materials`）与 Side 计分（`side_card_scores`）防逃逸**：
    - **非贡献用途过滤**：`FunctionalUse.contributes == False`（含 `own_destruction` 自伤与仅对方抽卡）不计入 `uses.supported`，不赋予 `scarce_support_supply`；仅含非贡献/缺失用途的卡归为 `proven_no_contribution`；
    - **无效果通常怪兽**：已评估的非效果、非灵摆怪兽在零观察用途、零稀缺供给、零未定价效果且未被召唤路线引用时记为 `proven_no_contribution`（仍保留未评估卡与效果怪兽的失败关闭原则）；
-   - **不可召唤额外怪兽不充当路线素材**：`summon_route_evidence` 对原生召唤 stock 执行不动点可达性检查，不可被本牌组召唤的额外专属卡不能作为其他召唤路线的场上/墓地素材；`credit_route_materials` 对 `zone == "extra"` 仅在自身路线成立或受支持特召指向时记贡献，不再因列于他卡连接素材而免死；
+   - **不可召唤/死位额外怪兽不自救**：`summon_route_evidence` 对原生召唤 stock 执行不动点可达性检查，不可被本牌组召唤的额外专属卡不能作为其他召唤路线的场上/墓地素材；`credit_route_materials` 不再将“自身可出场（`route_targets`）”当作死位额外终端（全部已评用途 `missing`）的免死金牌，仅对实际服务于“非死位且纯额外递进路线”的可召唤额外踏板卡记 `material_route` 贡献；同时已证无贡献卡不再获得 `route:<kind>:<code>` 免费加分；
    - **稀缺供给可达性**：`_scarce_support_cards` 过滤 `category == "source"` 与自身引用，仅从 `contributes=True` 的受支持用途收集，并检查区域可达性（额外卡组专属卡不能满足 `hand`/`deck` 需求，无可达路径时不满足 `field`/`grave`/`banished` 需求）；
    - **类别查询自循环去重**：在多卡名牌组中，非随机、非阻抗、非 `this_card` 的类别检索/送墓/苏生若仅靠自身同名副本满足（且非 `exact_name`/`card_ids` 显式同名调用），不计正贡献；
    - **Side 严格化**：Side 额外卡组怪兽须由常驻 `Main + Extra` 满足真实不同副本素材及锁定内核 `summon_stock` 可召唤性；过滤非贡献操作与无需求纯被动占位效果；阻抗等级仅由实际适用（`applicable`）效果汇总，并尊重区域来源且禁止未显式自引的同名自满足。

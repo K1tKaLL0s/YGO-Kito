@@ -85,6 +85,38 @@ class RouteEvidenceTests(unittest.TestCase):
         self.assertEqual(ledger["main_no_contribution"], 0)
         self.assertEqual(ledger["main_contribution_interval"], [0, 1])
 
+    def test_dead_extra_terminal_not_rescued_by_own_route_while_stepping_stone_is(self):
+        ledger = {
+            "cards": {
+                "main:101": {"card_id": 101, "copies": 1, "status": "proven_no_contribution", "reasons": ["all_uses_missing"]},
+                "extra:901": {"card_id": 901, "copies": 1, "status": "proven_no_contribution", "reasons": ["all_uses_missing"]},
+                "extra:902": {"card_id": 902, "copies": 1, "status": "proven_no_contribution", "reasons": ["all_uses_missing"]},
+                "extra:903": {"card_id": 903, "copies": 1, "status": "proven_no_contribution", "reasons": ["all_uses_missing"]},
+                "extra:910": {"card_id": 910, "copies": 1, "status": "contributed", "reasons": ["supported_use"]},
+            },
+            "zones": {
+                "main": {"copies": 1, "proven_no_contribution": 1, "contributed": 0, "undetermined": 0},
+                "extra": {"copies": 4, "proven_no_contribution": 3, "contributed": 1, "undetermined": 0},
+            },
+            "main_no_contribution": 1,
+        }
+        routes = [
+            # 901 is a dead Link terminal (like solo I:P): own route must NOT grant self-immunity
+            {"status": "present", "kind": "link_summon", "card_id": 901, "materials": [101]},
+            # 902 is a dead Xyz stepping stone into contributing 910 (like Zeus overlay)
+            {"status": "present", "kind": "xyz_summon", "card_id": 902, "materials": [101]},
+            {"status": "present", "kind": "xyz_summon", "card_id": 910, "materials": [902]},
+            # 903 appears in a generic Main+Extra union route -> must NOT rescue dead Extra 903
+            {"status": "present", "kind": "link_summon", "card_id": 903, "materials": [101]},
+            {"status": "present", "kind": "fusion_summon", "card_id": 910, "materials": [101, 903]},
+        ]
+        credit_route_materials(ledger, routes)
+        self.assertEqual(ledger["cards"]["extra:901"]["status"], "proven_no_contribution")
+        self.assertEqual(ledger["cards"]["extra:902"]["status"], "contributed")
+        self.assertEqual(ledger["cards"]["extra:903"]["status"], "proven_no_contribution")
+        self.assertEqual(ledger["cards"]["main:101"]["status"], "contributed")
+        self.assertEqual(ledger["zones"]["extra"]["proven_no_contribution"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

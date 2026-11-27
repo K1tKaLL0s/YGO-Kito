@@ -415,6 +415,46 @@ class ConstructionSummonScoringTests(unittest.TestCase):
         # Must not crash on {'resource': 'lp'} cost; and should detect non-archetype SS restriction cleanly
         self.assertTrue(_restriction_match(lock_rule, detail, card_props))
 
+    def test_link_non_clean_opt_limit_keeps_disjoint_fallback_when_extra_material_conflicts(self):
+        rows = {
+            101: _monster_row(101, name="anytime-1"),
+            102: _monster_row(102, name="anytime-2"),
+            103: _monster_row(103, name="anytime-3"),
+            901: _monster_row(901, lv=0, ctype=0x4000021, name="extra-link2"),
+            902: _monster_row(902, lv=0, ctype=0x4000021, name="extra-link3"),
+        }
+        anytime_proc = [{"proc_index": 0, "range": 2, "holds_empty_board": True,
+                         "holds_with_opponent_monster": False, "holds_with_own_monster": True,
+                         "requires_empty_own_mzone": False}]
+        rules = {
+            101: _monster_rule(101, cannot_ns=True, inherent_ss_procs=anytime_proc),
+            102: _monster_rule(102, cannot_ns=True, inherent_ss_procs=anytime_proc),
+            103: _monster_rule(103, cannot_ns=True, inherent_ss_procs=anytime_proc),
+            901: {**_monster_rule(901, sec="extra", cannot_ns=True, lv=0), "link_rating": 2, "link_markers": 5, "downward_arrows": 2},
+            902: {**_monster_rule(902, sec="extra", cannot_ns=True, lv=0), "link_rating": 3, "link_markers": 5, "downward_arrows": 2},
+        }
+        # 901 requires [101, 102]. Option 0 for 902 uses [901, 101] (conflicting on slot 0 of 101),
+        # while Option 1 uses [901, 103] (disjoint). With opt_limit=2 for non-clean Link options, 902 enters!
+        stock = {
+            "monster_rules": rules,
+            "link": [
+                {"target": 901, "target_copy": 4, "proc_index": 0, "link_rating": 2, "link_markers": 5,
+                 "downward_arrows": 2, "materials": [{"card_id": 101, "section": "main"}, {"card_id": 102, "section": "main"}]},
+                {"target": 902, "target_copy": 5, "proc_index": 0, "link_rating": 3, "link_markers": 5,
+                 "downward_arrows": 2, "materials": [{"card_id": 901, "section": "extra"}, {"card_id": 101, "section": "main"}]},
+                {"target": 902, "target_copy": 5, "proc_index": 0, "link_rating": 3, "link_markers": 5,
+                 "downward_arrows": 2, "materials": [{"card_id": 901, "section": "extra"}, {"card_id": 103, "section": "main"}]},
+            ],
+        }
+        payoff = UseRequirement(
+            "use:link902",
+            InputGroup("all", (Need("l902:fe", Resource("field_entry", attributes=("card:902", "summon:special")), mode="presence"),)),
+            "link3 payoff",
+            required=True,
+        )
+        res = _eval_summon_dag([101, 102, 103], [901, 902], rows, stock, [payoff])
+        self.assertEqual(res["uses"]["use:link902"]["status"], "supported")
+
 
 if __name__ == "__main__":
     unittest.main()

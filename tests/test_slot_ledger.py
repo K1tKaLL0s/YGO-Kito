@@ -194,30 +194,43 @@ class SlotLedgerTests(unittest.TestCase):
         from ygo_kito.construction_layer_flow import summon_route_evidence
 
         # 1) Direct credit_route_materials check:
-        #    - extra:901 is unsummonable (no own route) yet appears in Link 903's material list -> MUST stay dead!
-        #    - extra:902 has its own present route -> credited!
-        #    - extra:904 has no stock route but IS in summonable_extra (supported extra SS effect) -> credited!
-        #    - main:101 appears in Link 903's material list -> credited!
-        inventory = {"main": [101], "extra": [901, 902, 903, 904], "side": []}
+        #    - extra:901 is unsummonable (no own route) yet appears in live 903's Extra-only route -> MUST stay dead!
+        #    - extra:902 has its own present route AND serves as Extra-only stepping stone for live 903 -> credited!
+        #    - extra:904 has no stock route but IS in summonable_extra AND serves in live 903's Extra-only route -> credited!
+        #    - extra:905 is summonable (link_summon) with all uses missing and NO downstream live Extra-only route -> MUST stay dead!
+        #    - extra:906 is summonable (xyz_summon) with all uses missing and only listed in generic Main+Extra route -> MUST stay dead!
+        #    - main:101 appears in live 903_main's materials -> credited!
+        #    - main:102 only appears in dead terminal 905's materials -> MUST stay dead!
+        inventory = {"main": [101, 102], "extra": [901, 902, 903, 904, 905, 906], "side": []}
         details = {
             "101:a": _use(101, "missing"),
+            "102:a": _use(102, "missing"),
             "901:a": _use(901, "missing"),
             "902:a": _use(902, "missing"),
-            "903:a": _use(903, "missing"),
+            "903:a": _use(903, "supported"),
             "904:a": _use(904, "missing"),
+            "905:a": _use(905, "missing"),
+            "906:a": _use(906, "missing"),
         }
         ledger = slot_ledger(_facts(details, inventory, summon_routes=[]), inventory)
         routes = [
             {"status": "present", "kind": "fusion_summon", "card_id": 902, "materials": [101]},
-            {"status": "present", "kind": "link_summon", "card_id": 903, "materials": [101, 901, 902]},
+            {"status": "present", "kind": "link_summon", "card_id": 903, "materials": [901, 902, 904]},
+            {"status": "present", "kind": "link_summon", "card_id": 903, "materials": [101, 906]},
+            {"status": "present", "kind": "link_summon", "card_id": 905, "materials": [102]},
+            {"status": "present", "kind": "xyz_summon", "card_id": 906, "materials": [101]},
         ]
         credited = credit_route_materials(ledger, routes, summonable_extra={904})
         self.assertEqual(credited["cards"]["extra:901"]["status"], "proven_no_contribution")
         self.assertEqual(credited["cards"]["extra:902"]["status"], "contributed")
         self.assertEqual(credited["cards"]["extra:903"]["status"], "contributed")
         self.assertEqual(credited["cards"]["extra:904"]["status"], "contributed")
+        self.assertEqual(credited["cards"]["extra:905"]["status"], "proven_no_contribution")
+        self.assertEqual(credited["cards"]["extra:906"]["status"], "proven_no_contribution")
         self.assertEqual(credited["cards"]["main:101"]["status"], "contributed")
-        self.assertEqual(credited["zones"]["extra"]["proven_no_contribution"], 1)
+        self.assertEqual(credited["cards"]["main:102"]["status"], "proven_no_contribution")
+        self.assertEqual(credited["zones"]["extra"]["proven_no_contribution"], 3)
+        self.assertEqual(credited["zones"]["main"]["proven_no_contribution"], 1)
 
         # 2) summon_route_evidence fixed-point reachability:
         #    - extra:901 has NO summon option of its own (unsummonable)

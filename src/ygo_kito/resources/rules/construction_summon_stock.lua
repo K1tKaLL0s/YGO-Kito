@@ -223,14 +223,14 @@ return function(helpers, stock_entries, fusion_reqs, ritual_reqs)
 		end
 	end
 
-	-- Deterministic order prioritizing Special-Summonable / Tuner / Extra / Pendulum monsters
+	-- Deterministic order prioritizing Main Special-Summonable / normal monsters before Extra monsters
 	local all_monster_codes = {}
-	for _, c in ipairs(extra_monster_codes) do all_monster_codes[#all_monster_codes + 1] = c end
 	for _, c in ipairs(main_monster_codes) do all_monster_codes[#all_monster_codes + 1] = c end
+	for _, c in ipairs(extra_monster_codes) do all_monster_codes[#all_monster_codes + 1] = c end
 	table.sort(all_monster_codes, function(a, b)
 		local ea, eb = by_code[a], by_code[b]
-		local ra = (ea.section == "extra" and 0 or (has_ss_proc[a] or 3))
-		local rb = (eb.section == "extra" and 0 or (has_ss_proc[b] or 3))
+		local ra = (ea.section == "main" and (has_ss_proc[a] or 3) or 4)
+		local rb = (eb.section == "main" and (has_ss_proc[b] or 3) or 4)
 		if ra ~= rb then return ra < rb end
 		return a < b
 	end)
@@ -422,13 +422,13 @@ return function(helpers, stock_entries, fusion_reqs, ritual_reqs)
 							end
 						end
 					end
-					-- Prefer level-matching first, then Extra/SS-capable before NS-only
+					-- Prefer level-matching first, then Main SS-capable / other Main before Extra
 					table.sort(eligible, function(a, b)
 						local la = (a.card:GetLevel() == target_rank) and 0 or 1
 						local lb = (b.card:GetLevel() == target_rank) and 0 or 1
 						if la ~= lb then return la < lb end
-						local ra = (a.section == "extra" and 0 or (has_ss_proc[a.code] or 3))
-						local rb = (b.section == "extra" and 0 or (has_ss_proc[b.code] or 3))
+						local ra = (a.section == "main" and (has_ss_proc[a.code] or 3) or 4)
+						local rb = (b.section == "main" and (has_ss_proc[b.code] or 3) or 4)
 						if ra ~= rb then return ra < rb end
 						return a.code < b.code
 					end)
@@ -536,12 +536,15 @@ return function(helpers, stock_entries, fusion_reqs, ritual_reqs)
 					-- Pre-index link_r by code
 					local mat_rating = {}
 					for _, it in ipairs(link_mats) do mat_rating[it.code] = it.link_r end
-					-- Test smaller material counts first (e.g. Link-2 + 1 before 1+1+1 for Link-3!)
+					-- Test smaller material counts first (e.g. Link-2 + 1 before 1+1+1 for Link-3),
+					-- while reserving budget for Main-only full-count combinations.
 					local accepted = 0
 					for mat_ct = 1, math.min(rating, 5) do
 						if accepted >= 64 then break end
+						local ct_accepted = 0
+						local per_ct_cap = (mat_ct < rating) and 32 or (64 - accepted)
 						enum_multisets(link_mats, mat_ct, mat_ct, 360, function(chosen)
-							if accepted >= 64 then return false end
+							if accepted >= 64 or ct_accepted >= per_ct_cap then return false end
 							-- Check if some assignment of 1 or link_r hits exact target rating
 							local sums = {[0] = true}
 							for _, ce in ipairs(chosen) do
@@ -559,6 +562,7 @@ return function(helpers, stock_entries, fusion_reqs, ritual_reqs)
 							helpers.place(target, 0, 0, LOCATION_EXTRA, 0, POS_FACEDOWN_DEFENSE, false, false)
 							if safe_call(eff.condition, eff.effect, target, g, nil, #chosen, #chosen) then
 								accepted = accepted + 1
+								ct_accepted = ct_accepted + 1
 								emit(string.format(
 									"link\t%d\t%d\t%d\t%d\t%d\t%d\t%s",
 									ex_entry.copy, eff.ordinal, rating, markers, down_arrows, linked_mask, join_copies(chosen)

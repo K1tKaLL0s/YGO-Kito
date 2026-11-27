@@ -1184,13 +1184,13 @@ def _wire_native_summon_dag_and_gates(available, records, extra_ids, dependencie
                     seen_opt_keys.add(opt_sig)
                     deduped_opts.append(opt)
             opt_limit = 1
-            if proc_kind == "xyz" and deduped_opts:
+            if deduped_opts:
                 best = deduped_opts[0]
                 bmats = best.get("materials", ())
-                if is_alt:
+                if proc_kind == "xyz" and is_alt:
                     b0 = bmats[0]["card_id"] if len(bmats) == 1 else None
                     opt_limit = 1 if (b0 is not None and max_xyz_attached.get(b0, 0) >= 2) else 2
-                else:
+                elif proc_kind in ("xyz", "link", "synchro", "contact_fusion"):
                     clean_std = (
                         all(m["card_id"] not in main_set or m["card_id"] in entry_set for m in bmats)
                         and _main_pool_conflict(bmats, non_ns_set, anytime_set) == 0
@@ -3652,7 +3652,12 @@ def normalize_function_uses(task, deck, catalog, *, policy, budget=None, context
     if work_state is not None:
         work_state.clear();work_state.update(work)
     if facts.get("summon_routes"):
-        from .construction_quality import FunctionalUse
+        from .construction_quality import FunctionalUse, slot_ledger
+        route_ledger = slot_ledger(
+            facts,
+            {"main": list(deck.main), "extra": list(deck.extra), "side": list(deck.side)},
+        )
+        route_cards = route_ledger.get("cards") or {}
         seen_routes = set()
         for route in facts["summon_routes"]:
             if route.get("status") != "present" or route.get("scope") != "resident":
@@ -3667,6 +3672,9 @@ def normalize_function_uses(task, deck, catalog, *, policy, budget=None, context
             if key in seen_routes:
                 continue
             zone = "extra" if code in extra_ids else "main"
+            ledger_entry = route_cards.get(f"{zone}:{code}")
+            if isinstance(ledger_entry, dict) and ledger_entry.get("status") == "proven_no_contribution":
+                continue
             source_ids = tuple(source for source, item in sources.items()
                                if item["card_id"] == code and item["zone"] == zone)
             if not source_ids:

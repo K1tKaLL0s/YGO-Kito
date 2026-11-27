@@ -1034,29 +1034,50 @@ def dead_penalty_value(config, ledger):
 
 
 def credit_route_materials(ledger, routes, *, summonable_extra=None):
-    """Credit cards that enable a present summon route (material role).
+    """Credit cards that serve as materials for a live present summon route.
 
     An Extra Deck card (``zone == "extra"``) cannot enter the field unless it
     has a present summon route of its own (or a supported special-summon effect
-    targeting it from the Extra Deck). An unsummonable Extra Deck card is
-    therefore never credited merely for appearing in another route's materials.
+    targeting it from the Extra Deck). However, having a summon route alone
+    never grants dead-slot immunity to a ``proven_no_contribution`` terminal:
+    an Extra card is only credited via ``material_route`` if it is reachable
+    and serves as an Extra-only stepping-stone material for another live route
+    (not a route targeting a ``proven_no_contribution`` card, and not a generic
+    Main+Extra union list).
     """
     if not routes or not isinstance(ledger, dict):
-        return ledger
-    route_targets, material_ids = set(), set()
-    for route in routes:
-        if not isinstance(route, dict) or route.get("status") != "present":
-            continue
-        material_ids.update(route.get("materials") or ())
-        if route.get("card_id"):
-            # A present route means the card itself can enter the field.
-            route_targets.add(route["card_id"])
-    extra_allowed = set(route_targets) | set(summonable_extra or ())
-    if not (route_targets or material_ids or extra_allowed):
         return ledger
     cards = ledger.get("cards")
     zones = ledger.get("zones")
     if not isinstance(cards, dict) or not isinstance(zones, dict):
+        return ledger
+    dead_extra_targets = {
+        entry.get("card_id")
+        for key, entry in cards.items()
+        if key.startswith("extra:")
+        and isinstance(entry, dict)
+        and entry.get("status") == "proven_no_contribution"
+    }
+    main_ids = {
+        entry.get("card_id")
+        for key, entry in cards.items()
+        if key.startswith("main:") and isinstance(entry, dict) and entry.get("card_id") is not None
+    }
+    present_targets, live_main_materials, live_extra_stepping_materials = set(), set(), set()
+    for route in routes:
+        if not isinstance(route, dict) or route.get("status") != "present":
+            continue
+        target = route.get("card_id")
+        if target:
+            present_targets.add(target)
+        if target in dead_extra_targets:
+            continue
+        mats = tuple(route.get("materials") or ())
+        live_main_materials.update(mats)
+        if mats and not (set(mats) & main_ids):
+            live_extra_stepping_materials.update(m for m in mats if m != target)
+    extra_allowed = present_targets | set(summonable_extra or ())
+    if not (live_main_materials or (extra_allowed & live_extra_stepping_materials)):
         return ledger
     for key, entry in cards.items():
         if not isinstance(entry, dict) or entry.get("status") != "proven_no_contribution":
@@ -1064,9 +1085,9 @@ def credit_route_materials(ledger, routes, *, summonable_extra=None):
         zone = key.split(":", 1)[0]
         cid = entry.get("card_id")
         if zone == "extra":
-            if cid not in extra_allowed:
+            if cid not in extra_allowed or cid not in live_extra_stepping_materials:
                 continue
-        elif cid not in route_targets and cid not in material_ids:
+        elif cid not in live_main_materials:
             continue
         copies = int(entry.get("copies") or 1)
         entry["status"] = "contributed"
