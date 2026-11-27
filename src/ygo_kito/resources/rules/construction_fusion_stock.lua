@@ -12,6 +12,8 @@ return function(target_check, effect, stock, recipient_indices, other_material_s
 		indices[entry[1]], locations[entry[1]] = entry[2], entry[3]
 	end
 
+	local extra_onboard_allowed = nil
+
 	local function matches(filter, player, own, opponent, excluded, ...)
 		if player ~= 0 or opponent ~= 0 then
 			external_query = true
@@ -20,12 +22,20 @@ return function(target_check, effect, stock, recipient_indices, other_material_s
 		local result = Group.CreateGroup()
 		for _, entry in ipairs(stock) do
 			local card, index, location = table.unpack(entry)
-			if own & location ~= 0 and card ~= excluded
+			local onboard_ok = true
+			if recipient_indices[index] and location ~= LOCATION_EXTRA and card ~= handler then
+				if extra_onboard_allowed == nil then
+					onboard_ok = false
+				elseif extra_onboard_allowed ~= true and not extra_onboard_allowed[index] then
+					onboard_ok = false
+				end
+			end
+			if onboard_ok and own & location ~= 0 and card ~= excluded
 				and not (type(excluded) == 'userdata' and getmetatable(excluded) == Group and excluded:IsContains(card)) then
 				if location == LOCATION_EXTRA then material_choices[card] = nil end
 				if not filter or filter(card, ...) then
 					result:AddCard(card)
-					if material_choices[card] then options[index] = material_choices[card] end
+					if material_choices[card] and not options[index] then options[index] = material_choices[card] end
 				end
 			end
 		end
@@ -100,7 +110,7 @@ return function(target_check, effect, stock, recipient_indices, other_material_s
 			local group = Group.CreateGroup()
 			for _, member in pairs(by_copy) do group:AddCard(member) end
 			if #group > 0 and (not required or group:IsContains(required)) and fusion_check(card, group, required, ...) then
-				for copy = 1, #stock do
+				for copy = #stock, 1, -1 do
 					local member = by_copy[copy]
 					if member and member ~= required then
 						group:RemoveCard(member)
@@ -134,8 +144,36 @@ return function(target_check, effect, stock, recipient_indices, other_material_s
 		return found
 	end
 
+	local function has_unsolved_recipient()
+		for idx in pairs(recipient_indices) do
+			if not options[idx] then return true end
+		end
+		return false
+	end
+
+	-- Pass 1: Main Deck + LOCATION_EXTRA only (never steal Extra monsters when Main suffices).
 	local ready = target_check(effect, 0, Group.FromCards(handler), 0, 0, nil, REASON_EFFECT, 0, 0)
-	if ready and not external_query and next(options) then return 'inventory_present', options end
-	if ready or incomplete or external_query or not checked or next(options) then return 'unknown', {} end
+	local pass1_external, pass1_incomplete, pass1_checked = external_query, incomplete, checked
+	local stage1_targets = {}
+	for idx in pairs(options) do stage1_targets[idx] = true end
+
+	-- Pass 2a: Two-stage Fusion using Stage-1 reachable Extra monsters on Field/GY.
+	if not pass1_external and next(stage1_targets) ~= nil and has_unsolved_recipient() then
+		extra_onboard_allowed = stage1_targets
+		material_choices = {}
+		local r2a = target_check(effect, 0, Group.FromCards(handler), 0, 0, nil, REASON_EFFECT, 0, 0)
+		ready = ready or r2a
+	end
+
+	-- Pass 2b: Fallback for targets requiring other Extra monsters (gated by downstream DAG).
+	if not pass1_external and has_unsolved_recipient() then
+		extra_onboard_allowed = true
+		material_choices = {}
+		local r2b = target_check(effect, 0, Group.FromCards(handler), 0, 0, nil, REASON_EFFECT, 0, 0)
+		ready = ready or r2b
+	end
+
+	if ready and not pass1_external and next(options) then return 'inventory_present', options end
+	if ready or pass1_incomplete or incomplete or pass1_external or external_query or not (pass1_checked or checked) or next(options) then return 'unknown', {} end
 	return 'missing', {}
 end

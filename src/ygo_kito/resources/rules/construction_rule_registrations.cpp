@@ -147,6 +147,8 @@ static void fusion_stock(intptr_t handle, const char* shim, const std::vector<ui
                 stock_entry(lua, engine->new_card(stock[i - 1]), ++entry, i, zone);
         } else {
             stock_entry(lua, engine->new_card(stock[i - 1]), ++entry, i, LOCATION_EXTRA);
+            for (const int zone : {LOCATION_MZONE, LOCATION_GRAVE})
+                stock_entry(lua, engine->new_card(stock[i - 1]), ++entry, i, zone);
         }
     }
     lua_newtable(lua);
@@ -155,7 +157,7 @@ static void fusion_stock(intptr_t handle, const char* shim, const std::vector<ui
         lua_rawseti(lua, -2, i);
     }
     lua_pushboolean(lua, alternate);
-    lua_sethook(lua, stock_budget, LUA_MASKCOUNT, 1500000);
+    lua_sethook(lua, stock_budget, LUA_MASKCOUNT, 4500000);
     const auto result = lua_pcall(lua, 5, 2, 0);
     lua_sethook(lua, nullptr, 0, 0);
     if (result != LUA_OK || !diagnostics.empty()) {

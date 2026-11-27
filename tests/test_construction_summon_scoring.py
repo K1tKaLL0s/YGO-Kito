@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 
 from ygo_kito.build_contracts import DeckParts
-from ygo_kito.construction_layer_flow import _restriction_match, _wire_native_summon_dag_and_gates
+from ygo_kito.construction_layer_flow import _restriction_match, _summon_recipe_assignment, _wire_native_summon_dag_and_gates
 from ygo_kito.construction_relations import (
     InputGroup,
     Need,
@@ -75,7 +75,8 @@ def _monster_rule(cid, sec="main", *, cannot_ns=False, lv=4, rank=0, inherent_ss
     }
 
 
-def _eval_summon_dag(main, extra, rows, stock, payoff_uses, *, extra_facts=(), ritual_proofs=None, op_facts=None):
+def _eval_summon_dag(main, extra, rows, stock, payoff_uses, *, extra_facts=(), ritual_proofs=None,
+                     fusion_proofs=None, op_facts=None, extra_pools=None):
     available = DeckParts(main=tuple(main), extra=tuple(extra), side=())
     dependencies = SimpleNamespace(
         native_summon_stock={(tuple(available.main), tuple(available.extra)): stock},
@@ -83,17 +84,17 @@ def _eval_summon_dag(main, extra, rows, stock, payoff_uses, *, extra_facts=(), r
     )
     records = {c: [] for c in set(main) | set(extra)}
     rel_facts = list(extra_facts)
-    rel_pools = {}
+    rel_pools = dict(extra_pools or {})
     rel_uses = list(payoff_uses)
     operation_facts = dict(op_facts or {})
     static_facts_meta = []
     effect_ready_facts = {}
-    fusion_proofs = {}
+    f_proofs = dict(fusion_proofs or {})
     r_proofs = dict(ritual_proofs or {})
     _wire_native_summon_dag_and_gates(
         available, records, set(extra), dependencies, {},
         rel_facts, rel_pools, rel_uses, operation_facts,
-        static_facts_meta, effect_ready_facts, fusion_proofs, r_proofs,
+        static_facts_meta, effect_ready_facts, f_proofs, r_proofs,
     )
     ctx = RelationContext(tuple(rel_uses), tuple(rel_facts), tuple(rel_pools.values()))
     index = relation_index(None, ctx)
@@ -454,6 +455,81 @@ class ConstructionSummonScoringTests(unittest.TestCase):
         )
         res = _eval_summon_dag([101, 102, 103], [901, 902], rows, stock, [payoff])
         self.assertEqual(res["uses"]["use:link902"]["status"], "supported")
+
+    def test_two_stage_fusion_requires_material_field_entry_and_allows_stage1_to_stage2_regardless_of_level(self):
+        # Positive case: Stage-1 Fusion 905 (Lv8, Main [101, 102]) -> Stage-2 Fusion 902
+        # (Lv8, lower card_id than 905!) using 905 from LOCATION_GRAVE (0x10) + Main 103 -> supported.
+        # Counterexample: Stage-2 Fusion 903 using unsummonable Extra 904 from LOCATION_GRAVE (0x10) -> missing.
+        rows = {
+            100: {"id": 100, "alias": 0, "ot": 1, "type": 0x2, "level": 0, "name": "poly", "desc": ""},
+            101: _monster_row(101, lv=4, name="mat-1"),
+            102: _monster_row(102, lv=4, name="mat-2"),
+            103: _monster_row(103, lv=4, name="mat-3"),
+            902: _monster_row(902, lv=8, ctype=0x41, name="stage2-fusion"),
+            903: _monster_row(903, lv=8, ctype=0x41, name="unsummonable-target"),
+            904: _monster_row(904, lv=5, ctype=0x41, name="unsummonable-extra"),
+            905: _monster_row(905, lv=8, ctype=0x41, name="stage1-fusion"),
+        }
+        rules = {
+            101: _monster_rule(101),
+            102: _monster_rule(102),
+            103: _monster_rule(103),
+            902: _monster_rule(902, sec="extra", cannot_ns=True, lv=8),
+            903: _monster_rule(903, sec="extra", cannot_ns=True, lv=8),
+            904: _monster_rule(904, sec="extra", cannot_ns=True, lv=5),
+            905: _monster_rule(905, sec="extra", cannot_ns=True, lv=8),
+        }
+
+        def run_case(extra_ids, options, target_id):
+            facts = [RelationFact("op:fus", "op:fus", Resource("functional_operation", attributes=("op:fus",)),
+                                  "spell", 100, "main")]
+            pools = {}
+            ready_res = Resource("effect_ready", attributes=("op:fus",))
+            facts.append(RelationFact("op:fus:ready", "op:fus:ready", ready_res, "spell", 100, "main"))
+            check = {"status": "inventory_present", "options": options}
+            _summon_recipe_assignment(
+                facts[0], check, facts, pools,
+                kind="fusion", ready_resource=ready_res, dag_available=True, rows=rows,
+            )
+            payoff = UseRequirement(
+                f"use:fus:{target_id}",
+                InputGroup("all", (Need("f:fe", Resource("field_entry", attributes=(f"card:{target_id}", "summon:fusion")), mode="presence"),)),
+                "fusion payoff",
+                required=True,
+            )
+            return _eval_summon_dag(
+                [100, 101, 102, 103], extra_ids, rows, {"monster_rules": rules}, [payoff],
+                extra_facts=facts, extra_pools=pools, op_facts={(100, 0, 0): "op:fus"},
+                fusion_proofs={(100, 0, 0): check},
+            )
+
+        res_ok = run_case(
+            [905, 902],
+            [
+                {"target": 905, "target_copy": 5, "materials": [
+                    {"section": "main", "card_id": 101, "location": 0x02},
+                    {"section": "main", "card_id": 102, "location": 0x02},
+                ]},
+                {"target": 902, "target_copy": 6, "materials": [
+                    {"section": "extra", "card_id": 905, "location": 0x10},
+                    {"section": "main", "card_id": 103, "location": 0x02},
+                ]},
+            ],
+            902,
+        )
+        self.assertEqual(res_ok["uses"]["use:fus:902"]["status"], "supported")
+
+        res_bad = run_case(
+            [904, 903],
+            [
+                {"target": 903, "target_copy": 6, "materials": [
+                    {"section": "extra", "card_id": 904, "location": 0x10},
+                    {"section": "main", "card_id": 103, "location": 0x02},
+                ]},
+            ],
+            903,
+        )
+        self.assertEqual(res_bad["uses"]["use:fus:903"]["status"], "missing")
 
 
 if __name__ == "__main__":

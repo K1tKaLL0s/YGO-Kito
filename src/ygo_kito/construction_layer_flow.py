@@ -421,15 +421,33 @@ def _summon_recipe_assignment(fact, check, facts, pools, *, kind="fusion", lp_al
     """Supply native Fusion or Ritual recipe alternatives to the shared allocator."""
     resource = Resource(f"{kind}_assignment", attributes=(fact.fact_id,))
     target_section = "extra" if kind == "fusion" else "main"
+    all_targets = {opt["target"] for opt in check.get("options", ())}
+    stage1_targets = {
+        opt["target"]
+        for opt in check.get("options", ())
+        if not any(m.get("section") == "extra" and m.get("location") != 0x40 for m in opt.get("materials", ()))
+    }
     grouped = defaultdict(list)
     for opt in check.get("options", ()):
         target = opt["target"]
         t_lv = ((rows or {}).get(target, {}).get("level", 0) & 255) if rows else 0
-        if dag_available and rows and any(
-            m.get("section") == "extra" and ((rows.get(m["card_id"], {}).get("level", 0) & 255), m["card_id"]) >= (t_lv, target)
-            for m in opt.get("materials", ())
-        ):
-            continue
+        onboard_extra_mats = [
+            m for m in opt.get("materials", ())
+            if m.get("section") == "extra" and m.get("location") != 0x40
+        ]
+        if dag_available and onboard_extra_mats:
+            if target in stage1_targets:
+                continue
+            if rows and any(
+                m["card_id"] == target
+                or (
+                    m["card_id"] in all_targets
+                    and m["card_id"] not in stage1_targets
+                    and ((rows.get(m["card_id"], {}).get("level", 0) & 255), m["card_id"]) >= (t_lv, target)
+                )
+                for m in onboard_extra_mats
+            ):
+                continue
         grouped[target].append(opt)
     assigned = set()
     ordered_targets = sorted(
@@ -484,7 +502,7 @@ def _summon_recipe_assignment(fact, check, facts, pools, *, kind="fusion", lp_al
             fmat_slots = Counter()
             for m_idx, mat in enumerate(option.get("materials", ())):
                 m_id = mat["card_id"]
-                if dag_available and mat.get("section") == "extra" and mat.get("location") == 0x04:
+                if dag_available and mat.get("section") == "extra" and mat.get("location") in (0x04, 0x10):
                     slot = fmat_slots[m_id]
                     fmat_slots[m_id] += 1
                     mpool = f"native-dag:material:{m_id}:{slot}"

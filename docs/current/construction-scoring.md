@@ -182,6 +182,7 @@ Side 中的未决不影响死位计数；Side 分与死位惩罚分别计算后�
 
 - 线路成立时，仅对其自身功能并非已证无贡献的卡生成 `route:<kind>:<code>` 功能用途并计入 P/V1；自身全部已评效果已确认 `missing` 或已评估无效果通常怪兽（`proven_no_contribution`）的终端既不获得 `route:*` 免费正分，也不会凭自身可召唤路线豁免死位惩罚；
 - 原生召唤 stock 枚举（`construction_summon_stock.lua`）与 DAG 入场分组（`wire_extra_proc_group`）优先保留 Main 怪兽素材组合（并为非纯净/攀升 Link 保留双备选分支），防止额外卡组组合挤占 64 项上限或单一共享格子造成通用连接怪兽入场假死；`credit_route_materials` 仅对实际服务于“非死位”且“纯额外递进路线”的可召唤额外踏板卡（如先出超量再叠放《天霆号 阿宙斯》）及有效路线的主卡素材赋予 `material_route` 贡献；
+- 二段融合支持（`construction_fusion_stock.lua` / `_summon_recipe_assignment`）：原生融合探针暴露额外怪兽的场上与墓地副本，并按 Pass 1（纯 Main + `LOCATION_EXTRA`）、Pass 2a（一阶段已成立的额外融合怪兽）与 Pass 2b（其余额外怪兽兜底）分阶段探测；路线可达性（`summon_route_evidence` 不动点）与 DAG 入场（对 `0x04`/`0x10` 来源的额外融合素材要求 `field_entry`）确保未获可召唤路径的额外怪兽不能充当二段融合踏板；
 - 上级召唤只为通常召唤可能的 Main 怪兽生成（仪式、融合、同调、超量、连接怪兽排除，灵摆怪兽保留，并尊重“不能通常召唤”的限制）；其证据用于死位与素材贡献，不单独以 `normal_summon` 功能族进入 P/V1，避免重上级召唤牌组的搜索膨胀；祭品为通用代价，不作为具体素材贡献；
 - 路线证据只来自原生 stock 与 Lua，不使用卡文文本、卡名或主题分支；证据不足时保持未决，不伪造成立。
 
