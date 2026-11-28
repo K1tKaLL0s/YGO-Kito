@@ -56,7 +56,7 @@ class CourseMechanismInputTests(unittest.TestCase):
             f.save=lambda:None;f._capture_window=lambda fid:{'synthetic':'no filesystem'}
             def host_call(host,method,payload):
                 if method=='handoff.submit':return {'candidate_id':payload['candidate_id']}
-                if method=='route':return {'context':context()}
+                if method=='route.context':return {'context':context()}
                 if method=='forecast.register':return {'forecast_id':payload['forecast_id']}
                 raise AssertionError(method)
             with patch('local_course_forecast.call',side_effect=host_call):

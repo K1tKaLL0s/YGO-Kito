@@ -42,11 +42,20 @@ def publish_course_status(status,stage,course,**details):
 
 
 def execute_cycle(course, forecasts, construction, base, target, stop, status, max_units, *, unit_boundary=None):
-    """Execute the learned allocation only between saved construction and training boundaries."""
-    from ygo_kito.training_admission import TrainingAdmissionDeferred
+    """Execute the saved allocation and record its actual usage at the course boundary."""
     planned_at,accounted=time.monotonic(),course.active_seconds
     plan = forecasts.decide(max_units)
     course.active_seconds+=max(0.,time.monotonic()-planned_at-(course.active_seconds-accounted))
+    started = time.monotonic()
+    result = _execute_planned_cycle(course, forecasts, construction, base, target, stop, status, plan, unit_boundary)
+    if "cycle_decision_seq" in plan:
+        forecasts.finish_cycle(plan, result, elapsed_seconds=time.monotonic() - started)
+    return result
+
+
+def _execute_planned_cycle(course, forecasts, construction, base, target, stop, status, plan, unit_boundary):
+    from ygo_kito.training_admission import TrainingAdmissionDeferred
+
     action, allocated = plan['action'], plan['budget_units']
     publish_course_status(status,'complete_cycle_planned',course,action=action,allocated_units=allocated)
     if action == 'stop':
@@ -95,7 +104,10 @@ def execute_cycle(course, forecasts, construction, base, target, stop, status, m
                 action=action,executed_units=executed,allocated_units=allocated)
             forecasts.train_closed_outcomes()
         elif action == 'evaluate_duel':
-            try: actual=forecasts.evaluate(1,budget=budget)
+            evaluation_options = {"budget": budget}
+            if "cycle_decision_seq" in plan:
+                evaluation_options["decision_seq"] = plan["cycle_decision_seq"]
+            try: actual=forecasts.evaluate(1, **evaluation_options)
             except TrainingAdmissionDeferred as error:
                 if not any((course.root/name).exists() for name in ('in-flight.json','feedback-in-flight.json')):
                     course.desired='paused';course.save()

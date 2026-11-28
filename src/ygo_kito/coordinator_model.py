@@ -23,6 +23,7 @@ from .effect_records import SUMMARY_WIDTH, SUMMARY_VERSION
 FEATURE_VERSION = "coordinator-public-scope-context-v2"
 MECHANISM_FEATURE_VERSION = "coordinator-public-mechanism-context-v3"
 SCOPE_WIDTH = 64
+SCOPE_IDENTITY_WIDTH = 8 + 4 + 4 + 8 + 4
 MECHANISM_SCOPE_WIDTH = 2 * SUMMARY_WIDTH
 
 
@@ -285,18 +286,6 @@ class CoordinatorTrainer:
                 "before_sha256": before_hash, "after_sha256": parameter_digest(self.model),
                 "supervision_source": examples["source"], "supervision_sha256": examples["sha256"],
                 "supervision_evidence_verified": False, "real_win_rate_supervision": False, "calibration": "pending"}
-
-    @staticmethod
-    def parse_construction_request(text, *, expected_period=None):
-        from .course_construction_request import parse_construction_request
-
-        return parse_construction_request(text, expected_period=expected_period)
-
-    @staticmethod
-    def interpret_construction_request(text, *, latest_environment=None, card_aliases=None):
-        from .construction_request_intent import interpret_construction_request
-
-        return interpret_construction_request(text, latest_environment=latest_environment, card_aliases=card_aliases)
 
     def advice(self, context):
         self.model.eval()

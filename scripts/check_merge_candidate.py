@@ -23,6 +23,7 @@ sys.path.insert(0,str(ROOT))
 MODULES=(
     "tests.test_intent_model","tests.test_construction_model","tests.test_construction_binding",
     "tests.test_construction_logic","tests.test_construction_cli","tests.test_build_intent",
+    "tests.test_construction_request_intent",
     "tests.test_build_contracts","tests.test_build_semantics","tests.test_catalog_discovery",
     "tests.test_combined_goals","tests.test_cli","tests.test_agent_contract",
     "tests.test_model_group_invariants","tests.test_training_checkpoint_contract",
@@ -52,6 +53,9 @@ MODULES=(
     "tests.test_basic_cb_duel_integration", "tests.test_cross_window_adapters",
     "tests.test_duel_runtime_interfaces",
     "tests.test_coordinator_joint", "tests.test_coordinator_shared_adapters.ScopedLoraTests",
+    "tests.test_coordinator_control.ScopedNetworkTests.test_fitted_ranker_drives_the_course_and_reloads_bound_execution_receipts",
+    "tests.test_coordinator_control.LedgerFixture.test_context_probe_is_read_only_and_mandatory_rebuild_bypasses_scoring",
+    "tests.test_coordinator_control.LedgerFixture.test_pending_job_can_be_rebound_before_lease_and_only_new_cycle_collects_it",
     "tests.test_design_supervisor", "tests.test_live_supervisor_guard",
     "tests.test_basic_cb_probe_budget",
     "tests.test_cb_chain_regressions",

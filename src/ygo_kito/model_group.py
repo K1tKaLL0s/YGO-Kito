@@ -23,7 +23,7 @@ from .construction_fill import construct_task
 from .build_pipeline import BuildAssets
 from .build_training import (BuildTrainer, BuildTrainingConfig, binding_for, engineering_dataset,
                              load_checkpoint as load_build, save_checkpoint as save_build)
-from .coord_contracts import FeedbackPolicy
+from .coord_contracts import CYCLE_ROUTES, CYCLE_UNITS, FeedbackPolicy
 from .coordinator import Coordinator
 from .coordinator_model import CoordinatorTrainer, engineering_examples
 from .cpu_training import (CpuTrainer, CpuTrainingConfig, cpu_name, load_checkpoint as load_duel,
@@ -50,22 +50,54 @@ def call(host, method, params=None, ident="pipeline-request"):
     return result["result"]
 
 
-def route_with_model(host, model, candidate_id, forecast_id, remaining, *, features=None, allowed_routes=None, max_units=None):
-    # Get the authoritative context, then log the actual model's advisory output.
-    rule = call(host, "route", {"candidate_id": candidate_id, "forecast_id": forecast_id,
-                              "remaining_tasks": remaining, "advisory": None})
+def route_with_model(host, model, candidate_id, forecast_id, remaining, *,
+                     features=None, allowed_routes=None, max_units=None, task_ranker=None):
+    scope = {"candidate_id": candidate_id, "forecast_id": forecast_id, "remaining_tasks": remaining}
     if features is None:
-        advice = model.advice(rule["context"])
-        extra = {}
-        keys = ("route", "model_sha256", "calibration")
-    else:
-        allowed_routes = list(allowed_routes or ("build_goal", "build_optimizer", "evaluate_duel", "train_duel", "stop"))
-        cap = remaining if max_units is None else min(remaining, max_units)
-        advice = model.control(rule["context"], features, allowed_routes=allowed_routes, max_units=cap)
-        extra = {"allowed_routes": allowed_routes, "max_units": cap}
+        context = call(host, "route.context", scope)["context"]
+        advice = model.advice(context)
+        result = call(host, "route", dict(scope, advisory={k: advice[k] for k in ("route", "model_sha256", "calibration")}))
+        return result, advice
+
+    from .coordinator_task_ranker import FEATURE_VERSION, cycle_candidates
+
+    if task_ranker is not None and task_ranker.source != host.source:
+        raise ContractError("task ranker evidence source differs from the ledger")
+    advice = None
+
+    def select(context, allowed, cap, limits):
+        nonlocal advice
+        # An ordinary construction cycle is shared by both legacy route labels.
+        if "build_optimizer" in limits:
+            limits = {route: limit for route, limit in limits.items() if route != "build_goal"}
+        candidates = cycle_candidates(limits)
+        if task_ranker is not None and candidates:
+            scores = task_ranker.score(context, features, candidates)
+            # Candidate generation orders equal budgets consistently. Preserve this order on ties.
+            selected = candidates[max(range(len(candidates)), key=scores.__getitem__)]
+            advice = {"route": selected["route"], "budget_units": selected["units"],
+                      "model_sha256": parameter_digest(task_ranker.model), "features_sha256": digest(features),
+                      "calibration": "pending", "mode": "learned_task_ranking"}
+        else:
+            advice = model.control(context, features, allowed_routes=allowed, max_units=cap)
+            route = advice["route"]
+            if route == "build_goal" and "build_optimizer" in limits:
+                route = "build_optimizer"
+            if route in limits:
+                incumbent = {"route": route, "units": min(limits[route], advice["budget_units"]),
+                             "unit": CYCLE_UNITS[route]}
+                if incumbent not in candidates:
+                    candidates.append(incumbent)
+            scores = [None] * len(candidates)
         keys = ("route", "model_sha256", "calibration", "mode", "budget_units", "features_sha256")
-    result = call(host, "route", {"candidate_id": candidate_id, "forecast_id": forecast_id, "remaining_tasks": remaining,
-                                "advisory": {k: advice[k] for k in keys}, **extra})
+        return {k: advice[k] for k in keys}, {
+            "feature_version": FEATURE_VERSION, "scope_features": features,
+            "allowed_routes": list(allowed), "max_units": cap, "limits": limits,
+            "candidates": [dict(task, score=score) for task, score in zip(candidates, scores, strict=True)]}
+
+    allowed = list(CYCLE_ROUTES if allowed_routes is None else allowed_routes)
+    cap = remaining if max_units is None else min(remaining, max_units)
+    result = host.plan_cycle(dict(scope, advisory=None, allowed_routes=allowed, max_units=cap), select)
     return result, advice
 
 

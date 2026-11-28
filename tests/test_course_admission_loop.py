@@ -30,6 +30,7 @@ class AdmissionLoopContracts(unittest.TestCase):
     def controller(self,*,signals=None,due=False,review=False,mandatory=False):
         controller=object.__new__(CourseForecast)
         controller.policy=FeedbackPolicy.twenty_fifty();controller.comparison_policy=Mock()
+        controller.task_ranker=None
         controller.host=object()  # route_with_model is replaced by an explicit caller-contract fixture.
         controller.course=SimpleNamespace(models=SimpleNamespace(coordinator=object()))
         controller.value={'decisions':[],'active_candidate':'candidate','active_forecast':'forecast'}

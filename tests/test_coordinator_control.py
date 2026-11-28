@@ -29,12 +29,13 @@ from ygo_kito.build_model import BuildEncoder, BuildModelConfig
 from ygo_kito.coord_contracts import FeedbackPolicy, ROUTES
 from ygo_kito.coordinator import Coordinator
 from ygo_kito.coordinator_model import CoordinatorTrainer, CoordinatorModelConfig, public_scope_features, engineering_examples
+from ygo_kito.coordinator_task_ranker import CoordinatorTaskRanker, cycle_candidates
 from ygo_kito.model_group import call, route_with_model
 from ygo_kito.validation import ContractError, canonical_json
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from local_course_forecast import CourseForecast, canonical_deck
+from local_course_forecast import CourseForecast, _monitor_opponent_seed, canonical_deck
 from local_foundation_course import execute_cycle
 from local_foundation_course import CycleBudget, CycleBudgetExhausted
 
@@ -143,6 +144,55 @@ class LedgerFixture(unittest.TestCase):
         with self.assertRaises(ContractError):
             call(self.host, "job.schedule", {"job_id": "bypass", "forecast_id": "forecast", "seed": 1, "purpose": "evaluation"})
 
+    def test_context_probe_is_read_only_and_mandatory_rebuild_bypasses_scoring(self):
+        monitor = Coordinator(self.host.path, self.host.policy, source=self.host.source)
+        before = monitor.state_digest()
+        request = {"candidate_id": "candidate", "forecast_id": "forecast", "remaining_tasks": 3}
+        self.assertFalse(call(monitor, "route.context", request)["context"]["rebuild_required"])
+        self.assertEqual(monitor.state_digest(), before)
+        baseline, _ = route_with_model(self.host, CoordinatorTrainer(), "candidate", "forecast", 3, features=[.0] * 64)
+        self.assertNotIn("build_goal", baseline["cycle"]["limits"])
+        self.assertIn("build_optimizer", baseline["cycle"]["limits"])
+
+        self.results("forecast", 125)
+        ranker = CoordinatorTaskRanker(self.host.source)
+        with patch.object(ranker, "score", side_effect=AssertionError("mandatory work reached the ranker")):
+            plan, _ = route_with_model(self.host, CoordinatorTrainer(), "candidate", "forecast", 3,
+                features=[.0] * 64, allowed_routes=["build_goal", "stop"], task_ranker=ranker)
+        self.assertEqual((plan["action"], plan["mode"]), ("build_goal", "rule_authoritative"))
+        self.assertEqual(plan["cycle"]["candidates"], [])
+        self.assertEqual(plan["cycle"]["selected"]["unit"], "construction_cycle")
+
+    def test_pending_job_can_be_rebound_before_lease_and_only_new_cycle_collects_it(self):
+        model = CoordinatorTrainer()
+        options = {"features": [.0] * 64, "allowed_routes": ["evaluate_duel"]}
+        first, _ = route_with_model(self.host, model, "candidate", "forecast", 1, **options)
+        second, _ = route_with_model(self.host, model, "candidate", "forecast", 1, **options)
+        job = {"job_id": "recoverable-job", "forecast_id": "forecast", "seed": 9, "purpose": "evaluation"}
+        call(self.host, "job.schedule", dict(job, cycle_decision_seq=first["cycle_decision_seq"]))
+        seq = second["cycle_decision_seq"]
+        rebound = call(self.host, "job.schedule", dict(job, cycle_decision_seq=seq))
+        self.assertEqual(rebound["cycle_decision_seq"], seq)
+
+        worker = Coordinator(self.host.path, self.host.policy, role="duel_worker", source=self.host.source)
+        claimed = call(worker, "job.claim", {"job_id": job["job_id"], "worker_id": "fixture"})
+        legacy_job = {key: value for key, value in claimed.items() if key != "cycle_decision_seq"}
+        self.assertEqual(_monitor_opponent_seed(claimed), int(digest(legacy_job)[:16], 16) % (2**63 - 1))
+        with self.assertRaises(ContractError):
+            call(self.host, "job.schedule", dict(job, cycle_decision_seq=first["cycle_decision_seq"]))
+        receipt = {"executed_units": 1, "elapsed_seconds": 2., "paused": False}
+        with self.assertRaises(ContractError):
+            self.host.finish_cycle(seq, **receipt)
+        result = {"result_id": "fixture-result", "job_id": job["job_id"], "worker_id": "fixture",
+                  "forecast_id": "forecast", "candidate_id": "candidate", "scope_sha256": claimed["scope_sha256"],
+                  "source": self.host.source, "unit": "BO1", "outcome": "loss",
+                  "audit_sha256": digest(job), "diagnosis": "none"}
+        call(worker, "results.append", {"results": [result]})
+        self.assertEqual(call(self.host, "job.read", {"job_id": job["job_id"], "with_result": True})["result"], result)
+        self.assertEqual(self.host.finish_cycle(seq, **receipt)["evaluation_result_ids"], [result["result_id"]])
+        with self.assertRaises(ContractError):
+            self.host.finish_cycle(first["cycle_decision_seq"], **receipt)
+
     def test_scope_counts_are_independent_and_prediction_immutable(self):
         self.results("forecast", 3)
         for key, frozen in (("actor", scope("4")), ("opponent", scope(opponent=changed_deck(DECK))), ("unit", scope(unit="BO3"))):
@@ -209,6 +259,98 @@ class LedgerFixture(unittest.TestCase):
 
 
 class ScopedNetworkTests(unittest.TestCase):
+    def test_fitted_ranker_drives_the_course_and_reloads_bound_execution_receipts(self):
+        with tempfile.TemporaryDirectory(dir=ROOT.parent) as temp:
+            root = Path(temp)
+            policy = FeedbackPolicy.responsive_twenty_fifty()
+            source = "synthetic_contract_test"
+            host = Coordinator(root / "ledger.sqlite3", policy, role="coordinator", source=source, create=True)
+            model = CoordinatorTrainer()
+            course = SimpleNamespace(deck=DECK, _task=lambda: TASK, assets=None, records=[],
+                stage=lambda: "bots-bo1", active_seconds=0., config={"wall_seconds": 100.}, desired="ready",
+                models=SimpleNamespace(builder=builder(), coordinator=model,
+                    duel=SimpleNamespace(config=SimpleNamespace(episode_seconds=.01)),
+                    versions=lambda: {"duel": "3" * 64, "build_goal": "1" * 64, "build_optimizer": "2" * 64}))
+
+            class FixtureController(CourseForecast):
+                def _scope(self):
+                    return scope(), {"fixture-opponent": DECK}
+
+                def training_admission(self, purpose):
+                    return {"status": "admitted", "signals": {}}
+
+                def monitoring_due(self):
+                    return True
+
+            def monitor_job(job):
+                return {"outcome": "loss", "audit_sha256": digest(job), "diagnosis": "none",
+                        "core_terminal_received": True}
+
+            def open_controller(ledger):
+                return FixtureController(course, root, host=ledger, comparison_policy=lambda *_: None,
+                    evaluation_runner=monitor_job, snapshot_factory=lambda *_: course.models)
+
+            controller = open_controller(host)
+            features = controller.before()
+            request = {"candidate_id": controller.value["active_candidate"], "forecast_id": controller.value["active_forecast"],
+                       "remaining_tasks": 3}
+            state = call(host, "route.context", request)["context"]
+            proposals = cycle_candidates({"evaluate_duel": 3})
+            pair = {"context": state, "scope_features": features, "preferred": proposals[-1], "other": proposals[0],
+                    "evidence": {"comparison_id": "fixture-comparison", "preferred_result_id": "fixture-three",
+                                 "other_result_id": "fixture-one", "budget_seconds": 20.,
+                                 "preferred_seconds": 12., "other_seconds": 7.}}
+            dataset = {"schema_version": 1, "source": source, "pairs": [pair]}
+            with self.assertRaises(ContractError):
+                CoordinatorTaskRanker.fit(dict(dataset, pairs=[dict(pair, evidence=dict(
+                    pair["evidence"], other_result_id="fixture-three"))]))
+            ranker = CoordinatorTaskRanker.fit(dataset, steps=40)
+            scores = ranker.score(state, features, proposals)
+            self.assertGreater(scores[-1], scores[0])
+            self.assertEqual(max(range(len(scores)), key=scores.__getitem__), 2)
+            with self.assertRaises(ContractError):
+                CoordinatorTaskRanker.restore(ranker.state(), source="real_engine")
+            torch.save(ranker.state(), root / "coordinator-task-ranker.weights")
+
+            controller = open_controller(host)
+            self.assertEqual(controller.task_ranker.score(state, features, proposals), scores)
+            with patch("local_foundation_course.publish_course_status"):
+                executed = execute_cycle(course, controller, None, None, root, root / "pause", None, 3)
+            self.assertEqual(executed, {"action": "evaluate_duel", "executed_units": 3, "allocated_units": 3, "paused": False})
+            decision, = (event for event in host.history() if event["event"] == "route_decision")
+            self.assertEqual(decision["mode"], "learned_task_ranking")
+            self.assertEqual(decision["cycle"]["task_sha256"], TASK.sha256)
+            self.assertEqual(decision["cycle"]["candidates"], [dict(p, score=s) for p, s in zip(proposals, scores)])
+            receipt, = (event for event in host.history() if event["event"] == "cycle_receipt")
+            self.assertEqual(len(receipt["evaluation_result_ids"]), 3)
+            self.assertEqual(controller.status()["matches"], 3)
+            self.assertEqual(controller.status()["wins"], 0)
+            self.assertGreater(receipt["elapsed_seconds"], 0)
+
+            # Reconstruct the saved controller just after the ledger accepted a terminal result.
+            last_job = receipt["evaluation_result_ids"][-1].removesuffix("-result")
+            controller.value["pending_evaluation"] = {"job_id": last_job}
+            controller.value["monitor_job_cursor"] -= 1
+            controller.value["monitor_obligations"] = [{
+                "training_match_id": "fixture-training", "forecast_id": request["forecast_id"]}]
+            controller.save()
+            restored_host = Coordinator(host.path, policy, role="coordinator", source=source)
+            restored = open_controller(restored_host)
+            self.assertEqual(restored.status()["matches"], 3)
+            self.assertIsNone(restored.value["pending_evaluation"])
+            self.assertEqual(restored.value["monitor_job_cursor"], 3)
+            self.assertEqual(len(restored.value["monitor_obligation_receipts"]), 1)
+            self.assertEqual(open_controller(restored_host).value["monitor_job_cursor"], 3)
+            before = restored_host.state_digest()
+            kwargs = {"executed_units": 3, "elapsed_seconds": receipt["elapsed_seconds"], "paused": False}
+            restored_host.finish_cycle(decision["seq"], **kwargs)
+            self.assertEqual(restored_host.state_digest(), before)
+            with self.assertRaises(ContractError):
+                restored_host.finish_cycle(decision["seq"], **dict(kwargs, elapsed_seconds=0.))
+            with self.assertRaises(ContractError):
+                call(restored_host, "job.schedule", {"cycle_decision_seq": decision["seq"], "job_id": "extra-job",
+                     "forecast_id": request["forecast_id"], "seed": 100, "purpose": "evaluation"})
+
     def test_legacy_upgrade_is_explicit_and_preserves_old_tensors_and_moments(self):
         from ygo_kito.duel_model import parameter_digest
         trainer = CoordinatorTrainer(CoordinatorModelConfig(steps=4))
@@ -259,17 +401,19 @@ class ScopedNetworkTests(unittest.TestCase):
 
 
 class CourseControllerTests(unittest.TestCase):
-    def test_basic_cb_handoff_binds_constructed_task_and_deck_without_final_cb(self):
+    def test_handoff_binds_the_candidate_proof_and_basic_cb_subject_separately(self):
         assets=SimpleNamespace(check_task=lambda t:None,validate=lambda t,d:None)
         proof={'status':'verified_success','task_sha256':TASK.sha256,'deck_sha256':digest(DECK.to_dict())}
-        basic={'task_sha256':TASK.sha256,'subject_deck_sha256':digest(DECK.to_dict()),'engine_validation':proof}
-        result={'basic_cb':basic,'best':{'deck':DECK.to_dict()},'cb_verified':True,'construction_passed':True}
+        basic={'task_sha256':TASK.sha256,'subject_deck_sha256':digest(DECK.to_dict())}
+        result={'construction_passed':True,'best':{'deck':DECK.to_dict(),'basic_cb':basic,
+                'validation':{'attempts':[{'engine_validation':proof}]}}}
         instance=object.__new__(CourseForecast);instance.course=SimpleNamespace(construction=result)
         self.assertEqual(instance._existing_candidate_proof(TASK,DECK,assets),proof)
-        result['basic_cb']['subject_deck_sha256']='f'*64
+        basic['subject_deck_sha256']='f'*64
         with self.assertRaises(ContractError):instance._existing_candidate_proof(TASK,DECK,assets)
 
-    def test_expensive_children_share_remaining_deadline_and_noop_monitor_is_not_executed(self):
+    @patch("local_foundation_course.publish_course_status")
+    def test_expensive_children_share_remaining_deadline_and_noop_monitor_is_not_executed(self, _publish):
         elapsed=[0.]
         course=SimpleNamespace(active_seconds=95.,config={'wall_seconds':100},desired='ready',save=lambda:None)
         budget=CycleBudget(course,clock=lambda:elapsed[0])
@@ -310,6 +454,7 @@ class CourseControllerTests(unittest.TestCase):
             class FixtureController(CourseForecast):
                 frozen_scope = scope()
                 def _scope(self): return self.frozen_scope, {"fixture-opponent": DECK}
+                def training_admission(self, purpose): return {"status": "admitted"}
             seen = []
             def monitor(job):
                 seen.append(job)
@@ -340,7 +485,8 @@ class CourseControllerTests(unittest.TestCase):
             self.assertEqual(host.forecast_status(original)["matches"],27)
             self.assertEqual(len(seen),27)
 
-    def test_driver_runs_selected_kind_and_budget_between_complete_construction_cycles(self):
+    @patch("local_foundation_course.publish_course_status")
+    def test_driver_runs_selected_kind_and_budget_between_complete_construction_cycles(self, _publish):
         calls = []
         course = SimpleNamespace(active_seconds=0., config={"wall_seconds": 1000}, desired="ready",
             models=SimpleNamespace(duel=SimpleNamespace(config=SimpleNamespace(episode_seconds=30))),
@@ -351,6 +497,7 @@ class CourseControllerTests(unittest.TestCase):
             action = "train_duel"
             def decide(self, cap): return {"action":self.action,"budget_units":min(cap, 2)}
             def status(self): return state
+            def require_formal_duel(self,purpose): self.last_admission = purpose
             def before_training(self): calls.append(("sealed",))
             def train_closed_outcomes(self): calls.append(("label",))
             def evaluate(self, n, *, budget=None): calls.append(("evaluate", n));return n
@@ -362,6 +509,7 @@ class CourseControllerTests(unittest.TestCase):
             stop = Path(tmp) / "stop"
             execute_cycle(course, forecasts, construction, None, Path(tmp), stop, lambda *a,**k:None, 3)
             self.assertEqual(calls, [("sealed",), ("train", 1), ("label",)] * 2)
+            self.assertEqual(forecasts.last_admission, "train")
             calls.clear(); forecasts.action = "evaluate_duel"
             execute_cycle(course, forecasts, construction, None, Path(tmp), stop, lambda *a,**k:None, 1)
             self.assertEqual(calls, [("evaluate", 1)])

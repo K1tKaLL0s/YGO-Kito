@@ -1,16 +1,24 @@
-# 统筹规则、学习原型与四模型工程闭环
+# 统筹调度与四模型工程接口
 
-本页记录早期 CPU 工程原型和操作接口，参数、训练规模及当时未完成项不作为现行设计。现行分工与接口见 [模型接口](../current/design.md#8-模型评价与服务接口)，训练与正式运行采用 GPU。
-
-本页落实[统一说明](../current/design.md#1-总体设计)第2、5、6节。当前范围为固定真实核心与工程牌组的有界CPU流程；[M3c报告](../reports/2026-10-23-coordinator-m3c.md)区分实际更新、真实对局和合成统计，[M3d](lora-and-cloud-handoff.md)补充实际LoRA接口。完整模型能力、正式统计方案、LoRA迁移能力及PC门槛仍待验。
+现行职责与运行边界见[统筹设计](../current/design.md#7-统筹模型)和[模型接口](../current/design.md#8-模型评价与服务接口)。历史 CPU 原型的范围、统计参数和实验结果见[M3c 报告](../reports/2026-10-23-coordinator-m3c.md)及[四角色 LoRA 工程验证](lora-and-cloud-handoff.md)。
 
 ## 控制与模型分工
 
-`Coordinator`是确定性程序，负责合法托付、固定预测、任务租用、结果事务、谱系预警和路由。`CoordinatorNetwork`是独立648参数MLP：14个聚合特征→16→16，输出7种路由建议及一个概率。它不共享三个Transformer的可训练权重，不在每次决斗动作前运行，不需要LLM。
+`Coordinator` 管理托付、冻结预测、任务租用、结果事务、谱系预警和路由。`CoordinatorNetwork` 提供现行预测、动作类别和预算建议。`CoordinatorTaskRanker` 使用同一网络分别给具体动作及额度组合评分。宿主使用当前范围和预算执行派工。
 
-当前MLP用8条明确标记的合成规则模仿/概率锚点记录训练，实际交叉熵＋MSE、两次AdamW更新。概率锚点不是实战胜率标签；`real_win_rate_supervision=false`、`calibration=pending`。它只提供建议，规则决定实际行为。例如本次预算耗尽时MLP仍建议继续验证，实际规则返回stop。该反例保留在日志中，不能据损失下降宣布已经学会调度。
+早期 M3c 原型使用 8 条合成规则模仿与概率锚点记录完成两次 AdamW 更新。相应记录标记 `real_win_rate_supervision=false` 和 `calibration=pending`。课程候选排序的证据来源及对照验收另见[顺位 17](../plans/2026-11-12-comprehensive-optimization-plan.md#task-17)。
 
-规则优先级为：预算耗尽先停止并保留待重构状态；目标无效或必须重构返回目标侧；系统异常转诊断；操作错误转决斗训练；预警转优化侧；未登记预测先登记；其余分配冻结策略验证。当前公开托付只接收真实验证成功的条件目标，非法目标在入口拒绝；一般目标修复/完整错误归因和学习预算分配仍缺。
+预算耗尽时停止并保留待重构状态。规则按目标有效性、重构义务、系统及操作异常、优化预警和预测登记状态决定可安排工作。冻结窗口验证和课程训练按各自准入条件执行。
+
+## 课程逐候选派工
+
+`CourseForecast.decide` 在当前构筑任务和冻结评估窗口中应用课程准入、待重评／重构及监测义务。可排序的动作按 1、额度中点和上限给出方案。两种旧路由共用普通构筑执行器时合为一种候选，强制重构仍由宿主处理。额度按构筑周期、训练尝试或评估尝试计量，评估额度受冻结窗口剩余场次约束。决策在 SQLite 事务内保存范围、候选、分数和采用方案。探读模型输入用 `route.context`。
+
+可信评估宿主可调用 `CoordinatorTaskRanker.fit(dataset, steps=..., device=...)`。数据集包含 `schema_version=1`、证据 `source` 和 `pairs`。每对包含派工时的 `context` 与 `scope_features`、`preferred` 与 `other` 方案，以及同一比较的 `evidence`。方案字段为 `route`、`units` 和 `unit`。证据字段包括 `comparison_id`、`preferred_result_id`、`other_result_id`、`budget_seconds`、`preferred_seconds` 和 `other_seconds`。宿主根据已复核的比较提供优先关系。
+
+将 `ranker.state()` 保存为课程目标目录下的 `coordinator-task-ranker.weights` 后，宿主在启动时校验特征版本、证据来源和权重身份。无该权重时沿用课程现有控制模型，候选分数留空。排序用公开语义和统计特征，任务及版本身份用于台账关联。
+
+课程退出该周期时写入 `cycle_receipt`，记录对应派工序号、耗用的执行单位和实测秒数。评估工作校验派工序号、冻结窗口和剩余额度，回执关联已收回的评估结果 ID。相同的执行回执可重送，冲突拒绝。恢复时收取已在台账完成的待收结果，按原窗口推进监测游标。未被领取的同一任务可重新绑定派工，已领取的结果归属以启动时的记录为准。中断周期缺失的用时保留未知。
 
 ## 固定角色与结构化协议
 
@@ -22,9 +30,9 @@
 
 | 宿主固定角色 | 可调用方法 |
 | --- | --- |
-| monitor | status、history、candidate.read、forecast.read、job.read |
+| monitor | status、history、candidate.read、forecast.read、job.read、route.context |
 | build_goal / build_optimizer | 上述只读方法，以及handoff.submit、forecast.register |
-| coordinator | 上述只读方法，以及handoff.submit、forecast.register、job.schedule、route |
+| coordinator | 上述只读方法，以及 handoff.submit、forecast.register、job.schedule、route、rebuild.resolve |
 | duel_worker | job.read、job.claim、results.append |
 
 角色与证据source由可信宿主设置，请求不能修改。默认不初始化缺失台账，monitor不能创建；首次创建须显式`--create`。台账绑定`real_engine`或`synthetic_contract_test`与固定反馈配置，二者不可混写。拒绝符号链接、其他SQLite应用、未知字段、跨版本/跨任务结果及角色越权。数据库事务保护整批结果；同结果完全一致时幂等，冲突拒绝并回滚。
@@ -33,9 +41,9 @@
 
 预测须在该范围的任务分配前登记，绑定构筑、预测模型、冻结决斗策略/LoRA、对手牌表与驱动及权重、先后手分布、core/scripts/cards/协议/卡池/禁表和BO1/BO3单位。同卡表/范围不能用新ID或下调预测重开计数。新环境/驱动作为新层保存，旧结果和根谱系预警仍保留。
 
-job.schedule只允许一个pending/leased任务，收回结果或查明在途状态后才能继续。job.claim独占租用；已租用/已完成不能再次领取。任务包含固定范围、席位、对手及控制器种子，种子只属控制审计，不交给策略。真实执行器重核策略SHA、对手牌表/驱动、席位和支持范围；当前只执行BO1、空额外卡组的工程对局，默认组命令无LoRA。M3d的[LoRA组命令](lora-and-cloud-handoff.md)要求显式活跃适配器及版本校验，不能只填版本字符串开启；未知范围明确失败。
+`job.schedule` 只允许一项待领取或已租用的评估工作。`job.claim` 独占租用。任务绑定范围、席位、对手及宿主种子，策略按对应席位接收观察。执行器重新核对策略、对手牌表和驱动、席位与支持范围。下文 `model-group-cpu` 工程命令使用 BO1 和空额外卡组。[LoRA 组命令](lora-and-cloud-handoff.md)通过宿主配置绑定适配器及版本。
 
-## 百场/千场规则与待校准参数
+## 工程百场／千场策略
 
 `configs/coordinator-feedback-engineering.json`是工程配置：检查点25/50/75/100/125/250/500/750/1000，最小25场，差值0.10，族错误预算0.05，平局分0。**这些不是已批准的正式验收参数**；Q-04/E-01仍待冻结，当前配置强制标pending。不是仅在100/1000整点检查。
 
@@ -48,7 +56,7 @@ low   = upper < frozen_prediction - margin
 
 在**冻结范围内各局分数独立、共同期望稳定、有界**的假设下，单侧Hoeffding界与有限比较的并集界给出每预测各次检查总错误上界alpha_k；再对k求和不超过alpha。自适应训练、相关对局、变化对手或未登记检查不能直接继承此结论。当前只实现条件性工程判定，没有实证校准误报/功效或证明真实样本满足独立性。原始来源：[Hoeffding 1963原论文公开副本](https://www.csee.umbc.edu/~lomonaco/f08/643/hwk643/Hoeffding.pdf)、[NIST有限比较与Bonferroni说明](https://www.itl.nist.gov/div898/handbook/prc/section4/prc473.htm)。
 
-low在百场内产生reevaluate；百场以后、千场以内的任一预设点low产生mandatory_rebuild，同时保留预警。强制状态阻止普通验证任务，只允许保留硬目标、实际改变卡表并关联父版本的新候选进入rebuild_validation。操作/系统诊断或预算结束均不能删除强制状态。当前没有晋升或清除强制状态的API；新候选完整重验与受控晋升是明确剩余项，不能假装已经自动完成重新构筑。
+该工程策略在百场内观察到 `low` 时登记重评，在百场以上、千场以内的预设检查点观察到 `low` 时登记强制重构。强制状态下，宿主要求保留硬目标、改变牌表并关联父版本，才允许新候选进入 `rebuild_validation`。`rebuild.resolve` 校验相应冻结范围的重验并保存裁决，历史告警继续可查。课程采用其[现行 20／50 冻结窗口](../current/design.md#预测与条件反馈)。
 
 报告中的25/125是完整工程配置对合成极低成绩样例计算出的首次触发位置，不是缩小100/1000，也不是正式固定阈值；检查点配置仍标pending，用户百场内提示/千场内强制的设计保持。正式训练计划不自动将工程默认值视为已冻结统计方案，见[澄清与交接](lora-and-cloud-handoff.md)。
 
@@ -84,4 +92,4 @@ win/loss/draw/timeout/crash/invalid_action全部进入总体分母，分类保�
 
 监控不加载神经网络/原生对局，不调用LLM。外部对手仍只允许[单席位动作接口](external-agent-interface.md)，不能拿统筹台账、双方牌表、种子或审计记录作为策略输入。统筹/构筑上下文有本方牌表及任务信息，不能直接透传给对手。
 
-`training.control`默认关闭。宿主可选择[四模型/LoRA交替CPU后端](four-model-runner.md)，逐阶段保存/暂停/恢复、真实版本冻结评估及反馈已实现；本页model-group-cpu保留单次托付冒烟。通用CB/课程/大数据和实战纠偏仍缺，统筹学习当前合成监督/建议，规则权威。CodeBuddy/DeepSeek、SDK额度和外部端到端未验，没有配置凭据。[最新交付](../reports/2026-10-23-four-model-runner.md)列具体协议/构筑下一项，不放行正式ready或扩PC应用。学习ZIP/TODO保留，20%保存停止，不使用重置卡。
+`training.control` 默认关闭。宿主可选择[四模型／LoRA 工程后端](four-model-runner.md)，按阶段保存、暂停及恢复，并登记冻结评估和回收反馈。单次托付验证可使用本页 `model-group-cpu`。对应实验结果见[四模型工程报告](../reports/2026-10-23-four-model-runner.md)。

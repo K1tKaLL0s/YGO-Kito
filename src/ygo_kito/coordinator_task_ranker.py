@@ -1,0 +1,147 @@
+"""Shared scoring network for concrete, eligible coordinator tasks."""
+
+from copy import deepcopy
+import math
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from .agent_registry import identifier
+from .build_contracts import digest
+from .coord_contracts import CYCLE_UNITS, SOURCES, sha256
+from .coordinator_model import (MECHANISM_SCOPE_WIDTH, SCOPE_IDENTITY_WIDTH, SCOPE_WIDTH,
+                                context_tensor, scope_input)
+from .device import resolve_device
+from .duel_model import parameter_digest
+from .validation import ContractError, array, fields, integer, member
+
+FEATURE_VERSION = "coordinator-cycle-task-v1"
+INPUT_WIDTH = 14 + SCOPE_WIDTH - SCOPE_IDENTITY_WIDTH + 1 + MECHANISM_SCOPE_WIDTH + len(CYCLE_UNITS) + 2
+
+
+def cycle_candidates(limits):
+    return [{"route": route, "units": units, "unit": CYCLE_UNITS[route]}
+            for route, cap in limits.items()
+            for units in sorted({1, (cap + 1) // 2, cap})]
+
+
+def _task_features(context, scope, task):
+    aggregate = context_tensor(context)
+    fields(task, {"route", "units", "unit"})
+    route = member(task["route"], "cycle task", tuple(CYCLE_UNITS))
+    if task["unit"] != CYCLE_UNITS[route]:
+        raise ContractError("cycle task budget unit differs from its route")
+    units = integer(task["units"], "cycle task allocation", 1, context["remaining_tasks"])
+    facts, mechanisms = scope_input(scope)
+    return [*aggregate, *facts[:-SCOPE_IDENTITY_WIDTH],
+            float(mechanisms is not None), *(mechanisms if mechanisms is not None else [0.] * MECHANISM_SCOPE_WIDTH),
+            *(float(kind == route) for kind in CYCLE_UNITS), math.log1p(units), units / context["remaining_tasks"]]
+
+
+def _comparison(value):
+    fields(value, {"comparison_id", "preferred_result_id", "other_result_id",
+                   "budget_seconds", "preferred_seconds", "other_seconds"})
+    for key in ("comparison_id", "preferred_result_id", "other_result_id"):
+        identifier(value[key])
+    if value["preferred_result_id"] == value["other_result_id"]:
+        raise ContractError("pair requires two distinct executed results")
+    budget, preferred, other = (value[key] for key in ("budget_seconds", "preferred_seconds", "other_seconds"))
+    if any(type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0
+           for seconds in (budget, preferred, other)) or max(preferred, other) > budget:
+        raise ContractError("paired results must have observed costs within the same time budget")
+    return value["comparison_id"]
+
+
+class CoordinatorTaskRanker:
+    def __init__(self, source, *, device="cpu"):
+        self.source = member(source, "ranker evidence source", SOURCES)
+        self.device = resolve_device(device)
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(1357)
+            self.model = nn.Sequential(nn.Linear(INPUT_WIDTH, 16, dtype=torch.float32), nn.Tanh(),
+                                       nn.Linear(16, 1, dtype=torch.float32)).to(self.device)
+        self.training = None
+
+    def _batch(self, rows):
+        batch = torch.tensor(rows, dtype=torch.float32, device=self.device)
+        if not torch.isfinite(batch).all():
+            raise ContractError("task ranker requires finite float32 features")
+        return batch
+
+    def score(self, context, scope, candidates):
+        if self.training is None:
+            raise ContractError("task ranking requires a fitted checkpoint")
+        rows = [_task_features(context, scope, task) for task in candidates]
+        if not rows:
+            return []
+        self.model.eval()
+        with torch.inference_mode():
+            values = self.model(self._batch(rows)).flatten().tolist()
+        if not all(math.isfinite(value) for value in values):
+            raise ContractError("task ranker returned a non-finite score")
+        return values
+
+    @classmethod
+    def fit(cls, dataset, *, steps=1, device="cpu"):
+        """Fit explicitly labelled comparisons supplied by a trusted evaluation host."""
+        fields(dataset, {"schema_version", "source", "pairs"})
+        integer(dataset["schema_version"], "ranker dataset schema", 1, 1)
+        ranker = cls(dataset["source"], device=device)
+        pairs = array(dataset["pairs"], "task ranking pairs")
+        integer(len(pairs), "task ranking pair count", 1, 4096)
+        integer(steps, "task ranking update count", 1, 1000)
+        rows, seen = [], set()
+        for pair in pairs:
+            fields(pair, {"context", "scope_features", "preferred", "other", "evidence"})
+            comparison = _comparison(pair["evidence"])
+            preferred, other = pair["preferred"], pair["other"]
+            values = [_task_features(pair["context"], pair["scope_features"], task)
+                      for task in (preferred, other)]
+            if comparison in seen or (preferred["unit"], preferred["units"]) == (other["unit"], other["units"]):
+                raise ContractError("task ranking requires unique comparisons of distinct tasks")
+            seen.add(comparison)
+            rows.extend(values)
+        batch = ranker._batch(rows)
+        optimizer = torch.optim.AdamW(ranker.model.parameters(), lr=.003, weight_decay=0.)
+        before = parameter_digest(ranker.model)
+        for _ in range(steps):
+            optimizer.zero_grad(set_to_none=True)
+            scores = ranker.model(batch).view(-1, 2)
+            loss = F.softplus(scores[:, 1] - scores[:, 0]).mean()
+            loss.backward()
+            nn.utils.clip_grad_norm_(ranker.model.parameters(), .5, error_if_nonfinite=True)
+            optimizer.step()
+        if before == parameter_digest(ranker.model):
+            raise ContractError("task ranker parameters did not update")
+        ranker.training = {"steps": steps, "pair_count": len(pairs), "pairs_sha256": digest(pairs)}
+        return ranker
+
+    def state(self):
+        if self.training is None:
+            raise ContractError("cannot save an unfitted task ranker")
+        return {"feature_version": FEATURE_VERSION, "source": self.source, "training": dict(self.training),
+                "weights": deepcopy(self.model.state_dict()), "model_sha256": parameter_digest(self.model)}
+
+    @classmethod
+    def restore(cls, state, *, source, device="cpu"):
+        fields(state, {"feature_version", "source", "training", "weights", "model_sha256"})
+        if state["feature_version"] != FEATURE_VERSION or state["source"] != source:
+            raise ContractError("task ranker feature version or evidence source differs")
+        training = fields(state["training"], {"steps", "pair_count", "pairs_sha256"})
+        integer(training["steps"], "task ranking update count", 1, 1000)
+        integer(training["pair_count"], "task ranking pair count", 1, 4096)
+        sha256(training["pairs_sha256"])
+        ranker = cls(source, device=device)
+        expected = ranker.model.state_dict()
+        weights = fields(state["weights"], set(expected))
+        for name, value in weights.items():
+            if (not isinstance(value, torch.Tensor) or value.dtype != torch.float32
+                    or value.layout != torch.strided or value.shape != expected[name].shape
+                    or not torch.isfinite(value).all()):
+                raise ContractError("invalid task ranker weights")
+        ranker.model.load_state_dict(weights)
+        if parameter_digest(ranker.model) != sha256(state["model_sha256"]):
+            raise ContractError("task ranker parameter identity differs")
+        ranker.training = dict(training)
+        return ranker

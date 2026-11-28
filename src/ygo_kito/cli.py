@@ -226,7 +226,7 @@ def main(argv=None) -> int:
         config = load_config(args.config)
         match args.command:
             case "construction-interpret":
-                from .coordinator_model import CoordinatorTrainer
+                from .construction_request_intent import interpret_construction_request
 
                 latest_environment = None
                 if args.latest_environment is not None:
@@ -241,7 +241,7 @@ def main(argv=None) -> int:
                             "WHERE typeof(name) = 'text' AND trim(name) <> '' AND id BETWEEN 1 AND 4294967295 "
                             "GROUP BY trim(name) HAVING count(DISTINCT id) = 1"
                         ))
-                output = CoordinatorTrainer.interpret_construction_request(
+                output = interpret_construction_request(
                     args.request, latest_environment=latest_environment, card_aliases=card_aliases,
                 )
             case "construction-intent-fit":

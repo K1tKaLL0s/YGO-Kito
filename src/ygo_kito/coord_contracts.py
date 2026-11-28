@@ -10,6 +10,9 @@ from .validation import ContractError, array, fields, integer, member, text
 SOURCES = ("real_engine", "synthetic_contract_test")
 OUTCOMES = ("win", "loss", "draw", "timeout", "crash", "invalid_action")
 ROUTES = ("build_goal", "build_optimizer", "register_forecast", "evaluate_duel", "train_duel", "diagnose", "stop")
+CYCLE_UNITS = {"build_goal": "construction_cycle", "build_optimizer": "construction_cycle",
+               "evaluate_duel": "evaluation_attempt", "train_duel": "training_attempt"}
+CYCLE_ROUTES = (*CYCLE_UNITS, "stop")
 TWENTY_FIFTY_POLICY_EPOCH = "course-forecast-twenty-fifty-v2"
 RESPONSIVE_POLICY_EPOCH = "course-forecast-twenty-fifty-v3"
 

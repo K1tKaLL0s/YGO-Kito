@@ -6,6 +6,7 @@ No method clears warnings, erases results, or bypasses required reconstruction.
 
 from contextlib import closing
 import json
+import math
 from pathlib import Path
 import random
 import sqlite3
@@ -13,12 +14,13 @@ import sqlite3
 from .agent_registry import identifier
 from .build_contracts import BuildTask, DeckParts, digest
 from .build_pipeline import verify_goal
-from .coord_contracts import (FeedbackPolicy, OUTCOMES, SOURCES, evaluation_scope, probability, rule_route, sha256)
+from .coord_contracts import (CYCLE_ROUTES, CYCLE_UNITS, FeedbackPolicy, OUTCOMES, ROUTES, SOURCES,
+                              evaluation_scope, probability, rule_route, sha256)
 from .proof_visibility import without_private_selection_key
-from .validation import ContractError, array, canonical_json, fields, integer, member, text
+from .validation import ContractError, array, canonical_json, fields, integer, member, strings, text
 
 APPLICATION_ID = 0x59474F43
-READ = {"status", "history", "candidate.read", "forecast.read", "job.read"}
+READ = {"status", "history", "candidate.read", "forecast.read", "job.read", "route.context"}
 PERMISSIONS = {"monitor": READ,
                "build_goal": READ | {"handoff.submit", "forecast.register"},
                "build_optimizer": READ | {"handoff.submit", "forecast.register"},
@@ -93,7 +95,7 @@ class Coordinator:
 
     @staticmethod
     def _event(db, payload):
-        db.execute("INSERT INTO decisions(payload) VALUES(?)", (canonical_json(payload),))
+        return db.execute("INSERT INTO decisions(payload) VALUES(?)", (canonical_json(payload),)).lastrowid
 
     def _has_alert(self, db, candidate_id, kind):
         return bool(self._unresolved_forecasts(db, candidate_id, kind))
@@ -312,7 +314,7 @@ class Coordinator:
         return payload
 
     def _schedule(self, params):
-        d = fields(params, {"job_id", "forecast_id", "seed", "purpose"})
+        d = fields(params, {"job_id", "forecast_id", "seed", "purpose"}, {"cycle_decision_seq"})
         identifier(d["job_id"])
         integer(d["seed"], "controller seed", 0, 2**32 - 8)
         member(d["purpose"], "job purpose", ("engineering_validation", "evaluation", "rebuild_validation"))
@@ -332,11 +334,34 @@ class Coordinator:
             payload = dict(d, candidate_id=f["candidate_id"], source=self.source, scope_sha256=f["scope_key"], scope=scope,
                            deck=candidate["deck"], task_sha256=candidate["task_sha256"], opponent=opponent, actor_seat=seat)
             encoded = canonical_json(payload)
-            old = db.execute("SELECT payload FROM jobs WHERE id=?", (d["job_id"],)).fetchone()
+            old = db.execute("SELECT payload,state FROM jobs WHERE id=?", (d["job_id"],)).fetchone()
             if old:
-                if old[0] != encoded:
+                previous = json.loads(old["payload"])
+                if old["payload"] == encoded:
+                    return previous
+                if (old["state"] != "pending" or "cycle_decision_seq" not in d or
+                        dict(previous, cycle_decision_seq=d["cycle_decision_seq"]) != payload):
                     raise ContractError("job ID conflict")
-                return json.loads(old[0])
+            if "cycle_decision_seq" in d:
+                seq = d["cycle_decision_seq"]
+                plan = self._cycle_decision(db, seq)
+                if (plan["action"] != "evaluate_duel" or plan["forecast_id"] != d["forecast_id"]
+                        or d["purpose"] == "engineering_validation"):
+                    raise ContractError("evaluation job differs from its cycle decision")
+                if (db.execute("SELECT 1 FROM sqlite_master WHERE name='cycle_receipts'").fetchone()
+                        and db.execute("SELECT 1 FROM cycle_receipts WHERE decision_seq=?", (seq,)).fetchone()):
+                    raise ContractError("cycle already has an execution receipt")
+                used = db.execute(
+                    "SELECT COUNT(*) FROM jobs WHERE forecast_id=? AND json_extract(payload,'$.cycle_decision_seq')=?",
+                    (d["forecast_id"], seq)).fetchone()[0]
+                if used >= plan["budget_units"]:
+                    raise ContractError("cycle evaluation allocation exhausted")
+                if old:
+                    db.execute("UPDATE jobs SET payload=? WHERE id=?", (encoded, d["job_id"]))
+                    self._event(db, {"event": "unclaimed_duel_job_rebound", "job_id": d["job_id"], "source": self.source,
+                                     "previous_cycle_decision_seq": previous.get("cycle_decision_seq"),
+                                     "cycle_decision_seq": seq})
+                    return payload
             if db.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('pending','leased')").fetchone()[0] >= 1:
                 raise ContractError("one outstanding job budget reached; collect or inspect it before scheduling")
             db.execute("INSERT INTO jobs VALUES(?,?,?,'pending',NULL)", (d["job_id"], d["forecast_id"], encoded))
@@ -412,78 +437,172 @@ class Coordinator:
 
     def forecast_status(self, forecast_id):
         with self._db() as db:
-            f = self._row(db, "forecasts", forecast_id)
-            alerts = [dict(row, payload=json.loads(row["payload"])) for row in db.execute("SELECT kind,n,payload FROM alerts WHERE forecast_id=? ORDER BY n,kind", (forecast_id,))]
-            checks = [json.loads(r[0]) for r in db.execute("SELECT payload FROM checks WHERE forecast_id=? ORDER BY n", (forecast_id,))]
-            return {"forecast": json.loads(f["payload"]), "scope_sha256": f["scope_key"], "forecast_ordinal": f["ordinal"],
-                    "matches": f["n"], "wins": f["wins"], "observed_win_rate": f["wins"] / f["n"] if f["n"] else None,
-                    "score_mean": f["score_sum"] / f["n"] if f["n"] else None, "outcome_counts": json.loads(f["counts"]),
-                    "alerts": alerts, "checks": checks, "mandatory_rebuild": self._required(db, f["candidate_id"]),
-                    "rebuild_validation_eligible": self._rebuild_validation_eligible(db, f["candidate_id"]),
-                    "pending_review": self._has_alert(db,f["candidate_id"],"reevaluate"),
-                    "pending_review_forecasts": self._unresolved_forecasts(db,f["candidate_id"],"reevaluate"),
-                    "own_pending_review": self._own_pending_review(db,f["candidate_id"]),
-                    "source": self.source, "calibration": "pending"}
+            return self._forecast_status(db, forecast_id)
 
-    def _route(self, params):
-        d = fields(params, {"candidate_id", "forecast_id", "remaining_tasks", "advisory"}, {"allowed_routes", "max_units"})
+    def _forecast_status(self, db, forecast_id):
+        f = self._row(db, "forecasts", forecast_id)
+        alerts = [dict(row, payload=json.loads(row["payload"])) for row in db.execute("SELECT kind,n,payload FROM alerts WHERE forecast_id=? ORDER BY n,kind", (forecast_id,))]
+        checks = [json.loads(r[0]) for r in db.execute("SELECT payload FROM checks WHERE forecast_id=? ORDER BY n", (forecast_id,))]
+        return {"forecast": json.loads(f["payload"]), "scope_sha256": f["scope_key"], "forecast_ordinal": f["ordinal"],
+                "matches": f["n"], "wins": f["wins"], "observed_win_rate": f["wins"] / f["n"] if f["n"] else None,
+                "score_mean": f["score_sum"] / f["n"] if f["n"] else None, "outcome_counts": json.loads(f["counts"]),
+                "alerts": alerts, "checks": checks, "mandatory_rebuild": self._required(db, f["candidate_id"]),
+                "rebuild_validation_eligible": self._rebuild_validation_eligible(db, f["candidate_id"]),
+                "pending_review": self._has_alert(db,f["candidate_id"],"reevaluate"),
+                "pending_review_forecasts": self._unresolved_forecasts(db,f["candidate_id"],"reevaluate"),
+                "own_pending_review": self._own_pending_review(db,f["candidate_id"]),
+                "source": self.source, "calibration": "pending"}
+
+    def _route_state(self, db, d):
         integer(d["remaining_tasks"], "remaining tasks", 0, 10000)
-        with self._db() as db:
-            candidate = json.loads(self._row(db, "candidates", d["candidate_id"])["payload"])
-            required = self._required(db, d["candidate_id"])
-            warning = self._has_alert(db, d["candidate_id"], "reevaluate")
-            rebuild_eligible = self._rebuild_validation_eligible(db, d["candidate_id"]) if required else False
-            own_review = self._own_pending_review(db,d["candidate_id"])
-            review_eligible = self._review_validation_eligible(db,d["candidate_id"])
-        status = self.forecast_status(d["forecast_id"]) if d["forecast_id"] is not None else None
+        candidate = json.loads(self._row(db, "candidates", d["candidate_id"])["payload"])
+        status = self._forecast_status(db, d["forecast_id"]) if d["forecast_id"] is not None else None
         if status and status["forecast"]["candidate_id"] != d["candidate_id"]:
             raise ContractError("route forecast belongs to another candidate")
         context = {"goal_valid": candidate["validation"]["status"] in ("verified_success", "constraints_satisfied", "constraints_and_route_verified", "synthetic_contract_only"),
-                   "card_list_valid": True, "has_forecast": status is not None, "warning": warning,
-                   "rebuild_required": required, "operation_error": bool(status and status["outcome_counts"].get("invalid_action")),
+                   "card_list_valid": True, "has_forecast": status is not None,
+                   "warning": self._has_alert(db, d["candidate_id"], "reevaluate"),
+                   "rebuild_required": self._required(db, d["candidate_id"]),
+                   "operation_error": bool(status and status["outcome_counts"].get("invalid_action")),
                    "system_error": bool(status and any(status["outcome_counts"].get(k) for k in ("timeout", "crash"))),
                    "remaining_tasks": d["remaining_tasks"], "completed_matches": status["matches"] if status else 0,
                    "score_mean": status["score_mean"] if status else None,
                    "forecast": status["forecast"]["probability"] if status else None}
+        return context, candidate, status
+
+    def _route_context(self, params):
+        d = fields(params, {"candidate_id", "forecast_id", "remaining_tasks"})
+        with self._db() as db, db:
+            db.execute("BEGIN")
+            context, _, _ = self._route_state(db, d)
+            return {"context": context}
+
+    def plan_cycle(self, params, selector):
+        """Select with the trusted in-process model under the ledger's current guards."""
+        if self.role != "coordinator":
+            raise ContractError("only the coordinator host can select a cycle")
+        return self._route(params, selector=selector)
+
+    def _route(self, params, *, selector=None):
+        d = fields(params, {"candidate_id", "forecast_id", "remaining_tasks", "advisory"}, {"allowed_routes", "max_units"})
+        with self._db() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            event = self._route_decision(db, d, selector)
+            seq = self._event(db, event)
+            return dict(event, cycle_decision_seq=seq) if selector is not None else event
+
+    def _route_decision(self, db, d, selector):
+        context, candidate, status = self._route_state(db, d)
+        required, warning = context["rebuild_required"], context["warning"]
+        rebuild_eligible = bool(required and self._rebuild_validation_eligible(db, d["candidate_id"]))
         action, reason = rule_route(context)
         mode, units = "rule_authoritative", min(1, d["remaining_tasks"])
-        if d["advisory"] is not None:
-            fields(d["advisory"], {"route", "model_sha256", "calibration"}, {"mode", "budget_units", "features_sha256"})
-            member(d["advisory"]["route"], "model advisory route", ("build_goal", "build_optimizer", "register_forecast", "evaluate_duel", "train_duel", "diagnose", "stop"))
-            sha256(d["advisory"]["model_sha256"])
-            if d["advisory"]["calibration"] != "pending":
+        advisory, cycle = d["advisory"], None
+        learned = selector is not None or (isinstance(advisory, dict) and advisory.get("mode") == "learned_control")
+        if learned:
+            cap = integer(d.get("max_units", d["remaining_tasks"]), "host allocation cap", 0, d["remaining_tasks"])
+            allowed = strings(d.get("allowed_routes", list(CYCLE_ROUTES)), "cycle route")
+            if not allowed or any(r not in CYCLE_ROUTES for r in allowed):
+                raise ContractError("invalid complete-cycle action mask")
+            selectable = (cap and context["goal_valid"] and not required and not warning and
+                          not context["operation_error"] and not context["system_error"] and status is not None)
+            evaluation_left = self.policy.rebuild_horizon - context["completed_matches"]
+            limits = {route: min(cap, max(0, evaluation_left)) if route == "evaluate_duel" else cap
+                      for route in allowed if route != "stop" and selectable}
+            limits = {route: limit for route, limit in limits.items() if limit > 0}
+        if selector is not None:
+            advisory, cycle = selector(context, allowed, cap, limits)
+        if advisory is not None:
+            fields(advisory, {"route", "model_sha256", "calibration"}, {"mode", "budget_units", "features_sha256"})
+            member(advisory["route"], "model advisory route", ROUTES)
+            sha256(advisory["model_sha256"])
+            if advisory["calibration"] != "pending":
                 raise ContractError("advisory model calibration is pending")
-            if d["advisory"].get("mode") == "learned_control":
-                integer(d["advisory"].get("budget_units"), "learned task allocation", 0, 10000)
-                sha256(d["advisory"].get("features_sha256"))
-                cap = integer(d.get("max_units", d["remaining_tasks"]), "host allocation cap", 0, d["remaining_tasks"])
-                allowed = d.get("allowed_routes", ["build_goal", "build_optimizer", "evaluate_duel", "train_duel", "stop"])
-                if not allowed or any(r not in ("build_goal", "build_optimizer", "evaluate_duel", "train_duel", "stop") for r in allowed):
-                    raise ContractError("invalid complete-cycle action mask")
+            if learned:
+                integer(advisory.get("budget_units"), "learned task allocation", 0, 10000)
+                sha256(advisory.get("features_sha256"))
                 # All mandatory conditions remain host decisions. A verified new
                 # child may only validate, never resume ordinary training yet.
+                healthy = context["goal_valid"] and not context["system_error"] and not context["operation_error"]
+                room_to_evaluate = status is not None and evaluation_left > 0
                 if not cap:
                     action, reason = "stop", "host_allocation_exhausted; required rebuild stays queued"
-                elif required and rebuild_eligible and not own_review and status is not None and status["matches"] < self.policy.rebuild_horizon and context["goal_valid"] and not context["system_error"] and not context["operation_error"]:
+                elif (required and rebuild_eligible and healthy and room_to_evaluate and
+                      not self._own_pending_review(db, d["candidate_id"])):
                     action, reason = "evaluate_duel", "new_reconstruction_requires_scoped_validation"
-                elif (warning and not required and cap and context["goal_valid"] and not context["system_error"] and
-                      not context["operation_error"] and review_eligible and status is not None and status["matches"] < self.policy.rebuild_horizon):
+                elif (warning and not required and healthy and room_to_evaluate and
+                      self._review_validation_eligible(db, d["candidate_id"])):
                     action, reason = "evaluate_duel", "new_reevaluation_candidate_requires_scoped_validation"
-                elif (cap and context["goal_valid"] and not required and not warning and not context["operation_error"]
-                      and not context["system_error"] and context["has_forecast"]):
-                    if d["advisory"]["route"] not in allowed:
+                elif selectable:
+                    if advisory["route"] not in allowed:
                         raise ContractError("learned action outside host eligibility mask")
-                    action, reason, mode = d["advisory"]["route"], "learned_complete_cycle_choice", "learned_control"
-                    if action == "evaluate_duel" and status["matches"] >= self.policy.rebuild_horizon:
+                    if advisory["mode"] == "learned_task_ranking":
+                        if not 1 <= advisory["budget_units"] <= limits.get(advisory["route"], 0):
+                            raise ContractError("ranked task outside the available budget")
+                        action, reason, mode = advisory["route"], "ranked_cycle_candidate", "learned_task_ranking"
+                    else:
+                        action, reason, mode = advisory["route"], "learned_complete_cycle_choice", "learned_control"
+                    if action == "evaluate_duel" and not room_to_evaluate:
                         action, reason, mode = "stop", "monitor_window_exhausted; choose a new complete-cycle action", "rule_authoritative"
-                units = 0 if action == "stop" or not cap else max(1, min(cap, d["advisory"]["budget_units"]))
+                if cycle is not None and action == "evaluate_duel" and "evaluate_duel" not in allowed:
+                    action, reason = "stop", "validation_not_admitted"
+                units = 0 if action == "stop" or not cap else max(1, min(cap, advisory["budget_units"]))
+                if cycle is not None and action == "evaluate_duel":
+                    units = min(units, evaluation_left)
         event = {"event": "route_decision", "candidate_id": d["candidate_id"], "forecast_id": d["forecast_id"],
                  "source": self.source, "mode": mode, "budget_units": 0 if action == "stop" else units, "context": context,
-                 "action": action, "reason": reason, "advisory": d["advisory"], "rebuild_required": required,
+                 "action": action, "reason": reason, "advisory": advisory, "rebuild_required": required,
                  "rebuild_validation_eligible": rebuild_eligible}
-        with self._db() as db, db:
-            self._event(db, event)
+        if cycle is not None:
+            event["cycle"] = dict(cycle, task_sha256=candidate["task_sha256"], deck_sha256=candidate["deck_sha256"],
+                                  scope_sha256=status["scope_sha256"] if status else None,
+                                  selected={"route": action, "units": event["budget_units"],
+                                            "unit": CYCLE_UNITS.get(action)})
         return event
+
+    @staticmethod
+    def _cycle_decision(db, seq):
+        integer(seq, "cycle decision sequence", 1)
+        row = db.execute("SELECT payload FROM decisions WHERE seq=?", (seq,)).fetchone()
+        decision = json.loads(row["payload"]) if row else {}
+        if "cycle" not in decision:
+            raise ContractError("cycle decision not found")
+        return decision
+
+    def finish_cycle(self, decision_seq, *, executed_units, elapsed_seconds, paused, reason=None):
+        if self.role != "coordinator":
+            raise ContractError("only the coordinator host can record a cycle receipt")
+        if (type(elapsed_seconds) not in (int, float) or not math.isfinite(elapsed_seconds)
+                or elapsed_seconds < 0 or type(paused) is not bool):
+            raise ContractError("invalid measured cycle receipt")
+        if reason is not None:
+            text(reason, "cycle pause reason")
+        with self._db() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            decision = self._cycle_decision(db, decision_seq)
+            integer(executed_units, "executed cycle units", 0, decision["budget_units"])
+            result_ids = None
+            if decision["action"] == "evaluate_duel":
+                jobs = db.execute(
+                    "SELECT j.state, r.id AS result_id FROM jobs j LEFT JOIN results r ON r.job_id=j.id "
+                    "WHERE j.forecast_id=? AND json_extract(j.payload,'$.cycle_decision_seq')=? ORDER BY r.id",
+                    (decision["forecast_id"], decision_seq)).fetchall()
+                if len(jobs) != executed_units or any(job["state"] != "completed" or job["result_id"] is None for job in jobs):
+                    raise ContractError("cycle receipt differs from the collected evaluation results")
+                result_ids = [job["result_id"] for job in jobs]
+            payload = {"event": "cycle_receipt", "decision_seq": decision_seq, "source": self.source,
+                       "executed_units": executed_units, "elapsed_seconds": float(elapsed_seconds),
+                       "paused": paused, "reason": reason, "evaluation_result_ids": result_ids}
+            encoded = canonical_json(payload)
+            db.execute("CREATE TABLE IF NOT EXISTS cycle_receipts("
+                       "decision_seq INTEGER PRIMARY KEY REFERENCES decisions(seq), payload TEXT NOT NULL)")
+            existing = db.execute("SELECT payload FROM cycle_receipts WHERE decision_seq=?", (decision_seq,)).fetchone()
+            if existing is None:
+                db.execute("INSERT INTO cycle_receipts VALUES(?,?)", (decision_seq, encoded))
+                self._event(db, payload)
+            elif existing["payload"] != encoded:
+                raise ContractError("cycle receipt conflict")
+        return payload
 
     def history(self):
         with self._db() as db:
@@ -493,8 +612,9 @@ class Coordinator:
         with self._db() as db:
             rows = {table: [dict(row) for row in db.execute(f"SELECT * FROM {table} ORDER BY 1,2")]
                     for table in ("meta", "candidates", "forecasts", "jobs", "results", "checks", "alerts", "decisions")}
-            if db.execute("SELECT 1 FROM sqlite_master WHERE name='resolutions'").fetchone():
-                rows["resolutions"] = [dict(row) for row in db.execute("SELECT * FROM resolutions ORDER BY 1,2")]
+            for table in ("resolutions", "cycle_receipts"):
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+                    rows[table] = [dict(row) for row in db.execute(f"SELECT * FROM {table} ORDER BY 1,2")]
         return digest(rows)
 
     def dispatch(self, request):
@@ -514,12 +634,22 @@ class Coordinator:
             elif method == "forecast.read":
                 fields(params, {"forecast_id"})
                 result = self.forecast_status(params["forecast_id"])
+            elif method == "route.context":
+                result = self._route_context(params)
             elif method in ("candidate.read", "job.read"):
                 key, table = ("candidate_id", "candidates") if method == "candidate.read" else ("job_id", "jobs")
-                fields(params, {key})
-                with self._db() as db:
+                fields(params, {key}, {"with_result"} if table == "jobs" else set())
+                with_result = params.get("with_result", False)
+                if type(with_result) is not bool:
+                    raise ContractError("with_result must be boolean")
+                with self._db() as db, db:
+                    if with_result:
+                        db.execute("BEGIN")
                     row = self._row(db, table, params[key])
                     result = dict(json.loads(row["payload"]), **({"state": row["state"]} if table == "jobs" else {}))
+                    if with_result:
+                        completed = db.execute("SELECT payload FROM results WHERE job_id=?", (row["id"],)).fetchone()
+                        result["result"] = json.loads(completed["payload"]) if completed else None
             elif method == "history":
                 fields(params, set())
                 result = self.history()
