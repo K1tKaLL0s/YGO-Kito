@@ -39,7 +39,7 @@
 
 `work.dispatch` 使用稳定的 `execution_id`，可用 `kinds` 限定本次执行能力。同级可运行目标轮转，评估租用期间可以执行独立复盘和需求解释。`goal.read` 默认查最新版本，可指定旧版本。迟到结果更新原执行，正式赛果仍按原冻结窗口登记。复盘任务可通过 `result.read` 读取有回执的小局，使用 `--work-data-index` 的宿主也可从已存在的 DataIndex 只读复盘指定工件。
 
-构筑宿主运行 `coordinator-work-run --ledger PATH --execution-id ID --construction-config PATH --state-root PATH`。它复用构筑服务现有会话。同一执行 ID 返回该会话结果。宿主中断且会话可继续时，以相同参数加 `--resume-construction` 恢复检查点。在线模式的额度在同一会话内累计。静态 Gate 通过后可将候选和 Gate 作为后续路线核查输入。
+构筑宿主运行 `coordinator-work-run --ledger PATH --execution-id ID --construction-config PATH --state-root PATH`。它复用构筑服务现有会话。同一执行 ID 返回该会话结果。宿主中断且会话可继续时，以相同参数加 `--resume-construction` 恢复检查点。在线模式的额度在同一会话内累计。宿主可用 `reference_id` 指定已登记的参考牌表，按现有 Gate 独立评价，检查点绑定参考文件摘要。静态 Gate 通过后可将候选和 Gate 作为后续路线核查输入。
 
 路线宿主使用同一命令的 `--route-evidence PATH`，读取已有 `task`、`deck`、`inference`，按锁定资源复核。正式授权适用于另一个宿主选项 `--run-basic-cb PATH`，输入 `task`、`deck`、`construction_gate` 和 `seconds`。核查文件的规范 JSON 摘要和牌表原始顺序须等于任务登记。历史时期通过 `--period-config` 指定 `period_id`、`environment` 及可选 `adapter_revision`，用 `--resource-workspace` 解析时期配置中的资源引用。
 

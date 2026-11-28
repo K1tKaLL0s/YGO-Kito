@@ -64,6 +64,13 @@ def specified_course_reference(period_id, theme_id):
     return requests.get((period_id, theme_id))
 
 
+def construction_reference_path(reference_id):
+    from pathlib import Path
+    from .agent_registry import identifier
+
+    return Path(__file__).resolve().parents[2] / 'configs' / 'user-deck-references' / (identifier(reference_id) + '.json')
+
+
 def host_construction_quality(task, *, period_id=None, theme_id=None, catalog=None,
                               theme=None, goal_tags=(), reference_id=None):
     """Fix automatic goals before candidate generation; references are explicit."""
@@ -80,10 +87,7 @@ def host_construction_quality(task, *, period_id=None, theme_id=None, catalog=No
     ref_id = reference_id or specified_course_reference(period_id, theme_id)
     if ref_id:
         import json
-        from pathlib import Path
-        from .agent_registry import identifier
-        identifier(ref_id)
-        path = Path(__file__).resolve().parents[2]/'configs'/'user-deck-references'/(ref_id+'.json')
+        path = construction_reference_path(ref_id)
         data = json.loads(path.read_text(encoding='utf-8'))
         deck = DeckParts.from_dict(data['deck'])
         if data.get('reference_id') != ref_id or data.get('normalized_deck_sha256') != digest(deck.to_dict()):

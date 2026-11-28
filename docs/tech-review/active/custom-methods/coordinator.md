@@ -15,7 +15,7 @@
 
 ### 2. 实践案例 / 预计实践效果
 
-四模型工程周期完成调度、冻结评估与恢复。正式课程迁移边界记录统筹累计 37 次更新。 [多模型工程实测](../../../../docs/reports/2026-10-23-four-model-runner.md) · [统筹台账与角色边界](../../../../docs/development/coordinator-model-group.md) · [正式恢复](../../../../docs/reports/2026-11-11-cuda-course-migration.md)
+四模型工程周期完成调度、冻结评估与恢复。正式课程迁移边界记录统筹累计 37 次更新。顺位 17 隔离试验使用 12 局真实原生回执，对照一次与两次评估的先后手信息覆盖及实测成本。[多模型工程实测](../../../../docs/reports/2026-10-23-four-model-runner.md) · [正式恢复](../../../../docs/reports/2026-11-11-cuda-course-migration.md) · [留出结果](../../../plans/2026-11-12-comprehensive-optimization-plan.md#task-17)
 
 预计实践效果　预登记预测并用同一范围回收结果，可减少事后挑选对局造成的归因偏差。
 

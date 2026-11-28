@@ -24,7 +24,7 @@
 | 14 | [基础连招的资源取舍](#task-14) | 构筑／决斗 | 高／高 | 待启动 |
 | 15 | [可观察的对手阻抗](#task-15) | 决斗 | 中高／高 | 待启动 |
 | 16 | [合法策略与有界决斗搜索](#task-16) | 决斗 | 中高／高 | 待启动 |
-| 17 | [统筹的边际预算收益](#task-17) | 统筹 | 中／高 | 已接入课程排序、版本化工作目标及六类任务执行，具备双回执导出和留出比较入口。真实同预算任务对和留出收益待验。 |
+| 17 | [统筹的边际预算收益](#task-17) | 统筹 | 中／高 | 已接入课程排序、版本化工作目标及六类任务执行。先后手覆盖已有真实等预算留出对照，跨任务收益、正式执行及集成验收待完成。 |
 | 18 | [四角色 LoRA 与标准注入](#task-18) | 各角色归属树／统筹 | 中／中高 | 待启动 |
 
 <a id="handoff-18"></a>
@@ -170,9 +170,13 @@ Windows CPU 定向回归 82 项通过。合成评估覆盖逐候选排序、权�
 
 第三阶段接入完整构筑、路线核查和固定牌表 BO1 训练。构筑复用可恢复会话并回收候选与 Gate，路线核查绑定原始牌序和证据摘要，训练以授权课程的实际小局和参数更新结算，保存前后策略的冻结窗口。课程可执行同场景的冻结对照，提交的终局回执归入原训练任务。[宿主工作入口](../development/coordinator-model-group.md#工作目标与任务执行)
 
-第三阶段 Windows CPU 定向回归 128 项通过。归档原生回读复核了 197 个决策窗口和两局用卡，原索引未改动。对已读取的真实台账核点时取得 0 条已完成的统筹周期回执。[定向回归](../../../.cache/coordinator-execution-20261128/cpu-regression-128.log) · [归档回读](../../../.cache/coordinator-execution-20261128/archived-evidence.log) · [真实台账核点](../../../.cache/coordinator-execution-20261128/real-comparison-inventory.log)
+第三阶段 Windows CPU 定向回归 128 项通过。归档原生回读复核了 197 个决策窗口和两局用卡，原索引未改动。锁定卡库下的 2207 路线重查保持输入牌序和证据摘要，旧静态回执归为待证据。完整 2207 卡池的隔离构筑接入了 12,329 张卡，在线时限到达时保存阶段候选和检查点，Gate 尚未评价。[定向回归](../../../.cache/coordinator-execution-20261128/cpu-regression-128.log) · [归档回读](../../../.cache/coordinator-execution-20261128/archived-evidence.log) · [路线重查](../../../.cache/coordinator-execution-20261128/native-route-review.log) · [完整卡池构筑回执](../../../.cache/coordinator-execution-20261128/native-construction-fullpool-console.log)
 
-真实收益采用同一冻结输入下已执行的任务对。宿主通过 `ranking.dataset` 导出双方完整且同预算可比的已判定回执。通过 `coordinator-rank-evaluate` 按硬目标划分拟合和留出任务，比较固定调度的每小时问题解决数、选择质量和等待时间。旧台账缺少等待测量时仍可导出拟合样本。实际收益待同预算实跑、审阅定标及留出评价。正式课程、原暂停构筑、基础 CB 实跑与 run-007 沿各自授权和暂停点管理。[统筹模型](../tech-review/active/custom-methods/coordinator.md)
+锁定 WSL CPU 对 `ea850bf` 精确检出运行 1,625 项，共 28 个失败、31 个报错及零跳过。对前一版本 `b5f38ab` 复跑全部 51 个涉及用例，覆盖原检查中全部 55 种不同失败表现，其余为白名单中的重复执行。统筹、构筑宿主及课程适配的 WSL 定向检查 71 项通过。全量白名单及主分支集成仍待通过。[锁定 CPU 收据](../../../.cache/coordinator-execution-20261128/locked-cpu-ea850bf61813728c79a8564e775a234eb641d9d9/results.json) · [前一版本对照](../../../.cache/coordinator-execution-20261128/prior-failures/comparison.json) · [WSL 定向检查](../../../.cache/coordinator-execution-20261128/locked-cpu-extra.log)
+
+真实收益采用同一冻结输入下已执行的任务对。宿主通过 `ranking.dataset` 导出双方完整且同预算可比的已判定回执。通过 `coordinator-rank-evaluate` 按硬目标划分拟合和留出任务，比较固定调度的每小时问题解决数、选择质量和等待时间。旧台账缺少等待测量时仍可导出拟合样本。[统筹模型](../tech-review/active/custom-methods/coordinator.md)
+
+隔离实验采用两副工程牌表和 30 秒共同上限，实跑 12 个有原生终局的 BO1，形成 4 对任务。两对拟合，两对留出。留出按事前登记的先后手问题计，排序器取得 4 个结论且两次均选中优先方案，固定最小额度调度取得 2 个结论且两次均选择另一方案。排序器／固定调度的执行时间为 15.17／4.67 秒，平均排队为 1.03／5.10 秒。按本轮交替次序串行采集的实测执行和排队合计，每小时折算为 836／484 个结论。等待随采集次序变化，覆盖范围为一次与两次评估的额度选择。代表性工作目标和跨任务收益待实测。正式课程、原暂停构筑、基础 CB 实跑与 run-007 沿各自授权和暂停点管理。[事前协议](../../../.cache/coordinator-execution-20261128/native-ranking/plan.json) · [留出结果](../../../.cache/coordinator-execution-20261128/native-ranking/heldout-results.json)
 
 统筹接收决斗附带的低使用率反馈，根据卡片在当前构筑的角色、对应局面及已观察机会，先剔除仍有价值的极端对策卡，再将有依据的卡位和所需功能交给构筑优化。用一张罕见窗口对策卡及一张有正常机会但持续低效的普通卡做同批对照，核对裁决及收到的改牌意见。[实战用卡反馈](../current/design.md#duel-card-use-feedback)
 

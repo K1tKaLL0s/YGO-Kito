@@ -156,6 +156,34 @@ class ConstructionServiceTests(unittest.TestCase):
         with self.assertRaises(ConstructionUnavailable):
             HostConstructionBackend.from_config(self.root, self.root / "native", dict(config, intent_model="missing.json"))
 
+    def test_explicit_reference_is_evaluated_independently_and_binds_the_saved_session(self):
+        fixture_classifier().save(self.root / "intent.json")
+        config = {"intent_model": "intent.json", "binding_data": "local.json", "reference_id": "main-01-source-v1"}
+        backend = HostConstructionBackend.from_config(self.root, self.root / "native", config)
+        backend.attach_state_root(self.root / "owned")
+        observed = {}
+
+        def run(session, *, base, scopes, verifier, cb_authorized, quality_factory, **options):
+            observed["base"] = base.to_dict()
+            observed["policy"], observed["reference"] = quality_factory()
+            self.assertEqual(observed["reference"]["environment"], session.task.environment)
+            self.assertIsNone(verifier)
+            self.assertFalse(cb_authorized)
+            return {}
+
+        controller = SimpleNamespace(run=run, layer_adapter=SimpleNamespace(catalog=None))
+        backend._controller = lambda *_args: (self.assets, controller)
+        backend.run(self.request)
+        self.assertEqual(observed["base"], self.request["base"])
+        self.assertNotEqual(observed["base"], observed["reference"]["deck"])
+        self.assertEqual(observed["policy"]["pass"]["reference"]["reference_id"], "main-01-source-v1")
+        self.assertEqual(observed["policy"]["pass"]["mode"], "reference_ratio")
+        other = HostConstructionBackend.from_config(self.root, self.root / "native", dict(config, reference_id="main-02-source-v2"))
+        other.attach_state_root(self.root / "owned")
+        self.assertNotEqual(backend._host_binding(), other._host_binding())
+        with self.assertRaises(ContractError):
+            backend.run(dict(self.request, reference_id="main-02-source-v2"))
+
     def test_missing_fixed_resources_have_explicit_rpc_error(self):
         client = self.client(backend=HostConstructionBackend(fixture_classifier()))
         with self.assertRaises(RemoteError) as raised:

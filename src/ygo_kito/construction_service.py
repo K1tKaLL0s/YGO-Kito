@@ -9,6 +9,7 @@ it cannot execute native goal validation or submit a coordinator ledger job.
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, field
+from hashlib import sha256
 import math
 from pathlib import Path
 import pickle
@@ -68,7 +69,7 @@ class _Job:
 
 class HostConstructionBackend:
     def __init__(self, classifier, *, assets=None, binding_data=None, logic_checkpoint=None, assets_factory=None,
-                 runtime=None):
+                 runtime=None, reference_id=None):
         if not isinstance(classifier, LinearIntentClassifier):
             raise ContractError("host must supply a fixed typed intent classifier")
         if assets is not None and assets_factory is not None:
@@ -88,6 +89,12 @@ class HostConstructionBackend:
         self._builders = {}
         self._adapters = {}
         self._runtime = _runtime_options(runtime)
+        self._reference_id = reference_id
+        self._reference_path = None
+        if reference_id is not None:
+            from .construction_progress import construction_reference_path
+
+            self._reference_path = construction_reference_path(reference_id)
         self._state_root = None
         self._owner = None
         self._executor = None
@@ -98,9 +105,10 @@ class HostConstructionBackend:
 
     @classmethod
     def from_config(cls, workspace, native_root, value, *, assets_factory=None):
-        config = fields(value, {"intent_model", "binding_data"}, {"logic_checkpoint", "runtime"})
+        config = fields(value, {"intent_model", "binding_data"}, {"logic_checkpoint", "runtime", "reference_id"})
         workspace = Path(workspace).resolve()
-        paths = {name: _workspace_file(workspace, config[name]) for name in config.keys() - {'runtime'}}
+        paths = {name: _workspace_file(workspace, config[name])
+                 for name in config.keys() - {"runtime", "reference_id"}}
         try:
             classifier = LinearIntentClassifier.load(paths["intent_model"])
         except (OSError, ContractError) as error:
@@ -112,7 +120,7 @@ class HostConstructionBackend:
                 return BuildAssets(native_root)
 
         backend = cls(classifier, assets_factory=assets_factory, logic_checkpoint=paths.get("logic_checkpoint"),
-                      runtime=config.get('runtime'))
+                      runtime=config.get('runtime'), reference_id=config.get("reference_id"))
         backend._binding_path = paths["binding_data"]
         return backend
 
@@ -189,6 +197,11 @@ class HostConstructionBackend:
         return assets, ConstructionController(adapter, binder, self._coordinator)
 
     def _execute(self, controller, session, base, scopes, **options):
+        if self._reference_id is not None:
+            from .construction_progress import host_construction_quality
+
+            options["quality_factory"] = lambda: host_construction_quality(
+                session.task, catalog=controller.layer_adapter.catalog, reference_id=self._reference_id)
         result = controller.run(session, scopes=scopes, base=base, verifier=None, cb_authorized=False, **options)
         result.update(classification=session.classification.to_dict(), native_execution=False,
                       training_performed=False, coordinator_ledger_submission=False,
@@ -231,7 +244,11 @@ class HostConstructionBackend:
             self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='construction')
 
     def _host_binding(self):
-        return digest(dict(directory=str(self._state_root), classifier=self.classifier.sha256, runtime=self._runtime))
+        binding = dict(directory=str(self._state_root), classifier=self.classifier.sha256, runtime=self._runtime)
+        if self._reference_path is not None:
+            binding["reference_id"] = self._reference_id
+            binding["reference_source_sha256"] = sha256(self._reference_path.read_bytes()).hexdigest()
+        return digest(binding)
 
     def _checkpoint_path(self, session_id):
         if not isinstance(session_id, str) or re.fullmatch(r'construction-[0-9a-f]{32}', session_id) is None:

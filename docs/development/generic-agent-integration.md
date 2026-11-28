@@ -304,7 +304,7 @@ PYTHONPATH=src /workspace/YGO-Kito/.venv/bin/python -m ygo_kito agent-serve \
 }
 ```
 
-`intent_model` 和 `binding_data` 必需，`logic_checkpoint` 与 `runtime` 可省略。文件路径含符号链接解析后须位于 workspace 内。分类器在宿主配置时加载，卡库和审核表在构筑时加载。省略图检查点时使用明示的随机初始化评分器。已有检查点需要任务、图词表与特征绑定一致。
+`intent_model` 和 `binding_data` 必需，`logic_checkpoint`、`runtime` 与 `reference_id` 可省略。文件路径含符号链接解析后须位于 workspace 内。分类器在宿主配置时加载，卡库和审核表在构筑时加载。省略图检查点时使用明示的随机初始化评分器。已有检查点需要任务、图词表与特征绑定一致。宿主通过 `reference_id` 绑定既有 `configs/user-deck-references` 对照，候选与参考分别评价，检查点身份包含参考文件摘要。
 
 持久会话默认 `development`，每片 30 秒、4 轮，开发模式按片持续推进。`online` 可配置总时间，默认 600 秒，到期停止新增候选，完成在途评价和准入。`iterations` 接受 1 到 64。`seconds` 仅适用于 `online`，续接使用剩余预算。配置由宿主选择。
 
