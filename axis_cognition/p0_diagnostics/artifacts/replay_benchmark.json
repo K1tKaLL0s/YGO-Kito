@@ -1,0 +1,55 @@
+{
+  "schema_version": "1.3.2",
+  "replay_dir": "N:\\YGO-Kito\\Replay\\replays",
+  "total_replay_files": 153512,
+  "stratified_sample_size": 100,
+  "note": "Read-only YRP1/YRP2 header+deck+response-frame decoding benchmark (CPU Python); full core duel replay is gated separately in cb_solver_audit.",
+  "benchmarks": {
+    "workers_2": {
+      "sample_size": 100,
+      "passed": 100,
+      "pass_rate": 1.0,
+      "complete_response_streams": 100,
+      "wall_seconds": 0.1249,
+      "throughput_replays_per_sec": 800.68,
+      "mean_ms": 2.325,
+      "p50_ms": 2.201,
+      "p95_ms": 3.392,
+      "formats": {
+        "yrp2": 100
+      },
+      "failure_reasons": {}
+    },
+    "workers_4": {
+      "sample_size": 100,
+      "passed": 100,
+      "pass_rate": 1.0,
+      "complete_response_streams": 100,
+      "wall_seconds": 0.1115,
+      "throughput_replays_per_sec": 896.97,
+      "mean_ms": 3.829,
+      "p50_ms": 2.736,
+      "p95_ms": 7.885,
+      "formats": {
+        "yrp2": 100
+      },
+      "failure_reasons": {}
+    },
+    "workers_8": {
+      "sample_size": 100,
+      "passed": 100,
+      "pass_rate": 1.0,
+      "complete_response_streams": 100,
+      "wall_seconds": 0.0893,
+      "throughput_replays_per_sec": 1119.93,
+      "mean_ms": 5.891,
+      "p50_ms": 5.54,
+      "p95_ms": 11.483,
+      "formats": {
+        "yrp2": 100
+      },
+      "failure_reasons": {}
+    }
+  },
+  "admission_decision": "PASS"
+}

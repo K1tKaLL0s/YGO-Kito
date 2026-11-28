@@ -7,6 +7,7 @@ context vary. Native ABI/response handling stays in the existing adapter.
 
 from copy import deepcopy
 from dataclasses import asdict, replace
+from functools import cached_property
 import hashlib
 import inspect
 from pathlib import Path
@@ -14,7 +15,7 @@ import pickle
 
 from .agent_registry import RUNTIME_POOLS, identifier
 from .build_contracts import DeckParts, digest
-from .build_pipeline import BuildAssets
+from .build_pipeline import BuildAssets, CatalogNativeEngine
 from .contracts import Versions
 from .deck_intake import PERIODS, _date, _environment, cutoff_timing
 from .deck_profile import validate_deck_parts, validate_profile
@@ -54,6 +55,8 @@ class PeriodBuildAssets(BuildAssets):
     rules remain unverified, including after a successful native fixture.
     """
 
+    rule_authority = "locked_period_core"
+
     def __init__(self, root, period_id, environment, workspace, *, adapter_revision=5, evidence_source="user_supplied"):
         member(period_id, "training period", PERIODS)
         integer(adapter_revision, "period adapter revision", 1, 5)
@@ -69,6 +72,10 @@ class PeriodBuildAssets(BuildAssets):
         if parsed is None:
             raise ContractError("period catalog/release/banlist evidence is incomplete or invalid")
         super().__init__(root)
+        supplement = self.receipt.get("period_script_lock")
+        if supplement is not None and (supplement["period_id"] != period_id or
+                supplement["source_date"] > environment["release_cutoff"]):
+            raise ContractError("native script supplement is outside the selected period or cutoff")
         if (evidence["artifacts"]["catalog"]["sha256"] != self.receipt["resources"]["cards"] or
                 evidence["artifacts"]["banlist"]["sha256"] != self.receipt["resources"]["banlist"]):
             raise ContractError("period catalog/banlist must match the actual pinned native resources")
@@ -166,6 +173,26 @@ class PeriodBuildAssets(BuildAssets):
             raise ContractError("period engine cannot use another physical resource root")
         return PeriodNativeEngine(self, **options)
 
+    @property
+    def construction_rules(self):
+        from .construction_native import NativeRuleChecks
+
+        if not hasattr(self, "_construction_rules"):
+            self._construction_rules = NativeRuleChecks(self)
+        return self._construction_rules
+
+    @cached_property
+    def native_registration_source(self):
+        from .native_registrations import NativeRegistrationSource
+
+        return NativeRegistrationSource(self)
+
+    @cached_property
+    def construction_rule_trace(self):
+        from .native_rule_trace import NativeRuleTraceSource
+
+        return NativeRuleTraceSource(self)
+
     def bind_rule_opponent(self, profile, opponent_id, *, seat=1, driver_version=LOCAL_DRIVERS[0], source=None):
         self.assert_integrity(physical=False)
         source = source or ("engineering_fixture" if self.evidence_source == "engineering_fixture" else "user_provided")
@@ -250,7 +277,7 @@ class PeriodBuildAssets(BuildAssets):
             driver_version=binding["driver_version"], source=binding["source"])
 
 
-class PeriodNativeEngine(NativeNormalEngine):
+class PeriodNativeEngine(CatalogNativeEngine):
     def __init__(self, assets, *, deck_profile, scenario="effect-duel", **options):
         if not isinstance(assets, PeriodBuildAssets) or scenario not in ("effect-duel", "conditional-cb"):
             raise ContractError("period native execution requires typed assets and an explicit effect-duel profile")
@@ -259,14 +286,10 @@ class PeriodNativeEngine(NativeNormalEngine):
         assets.assert_integrity()
         profile = assets.validate_profile(deck_profile)
         self._period_assets = assets
-        super().__init__(assets.root, scenario=scenario, deck_profile=profile, **options)
+        super().__init__(assets, scenario=scenario, deck_profile=profile, **options)
         self.context = replace(self.context, versions=Versions.from_dict(assets.environment["versions"]))
         self.period_context = deepcopy(assets.period_context)
         self.historical_rules_verified = False
-
-    def _deck_limits(self):
-        return dict(self._period_assets.limits)
-
 
 class PeriodRuleOpponent(FrozenOpponent):
     """The existing visible rule policy with a real period-bound frozen profile.

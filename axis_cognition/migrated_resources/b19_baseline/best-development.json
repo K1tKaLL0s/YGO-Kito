@@ -1,0 +1,31 @@
+{
+  "binding": {
+    "calibration": "aef7de009be5d1bad79f7e6b07502400fc983ba62819fc2b3350b17fb70f7c4b",
+    "dataset": "9dd3466d5dd8ce6584321967e1a265c3d5c732ed5f5440ca48e29b7a1ec82083",
+    "recipe": "48c0c0fd47eb87613e45643547b14a32484a608e2ee5c4799e60cdc7d6f18cb5",
+    "split": "0146acdaa6e6fd6a0f2a20af2a46c54f99f4ca91a6fa521bfc1d52f30476f310"
+  },
+  "file": "checkpoint-e0018-b0000000-s000000540-f0.pt",
+  "scope": "development only",
+  "score": 0.9252141530724143,
+  "tasks": [
+    "legacy:large_axis",
+    "legacy:small_axis",
+    "legacy:strategic_core",
+    "legacy:support_role",
+    "legacy:generic_utility",
+    "legacy:compatibility",
+    "legacy:pairs",
+    "mechanism",
+    "axis_membership",
+    "axis_function",
+    "function_role",
+    "contribution",
+    "pair_relation",
+    "axis_position",
+    "axis_origin",
+    "transferability",
+    "receiver_compatibility",
+    "copy_preference"
+  ]
+}

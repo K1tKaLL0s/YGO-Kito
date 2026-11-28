@@ -8,15 +8,183 @@ from .validation import ContractError
 FUNCTIONAL_GATE_VERSION = 'construction-before-cb-v3'
 GATE_VERSION = FUNCTIONAL_GATE_VERSION
 REFERENCE_STAGE_VERSION = 'construction-reference-stage-v1'
+FEEDBACK_HARD_CHECK_VERSION = 'construction-feedback-hard-check-v1'
 
 
-def resumable_optimizer_phase(phase):
-    """Keep reselection evidence without copying the slice's learning batch."""
-    saved = {k: v for k, v in phase.items() if k != 'stage_3'}
-    if 'stage_3' in phase:
-        saved['stage_3'] = {k: v for k, v in phase['stage_3'].items()
-                            if k not in ('learning_candidates', 'portfolio')}
+def feedback_hard_check(task, deck, assets, *, candidate_version=1):
+    """Post-admission hard check for feedback revisions: legality and task hard constraints only, 0 static scoring."""
+    from collections import Counter
+    reasons = []
+    if not isinstance(deck, DeckParts):
+        try:
+            deck = DeckParts.from_dict(deck)
+        except ContractError as error:
+            reasons.append('invalid_deck_structure:' + str(error))
+            return dict(version=FEEDBACK_HARD_CHECK_VERSION, passed=False, reasons=reasons,
+                task_sha256=task.sha256, deck_sha256=digest(deck),
+                candidate_version=max(1, int(candidate_version or 1)), static_scoring_calls=0)
+    try:
+        assets.validate(task, deck)
+    except ContractError as error:
+        reasons.append('original_constraints:' + str(error))
+    main_counts = Counter(deck.main)
+    present_ids = set(deck.main + deck.extra)
+    route_goal = task.goal.get('route_goal')
+    if isinstance(route_goal, dict):
+        if route_goal.get('card_id') not in present_ids:
+            reasons.append('original_goal:route_goal_card_missing')
+        opening = Counter((route_goal.get('starting_conditions') or {}).get('requires_opening_hand', ()))
+        if opening - main_counts:
+            reasons.append('original_goal:opening_hand_missing')
+    for key in ('required_activations', 'required_chain_resolutions'):
+        missing = sorted(set(task.goal.get(key, ())) - present_ids)
+        if missing:
+            reasons.append(f'original_goal:{key}_missing:' + ','.join(map(str, missing)))
+    return dict(
+        version=FEEDBACK_HARD_CHECK_VERSION,
+        passed=not reasons,
+        reasons=reasons,
+        task_sha256=task.sha256,
+        deck_sha256=digest(deck.to_dict()),
+        candidate_version=max(1, int(candidate_version or 1)),
+        static_scoring_calls=0,
+    )
+
+
+def is_initial_admitted(state, task_sha256):
+    """Return whether this task has already completed initial S3-S5 admission."""
+    if not isinstance(state, dict):
+        return False
+    initial = state.get('initial_admission')
+    if (isinstance(initial, dict)
+            and initial.get('version') == FUNCTIONAL_GATE_VERSION
+            and initial.get('task_sha256') == task_sha256
+            and (initial.get('gate') or {}).get('status') == 'passed'
+            and initial.get('deck_sha256') == (initial.get('gate') or {}).get('deck_sha256')):
+        return True
+    gate = state.get('gate')
+    return (
+        state.get('status') == 'passed'
+        and isinstance(gate, dict)
+        and gate.get('version') == FUNCTIONAL_GATE_VERSION
+        and gate.get('status') == 'passed'
+        and gate.get('task_sha256') == task_sha256
+    )
+
+
+def goal_effect_draft(session, *, record=False):
+    """Recover the goal graph actually handed to construction, including after a pause."""
+    if record:
+        logic_sha256 = session.logic.sha256
+    else:
+        marker = next((event for event in reversed(session.history)
+                       if event.get('stage') == 'effect_draft_handoff'), None)
+        if marker is None:
+            return None
+        logic_sha256 = marker['logic_sha256']
+    event = next((row for row in reversed(session.history) if row.get('stage') == 1
+                  and row.get('role') == 'build_goal' and row.get('logic_sha256') == logic_sha256), None)
+    if event is None:
+        return None
+    logic = event['logic']
+    if getattr(session, 'construction_request', None) and not any(
+            tag['dimension'] == 'effect' for node in logic['nodes'] for tag in node['tags']):
+        return None
+    if record:
+        session.history.append(dict(stage='effect_draft_handoff', logic_sha256=logic_sha256))
+    return dict(logic=deepcopy(logic), logic_sha256=logic_sha256,
+                goal_sha256=session.goal_sha256, unfilled=dict(session.task.sizes))
+
+
+def compact_optimizer_phase(phase, *, task=None, _comparisons=None):
+    """Keep round results without inventories, reversible edits, or search work."""
+    if phase is None:
+        return None
+    keys = ('phase_number', 'role', 'responsibility', 'optimization_iteration',
+            'input_candidate_version', 'output_candidate_version', 'parameter_update_performed',
+            'acceptance', 'stage_1', 'effect_draft', 'unfilled', 'input_deck_sha256', 'proposal_deck_sha256',
+            'reference_feedback', 'admission_mode', 'static_scoring_calls', 'feedback_hard_check',
+            'feedback_duel_comparison')
+    saved = {key: phase[key] for key in keys if key in phase}
+    if 'stage_2' in phase:
+        saved['stage_2'] = {'status': phase['stage_2'].get('status')}
+    if phase.get('graph_model_selection') is not None:
+        selection = phase['graph_model_selection']
+        keys = ('selection', 'scores', 'selected_index', 'graph_sha256', 'model_sha256',
+                'graph_role_update_count', 'binding_counterexample_exploration')
+        saved['graph_model_selection'] = {key: selection[key] for key in keys if key in selection}
+    for key in ('input_deck', 'proposal_deck'):
+        if phase.get(key) is not None:
+            saved[key + '_sha256'] = digest(phase[key])
+    gate = phase.get('gate')
+    if gate:
+        saved['gate'] = {k: gate[k] for k in ('status', 'outcome', 'reasons', 'deck_sha256',
+                                              'candidate_version', 'evaluation_complete') if k in gate}
+    stage = phase.get('stage_3')
+    if stage is None:
+        return saved
+    keys = ('status', 'selection_complete', 'selected_attempt_index', 'evaluation_cursor',
+            'ranking', 'candidate_count', 'strict_quality_pairs', 'engine_validation_performed')
+    reduced = {key: stage[key] for key in keys if key in stage}
+    if 'attempts' in stage:
+        reduced['engine_validation_performed'] = any(
+            attempt.get('engine_validation', {}).get('status', 'not_run') != 'not_run'
+            for attempt in stage['attempts'])
+    trace = stage.get('candidate_trace')
+    if trace is not None:
+        keys = ('candidate_index', 'deck_sha256', 'strategy', 'model_score_uncalibrated',
+                'evaluation_status', 'quality_evaluation_id', 'status', 'selected', 'reference_delta',
+                'graph_binding_unresolved')
+        candidates = []
+        for row in trace.get('candidates', ()):
+            item = {key: row[key] for key in keys if key in row}
+            inventory = row.get('recognition_inventory')
+            if inventory is not None:
+                item['deck_sha256'] = digest(inventory)
+            quality = row.get('quality_summary')
+            if quality:
+                item['quality_summary'] = {key: quality[key] for key in
+                    ('value', 'min', 'max', 'complete', 'scope_complete', 'unit') if key in quality}
+            candidates.append(item)
+        generation = trace.get('generation', {})
+        counts = {key: value for key, value in generation.items() if type(value) is int}
+        reduced['candidate_trace'] = dict(candidates=candidates, generation=counts,
+            candidate_order=trace.get('candidate_order'), selected_candidate_index=trace.get('selected_candidate_index'))
+        reduced['candidate_count'] = len(candidates)
+    if task is not None and stage.get('learning_candidates'):
+        from .construction_learning import quality_pair_receipts
+        reduced['strict_quality_pairs'] = quality_pair_receipts(task, stage, _comparisons=_comparisons)
+    summary = phase.get('quality_summary')
+    if summary:
+        saved['quality_summary'] = {key: summary[key] for key in
+            ('value', 'min', 'max', 'complete', 'unit', 'evaluation_id') if key in summary}
+    saved['stage_3'] = reduced
     return saved
+
+
+def compact_construction_candidate(candidate):
+    if candidate is None:
+        return None
+    return {key: value for key, value in candidate.items()
+            if key not in ('changes', 'generation', 'protected_package')}
+
+
+def compact_completed_progress(state):
+    """Discard spent candidate inventories; the active batch can still resume."""
+    state['candidate'] = compact_construction_candidate(state['candidate'])
+    state['retained_candidates'] = []
+    if state['candidate_version'] > 1:
+        state.pop('skeleton', None)
+    state['last_optimizer_phase'] = compact_optimizer_phase(state.get('last_optimizer_phase'))
+
+
+def construction_report(result):
+    """The kernel owns the resumable work; the report keeps the working result."""
+    report = {key: value for key, value in result.items()
+              if key not in ('continuation', 'retained_candidates', 'verified_best')}
+    if report.get('best') is not None:
+        report.pop('construction_candidate', None)
+    return report
 
 
 def invalidate_reference_evaluation(state):
@@ -65,17 +233,48 @@ def specified_course_reference(period_id, theme_id):
 
 
 def host_construction_quality(task, *, period_id=None, theme_id=None, catalog=None,
-                              theme=None, goal_tags=(), reference_id=None):
+                              theme=None, goal_tags=(), reference_id=None, interruption_bonus=False,
+                              scoring_profile=None):
     """Fix automatic goals before candidate generation; references are explicit."""
-    from .construction_quality import FUNCTIONAL_QUALITY_VERSION, FUNCTION_DICTIONARY_VERSION, FUNCTIONAL_SCOPE
+    from .construction_quality import (
+        DEAD_PENALTY_TWO_BAND, FUNCTIONAL_QUALITY_VERSION, FUNCTIONAL_QUALITY_VERSION_V5,
+        FUNCTION_DICTIONARY_VERSION, FUNCTIONAL_SCOPE,
+        INTERRUPTION_HAS_WEIGHT, INTERRUPTION_SUPPORTED_WEIGHT,
+        copy_discount_defaults, side_scoring_defaults, volume_utility_defaults,
+    )
     from .construction_theme import derive_theme_profile, automatic_rules
+    if type(interruption_bonus) is not bool:
+        raise ContractError('interruption_bonus requires a bool')
+    if scoring_profile not in (None, 'legacy', 'v11p'):
+        raise ContractError('unsupported construction scoring profile')
     profile = derive_theme_profile(task, catalog, theme=theme, theme_id=theme_id, goal_tags=goal_tags)
-    policy = dict(version='construction-host-functional-v2', source='host:2026-11-08-construction-formal-plan',
-        metrics=[],quality=dict(evaluator_version=FUNCTIONAL_QUALITY_VERSION,
-            function_dictionary_version=FUNCTION_DICTIONARY_VERSION,theme_rules=automatic_rules(profile),
-            theme_profile=profile,
-            side_directions={'going_first':.5,'going_second':.5},required_scope=list(FUNCTIONAL_SCOPE)),
-        **{'pass':{'mode':'none'}})
+    quality_spec = dict(
+        evaluator_version=FUNCTIONAL_QUALITY_VERSION_V5 if interruption_bonus else FUNCTIONAL_QUALITY_VERSION,
+        function_dictionary_version=FUNCTION_DICTIONARY_VERSION, theme_rules=automatic_rules(profile),
+        theme_profile=profile,
+        side_directions={'going_first': .5, 'going_second': .5}, required_scope=list(FUNCTIONAL_SCOPE),
+    )
+    if interruption_bonus:
+        quality_spec['interruption_bonus'] = {
+            'has_interruption_weight': INTERRUPTION_HAS_WEIGHT,
+            'supported_interruption_weight': INTERRUPTION_SUPPORTED_WEIGHT,
+        }
+    source = 'host:2026-11-08-construction-formal-plan'
+    if scoring_profile == 'v11p':
+        quality_spec['side_scoring'] = side_scoring_defaults()
+        quality_spec['side_weight'] = 0.75
+        quality_spec['dead_penalty'] = {
+            'mode': DEAD_PENALTY_TWO_BAND,
+            'start': 1.0,
+            'step': 0.5,
+            'threshold': 5,
+            'high': 40.0,
+        }
+        quality_spec['volume_utility'] = volume_utility_defaults()
+        quality_spec['copy_discount'] = copy_discount_defaults()
+        source = 'host:2026-11-25-construction-v11p'
+    policy = dict(version='construction-host-functional-v2', source=source,
+        metrics=[], quality=quality_spec, **{'pass': {'mode': 'none'}})
     reference = None
     ref_id = reference_id or specified_course_reference(period_id, theme_id)
     if ref_id:
@@ -153,8 +352,12 @@ def _quality_binding(policy, quality, deck, comparisons=None):
         return {'required': False}
     if quality is None:
         return {'required': True, 'present': False}
-    from .construction_quality import FUNCTIONAL_QUALITY_VERSION, EvaluationComparisons
-    if not isinstance(quality, dict) or quality.get('version') != FUNCTIONAL_QUALITY_VERSION:
+    from .construction_quality import (
+        FUNCTIONAL_QUALITY_VERSION, SUPPORTED_FUNCTIONAL_QUALITY_VERSIONS, EvaluationComparisons,
+    )
+    expected_version = (policy.get('quality') or {}).get('evaluator_version') or FUNCTIONAL_QUALITY_VERSION
+    if (not isinstance(quality, dict) or quality.get('version') not in SUPPORTED_FUNCTIONAL_QUALITY_VERSIONS
+            or quality.get('version') != expected_version):
         raise ContractError('legacy quality requires semantic reevaluation')
     if (not isinstance(quality, dict) or quality.get('layer') != 'quality'
             or quality.get('policy_version') != policy['version']
@@ -181,7 +384,8 @@ def _quality_binding(policy, quality, deck, comparisons=None):
         partial_items=total['partial_items'], total_status=total['status'])
 
 
-def _functional_gate(task, deck, assets, evaluation, policy, candidate_version, quality, reference_quality, comparisons):
+def _functional_gate(task, deck, assets, evaluation, policy, candidate_version, quality,
+                     reference_quality, comparisons, *, reference_validated=False):
     from .construction_inventory import InventoryDependencies
     from .effect_mechanisms import MechanismCatalog
     reasons, metrics = [], []
@@ -206,12 +410,19 @@ def _functional_gate(task, deck, assets, evaluation, policy, candidate_version, 
             reasons.append('quality_assets_changed')
         if not quality['complete']:
             reasons.append('quality_evaluation_incomplete')
+        reasons.extend('card_effect_coverage_unresolved:' + key for key in quality['total']['partial_items'])
+        reasons.extend('quality_scope_unresolved:' + scope for scope in quality['deferred'])
         for row in quality['hard_requirements']:
             if row['status'] != 'satisfied':
                 reasons.append('required_function:' + row['requirement_id'] + ':' + row['status'])
     # All optional deficits remain available for repair; only original hard
     # requirements above veto admission independently of S.
-    dependencies = InventoryDependencies(MechanismCatalog(assets, task.pool)).evaluate(deck)
+    if getattr(assets, "rule_authority", None) == "locked_period_core":
+        dependencies = dict(kind="native_construction_inventory",
+            uses=(quality or {}).get("condition_applicability", []),
+            uncovered_cards=(quality or {}).get("total", {}).get("partial_items", []))
+    else:
+        dependencies = InventoryDependencies(MechanismCatalog(assets, task.pool)).evaluate(deck)
     for row in policy['metrics']:
         value = _quality_source(quality if row['path'][0] == 'quality' else evaluation, row['path']) if (quality if row['path'][0] == 'quality' else evaluation) else None
         known = type(value) in (int, float) and math.isfinite(value)
@@ -233,16 +444,20 @@ def _functional_gate(task, deck, assets, evaluation, policy, candidate_version, 
             _quality_binding(policy, reference_quality, reference_deck, comparisons)
             if reference_quality['task_sha256'] != task.sha256:
                 raise ContractError('reference belongs to another original task')
-            try:
-                assets.validate(task, reference_deck)
-            except ContractError as error:
-                reasons.append('reference_invalid:' + str(error))
+            if not reference_validated:
+                try:
+                    assets.validate(task, reference_deck)
+                except ContractError as error:
+                    reasons.append('reference_invalid:' + str(error))
             if quality is not None:
                 bounds = comparisons.delta(reference_quality, quality, declared['minimum_reference_ratio'])
                 line.update(delta=bounds, reference_evaluation_id=reference_quality['evaluation_id'],
                     candidate_evaluation_id=quality['evaluation_id'])
                 line['status'] = ('passed' if bounds['lower'] is not None and bounds['lower'] >= 0 else
                                   'failed' if bounds['upper'] is not None and bounds['upper'] < 0 else 'unknown')
+                native_rules = getattr(assets, 'construction_rules', None)
+                if native_rules is not None and 'native_rule_evidence' in quality and 'native_rule_evidence' in reference_quality:
+                    native_rules.record_comparison(quality, reference_quality, bounds)
             if not reference_quality.get('complete'):
                 reasons.append('reference_evaluation_incomplete')
             if any(r['status'] != 'satisfied' for r in reference_quality.get('hard_requirements', ())):
@@ -258,11 +473,16 @@ def _functional_gate(task, deck, assets, evaluation, policy, candidate_version, 
     gate['outcome'] = gate_outcome(gate)
     gate['evaluation_complete'] = bool(quality and quality['complete'] and (
         declared['mode'] != 'reference_ratio' or reference_quality and reference_quality['complete']))
+    gate['static_completeness'] = {role: dict(complete=q['complete'], scope_complete=q['scope_complete'],
+        unresolved=len(q['unknowns']), deferred=q['deferred'], partial=q['total']['partial_items'],
+        hard_requirements=q['hard_requirements'], rule_evidence=sorted({row['rule'] for row in
+            q.get('condition_applicability', ()) if row['status'] == 'inventory_present'}))
+        for role, q in (('candidate', quality), ('reference', reference_quality)) if q is not None}
     return gate
 
 
 def construction_gate(task, deck, assets, evaluation, *, policy=None, candidate_version=0, quality=None,
-                      reference_quality=None, _comparisons=None):
+                      reference_quality=None, _comparisons=None, _reference_validated=False):
     policy = quality_policy(policy)
     if policy is None:
         return dict(version=FUNCTIONAL_GATE_VERSION, task_sha256=task.sha256, deck_sha256=digest(deck.to_dict()),
@@ -270,7 +490,8 @@ def construction_gate(task, deck, assets, evaluation, *, policy=None, candidate_
             reasons=['quality_policy_unconfigured'], quality_binding={'required':True,'present':False}, cb_result_used=False)
     from .construction_quality import EvaluationComparisons
     return _functional_gate(task, deck, assets, evaluation, policy, candidate_version, quality,
-                            reference_quality, _comparisons or EvaluationComparisons())
+                            reference_quality, _comparisons or EvaluationComparisons(),
+                            reference_validated=_reference_validated)
 
 
 def record_reference_attempt(state, gate):
@@ -351,20 +572,66 @@ def restore_progress(session, value, assets, *, policy=None, _comparisons=None):
                     'main_axis' if feedback['consecutive_below_reference'] == 2 else
                     'secondary_axes' if feedback['consecutive_below_reference'] == 3 else 'generic')):
             raise ContractError('saved reference feedback differs from its completed comparisons')
-    from .construction_quality import FUNCTIONAL_QUALITY_VERSION, EvaluationComparisons, restore_comparison_progress
+    from .construction_quality import (
+        SUPPORTED_FUNCTIONAL_QUALITY_VERSIONS, EvaluationComparisons, restore_comparison_progress,
+    )
     comparisons = _comparisons or EvaluationComparisons()
-    functional = ((state.get('quality_policy') or {}).get('quality') or {}).get('evaluator_version') == FUNCTIONAL_QUALITY_VERSION
+    expected_quality_version = ((state.get('quality_policy') or {}).get('quality') or {}).get('evaluator_version')
+    functional = expected_quality_version in SUPPORTED_FUNCTIONAL_QUALITY_VERSIONS
+    initial_admission = state.get('initial_admission')
+    if initial_admission is not None:
+        init_gate = initial_admission.get('gate') if isinstance(initial_admission, dict) else None
+        if (not isinstance(initial_admission, dict)
+                or initial_admission.get('version') != FUNCTIONAL_GATE_VERSION
+                or initial_admission.get('task_sha256') != session.task.sha256
+                or not isinstance(init_gate, dict) or init_gate.get('status') != 'passed'
+                or init_gate.get('task_sha256') != session.task.sha256
+                or init_gate.get('deck_sha256') != initial_admission.get('deck_sha256')):
+            raise ContractError('saved initial admission differs from original task or gate')
+    feedback_mode = state.get('admission_mode') == 'feedback_revision'
+    if feedback_mode:
+        if not is_initial_admitted(state, session.task.sha256):
+            raise ContractError('feedback revision requires a prior initial admission')
+        hc = state.get('feedback_hard_check')
+        if (not isinstance(hc, dict) or hc.get('version') != FEEDBACK_HARD_CHECK_VERSION
+                or hc.get('task_sha256') != session.task.sha256
+                or hc.get('static_scoring_calls') != 0):
+            raise ContractError('saved feedback revision lost its hard check binding')
     deck = DeckParts.from_dict(state['candidate']['deck'])
     (assets.validate_skeleton if state['candidate'].get('layer_evaluation') is None else assets.validate)(session.task, deck)
     if state['candidate'].get('deck_sha256') != digest(deck.to_dict()):
         raise ContractError('construction continuation candidate binding differs')
-    handoffs=state.get('handoffs',[])
-    if (not handoffs or handoffs[0]['role'] != 'build_goal'
+    pending_revision = state.get('pending_duel_revision')
+    if pending_revision is not None:
+        proposal = pending_revision['candidate']
+        handoff = pending_revision['handoff']
+        post = state.get('post_admission_feedback') or {}
+        revised = DeckParts.from_dict(proposal['deck'])
+        expected = feedback_hard_check(session.task, revised, assets, candidate_version=state['candidate_version'] + 1)
+        if (not feedback_mode or state['status'] == 'passed' or not expected['passed']
+                or expected != proposal.get('feedback_hard_check') or expected != state['feedback_hard_check']
+                or post.get('trigger_kind') != 'duel' or post.get('active_deck') != deck.to_dict()
+                or post.get('active_deck_sha256') != state['candidate']['deck_sha256']
+                or post.get('revised_deck_sha256') != expected['deck_sha256']
+                or proposal.get('deck_sha256') != expected['deck_sha256']
+                or handoff != dict(role='build_optimizer', candidate_version=expected['candidate_version'],
+                    input_deck_sha256=state['candidate']['deck_sha256'], output_deck_sha256=expected['deck_sha256'])):
+            raise ContractError('pending duel verification differs from the active deck or proposal')
+    handoffs = state.get('handoffs', [])
+    first = handoffs[0] if handoffs else {}
+    if first.get('role') == 'build_optimizer':
+        draft = goal_effect_draft(session)
+        if (draft is None or first.get('input_draft_sha256') != draft['logic_sha256']
+                or first.get('candidate_version') != 1 or first.get('input_deck_sha256') is not None
+                or state['iteration'] == 0 and draft['logic_sha256'] != session.logic.sha256):
+            raise ContractError('construction continuation lost its optimizer input draft')
+    if (first.get('role') not in ('build_goal', 'build_optimizer')
             or any(r['role'] != 'build_optimizer' for r in handoffs[1:])
             or any(b['input_deck_sha256'] != a['output_deck_sha256'] for a,b in zip(handoffs,handoffs[1:]))
             or handoffs[-1]['output_deck_sha256'] != digest(deck.to_dict())
             or handoffs[-1]['candidate_version'] != state['candidate_version']):
         raise ContractError('construction continuation lost actual role handoff ancestry')
+    compact_completed_progress(state)
     if legacy:
         state.pop('reference_feedback', None)
         old_policy = state.get('quality_policy')
@@ -388,6 +655,7 @@ def restore_progress(session, value, assets, *, policy=None, _comparisons=None):
             row.update(evaluation_status='stale')
             row.pop('construction_gate',None)
             row.pop('quality_comparisons',None)
+        expected_quality_version = ((state.get('quality_policy') or {}).get('quality') or {}).get('evaluator_version')
         functional = state['quality_policy'] is not None
     if functional or state['schema_version'] == 3:
         policy_sha = digest(state.get('quality_policy'))
@@ -396,6 +664,12 @@ def restore_progress(session, value, assets, *, policy=None, _comparisons=None):
         from .effect_mechanisms import MechanismCatalog
         catalog = MechanismCatalog(assets, session.task.pool)
         asset_version = functional_asset_version(catalog)
+        native_rules = getattr(assets, 'construction_rules', None)
+
+        def frontier(inventory, role):
+            return (native_rules.frontier_binding(session.task, DeckParts.from_dict(inventory), role,
+                    state['quality_policy']) if native_rules is not None else None)
+
         pending = state.get('pending_quality')
         stage = state.get('pending_reference')
         selection_rows = []
@@ -434,7 +708,11 @@ def restore_progress(session, value, assets, *, policy=None, _comparisons=None):
                 assets.validate(session.task, DeckParts.from_dict(row['deck']))
             for key,work in list(pending.get('calculation_progress',{}).items()):
                 if (work.get('normalization_version')!=NORMALIZATION_VERSION
-                        or work.get('asset_version')!=asset_version):
+                        or work.get('asset_version')!=asset_version
+                        or getattr(catalog.assets, 'rule_authority', None) == 'locked_period_core'
+                        and work.get('inventory_binding') != reference_asset_binding(catalog,
+                            DeckParts.from_dict(pending['candidates'][int(key)]['deck']))
+                        or work.get('native_frontier') != frontier(pending['candidates'][int(key)]['deck'], 'candidate')):
                     del pending['calculation_progress'][key]
             for key, row in pending['evaluations'].items():
                 if row['layer_evaluation']['axis']['inventory'] != pending['candidates'][int(key)]['deck']:
@@ -448,6 +726,8 @@ def restore_progress(session, value, assets, *, policy=None, _comparisons=None):
         for row, selected in saved:
             quality = row.get('quality_evaluation')
             if quality is None:
+                if feedback_mode and row is state['candidate']:
+                    continue
                 if row.get('layer_evaluation') is not None:
                     row['evaluation_status'] = 'stale'
                     stale = True
@@ -456,14 +736,17 @@ def restore_progress(session, value, assets, *, policy=None, _comparisons=None):
             inventory = row.get('deck') or row['layer_evaluation']['axis']['inventory']
             if quality.get('deck_sha256') != digest(inventory) or quality.get('task_sha256') != session.task.sha256:
                 raise ContractError('saved quality belongs to another task/candidate')
-            if quality.get('version') == FUNCTIONAL_QUALITY_VERSION:
+            if quality.get('version') in SUPPORTED_FUNCTIONAL_QUALITY_VERSIONS:
                 comparisons.bind(quality)
-            outdated = (quality.get('version') != FUNCTIONAL_QUALITY_VERSION
+            outdated = (quality.get('version') != expected_quality_version
                 or quality.get('normalization_version') != NORMALIZATION_VERSION
                 or quality.get('function_dictionary_version') != (state.get('quality_policy') or {}).get('quality',{}).get('function_dictionary_version')
                 or quality.get('asset_version') != asset_version
+                or getattr(catalog.assets, 'rule_authority', None) == 'locked_period_core'
+                and quality.get('inventory_binding') != reference_asset_binding(catalog, DeckParts.from_dict(inventory))
+                or quality.get('native_rule_evidence', {}).get('frontier') != frontier(inventory, 'candidate')
                 or quality.get('policy_sha256') != policy_sha)
-            if not outdated:
+            if not outdated and getattr(catalog.assets, "rule_authority", None) != "locked_period_core":
                 outdated = any(e['record']['text_sha256'] != catalog.card(int(key.split(':')[1])).text_sha256
                     for key, detail in quality.get('coverage_details', {}).items() for e in detail.get('effects', ()))
             if outdated:
@@ -496,11 +779,12 @@ def restore_progress(session, value, assets, *, policy=None, _comparisons=None):
             if (reference.get('task_sha256') != session.task.sha256 or descriptor is None
                     or reference.get('deck_sha256') != descriptor['deck_sha256']):
                 raise ContractError('saved reference belongs to another task or specified listing')
-            if reference.get('version') == FUNCTIONAL_QUALITY_VERSION:
+            if reference.get('version') in SUPPORTED_FUNCTIONAL_QUALITY_VERSIONS:
                 comparisons.bind(reference)
             binding = state.get('reference_binding')
-            if (reference.get('version') != FUNCTIONAL_QUALITY_VERSION or reference.get('asset_version') != asset_version
+            if (reference.get('version') != expected_quality_version or reference.get('asset_version') != asset_version
                     or reference.get('normalization_version') != NORMALIZATION_VERSION
+                    or reference.get('native_rule_evidence', {}).get('frontier') != frontier(reference['inventory'], 'reference')
                     or reference.get('function_dictionary_version') != state['quality_policy']['quality']['function_dictionary_version']
                     or reference.get('policy_sha256') != policy_sha
                     or reference.get('logic_sha256') != digest(None)
@@ -515,25 +799,34 @@ def restore_progress(session, value, assets, *, policy=None, _comparisons=None):
             state.update(status='optimizing', gate=None, stop_reason='quality_reevaluation_required')
         state['schema_version'] = 3
     if state['status'] == 'passed':
-        gate=state.get('gate') or {}
-        if (gate.get('version') != (FUNCTIONAL_GATE_VERSION if functional else GATE_VERSION) or gate.get('status') != 'passed'
-                or gate.get('deck_sha256') != digest(deck.to_dict()) or gate.get('task_sha256') != session.task.sha256
-                or gate.get('candidate_version') != state['candidate_version'] or gate.get('policy') != state['quality_policy']):
-            raise ContractError('construction pass does not bind the saved candidate')
-        binding = gate.get('quality_binding') or {}
-        if binding.get('required'):
-            # A saved pass keeps the exact quality record it was earned with.
-            if not binding.get('present'):
-                raise ContractError('saved construction pass lost its quality evaluation')
-            current = _quality_binding(state['quality_policy'], state['candidate'].get('quality_evaluation'), deck, comparisons)
-            if (functional and current != binding or current.get('value') != binding.get('value')
-                    or current.get('complete') != binding.get('complete')):
-                raise ContractError('construction pass quality record changed after it was earned')
-        if functional and state['quality_policy']['pass']['mode'] == 'reference_ratio':
-            reference = state.get('reference_evaluation') or {}
-            line = next((m for m in gate['metrics'] if m.get('kind') == 'reference_ratio_pass_line'), {})
-            if not reference or line.get('reference_evaluation_id') != reference.get('evaluation_id'):
-                raise ContractError('saved construction pass lost its fixed reference evaluation')
+        if state.get('admission_mode') == 'feedback_revision':
+            hc = state.get('feedback_hard_check') or {}
+            if (hc.get('version') != FEEDBACK_HARD_CHECK_VERSION or hc.get('passed') is not True
+                    or hc.get('deck_sha256') != digest(deck.to_dict())
+                    or hc.get('task_sha256') != session.task.sha256
+                    or hc.get('candidate_version') != state['candidate_version']
+                    or hc.get('static_scoring_calls') != 0):
+                raise ContractError('feedback revision pass does not bind the saved hard check')
+        else:
+            gate=state.get('gate') or {}
+            if (gate.get('version') != (FUNCTIONAL_GATE_VERSION if functional else GATE_VERSION) or gate.get('status') != 'passed'
+                    or gate.get('deck_sha256') != digest(deck.to_dict()) or gate.get('task_sha256') != session.task.sha256
+                    or gate.get('candidate_version') != state['candidate_version'] or gate.get('policy') != state['quality_policy']):
+                raise ContractError('construction pass does not bind the saved candidate')
+            binding = gate.get('quality_binding') or {}
+            if binding.get('required'):
+                # A saved pass keeps the exact quality record it was earned with.
+                if not binding.get('present'):
+                    raise ContractError('saved construction pass lost its quality evaluation')
+                current = _quality_binding(state['quality_policy'], state['candidate'].get('quality_evaluation'), deck, comparisons)
+                if (functional and current != binding or current.get('value') != binding.get('value')
+                        or current.get('complete') != binding.get('complete')):
+                    raise ContractError('construction pass quality record changed after it was earned')
+            if functional and state['quality_policy']['pass']['mode'] == 'reference_ratio':
+                reference = state.get('reference_evaluation') or {}
+                line = next((m for m in gate['metrics'] if m.get('kind') == 'reference_ratio_pass_line'), {})
+                if not reference or line.get('reference_evaluation_id') != reference.get('evaluation_id'):
+                    raise ContractError('saved construction pass lost its fixed reference evaluation')
     session.construction_progress = state
 
 
@@ -549,6 +842,10 @@ def revise_quality_policy(session, policy):
     state.setdefault('policy_revisions', []).append(dict(before=digest(old), after=digest(policy)))
     invalidate_reference_evaluation(state)
     _reopen_reference_batch(state)
+    state.pop('initial_admission', None)
+    state.pop('admission_mode', None)
+    state.pop('feedback_hard_check', None)
+    state.pop('post_admission_feedback', None)
     state.update(quality_policy=policy, status='optimizing', gate=None,
                  schema_version=3, stop_reason='quality_policy_revised')
     for row in [state['candidate'], *state.get('retained_candidates', [])]:
@@ -566,13 +863,19 @@ def revise_quality_policy(session, policy):
 
 def record_optimization_feedback(session, value):
     required = {'feedback_id', 'source', 'task_sha256', 'candidate_sha256', 'issue'}
+    optional = {'suggested_package', 'revised_deck', 'trigger_kind'}
     if (not isinstance(value, dict) or required - value.keys()
-            or set(value) - required - {'suggested_package'}
-            or value['source'] not in ('coordinator', 'duel', 'external_ai')
+            or set(value) - required - optional
+            or value['source'] not in ('coordinator', 'duel', 'external_ai', 'basic_cb')
             or value['task_sha256'] != session.task.sha256
             or any(not isinstance(value[k], str) or not value[k].strip() for k in required)
             or len(value['candidate_sha256']) != 64):
         raise ContractError('optimization feedback requires source, task, candidate and issue')
+    trigger_kind = value.get('trigger_kind')
+    if trigger_kind is not None and trigger_kind not in ('basic_cb', 'duel', 'coordinator', 'external_ai'):
+        raise ContractError('unsupported optimization feedback trigger kind')
+    if 'revised_deck' in value and value['revised_deck'] is not None and not isinstance(value['revised_deck'], dict):
+        raise ContractError('revised feedback deck must be a deck mapping')
     package = value.get('suggested_package')
     if package is not None:
         deck = DeckParts.from_dict(package)
@@ -606,8 +909,13 @@ def feedback_for_iteration(session, deck, iteration):
 def finish_feedback(receipts, candidate):
     for row in receipts:
         package = row['input'].get('suggested_package')
+        revised = row['input'].get('revised_deck')
         if candidate is None:
             row.update(status='not_adopted', reason='no valid candidate in this slice')
+        elif revised is not None:
+            adopted = digest(candidate.to_dict()) == digest(DeckParts.from_dict(revised).to_dict())
+            row.update(status='adopted' if adopted else 'not_adopted',
+                reason='revised feedback inventory adopted' if adopted else 'optimizer selected another valid inventory')
         elif package is None:
             row.update(status='reviewed_unverified', reason='issue entered optimizer context; resolution needs evidence')
         else:

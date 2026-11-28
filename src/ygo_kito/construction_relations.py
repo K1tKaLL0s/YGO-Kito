@@ -8,13 +8,17 @@ and integer allocation uses the shared bounded allocator.
 from collections import Counter, defaultdict, deque
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
-from functools import lru_cache, wraps
+from functools import cached_property, lru_cache, wraps
 from itertools import chain
 from math import comb
 import re
 from time import perf_counter
 
+from .card_identity import native_card_identity
 from .validation import ContractError, integer, member, text
+
+
+LP_PAYMENT_POOL = "configuration:payable_lp"
 
 
 def _tuple(value, kind, label):
@@ -60,6 +64,8 @@ class Need:
     mode: str = "consume"
     # A consumed entity's resulting state; absence is not a guessed movement.
     destination: str | None = None
+    # With a divisor, quantity counts one payment and the debit is floor(LP / divisor).
+    lp_divisor: int | None = None
 
     def __post_init__(self):
         text(self.need_id, "need ID")
@@ -71,6 +77,10 @@ class Need:
             text(self.destination, "consumed entity destination")
             if self.mode != "consume":
                 raise ContractError("only consumption has a resulting destination")
+        if self.lp_divisor is not None:
+            integer(self.lp_divisor, "current LP divisor", 2)
+            if self.resource.kind != "payment" or self.mode != "consume" or self.quantity != 1:
+                raise ContractError("a current LP cost requires one consumed payment")
 
 
 @dataclass(frozen=True)
@@ -406,6 +416,13 @@ class RelationIndex:
     continuation: dict | None = field(default=None, repr=False)
     matched_state: dict | None = field(default=None, repr=False)
 
+    @cached_property
+    def lp_payment_needs(self):
+        if not any(need.lp_divisor is not None for need in self.needs.values()):
+            return {}
+        return {token: need.lp_divisor for token, need in _usage_needs(self).items()
+                if need.lp_divisor is not None}
+
 
 def relation_index(catalog, context, *, continuation=None, should_stop=None):
     """Read only the bounded caller scope, then match ports once for all edits."""
@@ -438,12 +455,13 @@ def relation_index(catalog, context, *, continuation=None, should_stop=None):
                               "unknown": list(profile.unknown), "text_sha256": profile.text_sha256}
         imported += 1
         row = catalog.assets.rows[code]
-        snapshot[code] = (row.get("desc"), row.get("alias"), row.get("type"))
+        identity = native_card_identity(catalog.assets.rows, code)
+        snapshot[code] = (row.get("desc"), row.get("alias"), row.get("type"), *identity)
         if any(r["unknown"] and not r["operations"] for r in records) or (profile.unknown and not records):
             unresolved_cards.append(code)
         zone = "extra" if row.get("type", 0) & (0x40 | 0x2000 | 0x800000 | 0x4000000) else "main"
         names = {c: min(group) for group in getattr(context, "same_name_groups", ()) for c in group}
-        same_name = names.get(code, row.get("alias") or code)
+        same_name = names.get(code, identity[1])
         imported_facts = _record_facts(code, records, zone=zone, same_name=same_name)
         material = _material_fact(code, profile, zone)
         for f, new_pools in chain(imported_facts, ((material, ()),) if material else ()):
@@ -624,7 +642,7 @@ def _operation_transfer(operation, source, inventory=None, dependencies=None, co
 
 def _record_outputs(record):
     """An observed non-flavor record can supply adoption without a benefit."""
-    if record.get('summon_procedure'):
+    if record.get('summon_procedure') or record.get('intrinsic_summon_method'):
         return ()  # The configuration adapter supplies this non-scoring entry.
     if record["operations"]:
         leave_sources = {r["source"] for r in record["restrictions"] if r["kind"] == "leave_field_banish"}
@@ -647,6 +665,7 @@ _PLAYER_RESTRICTIONS = frozenset({"cannot_normal_summon", "extra_fusion_only", "
     "cannot_send_grave", "cannot_banish", "cannot_return", "cannot_release", "cannot_activate",
     'grave_destination_replace', *_RESTRICTION_ALIASES})
 _INTRINSIC_RESTRICTIONS = frozenset({"cannot_normal_summon_this_card", "cannot_special_summon_this_card",
+    "special_summon_condition",
     *("cannot_be_"+kind+"_material" for kind in ("fusion", "synchro", "xyz", "link", "ritual"))})
 
 
@@ -654,11 +673,28 @@ def _restriction_contract(restriction):
     """Adapt complete observed clauses; coarse labels never discharge qualifiers."""
     allowed = {"kind", "source", "scope", "controller", "owner", "condition", "duration", "whole_turn",
         "includes_set", "from_zones", "to_zone", "reason", "tag", "block_id", "group", "source_span",
-        "evidence_refs", "observed_source", "context_source", "unknown", "allowed_summons"}
+        "evidence_refs", "observed_source", "context_source", "unknown", "allowed_summons", "summon_kind",
+        "lua_summon_lock", "revive_limit"}
     if set(restriction) - allowed:
         return None
+    lock = restriction.get("lua_summon_lock")
+    if lock is not None:
+        clause = _restriction_contract({key: value for key, value in restriction.items() if key != "lua_summon_lock"})
+        if (clause is None or clause["kind"] not in ("cannot_special_summon", "cannot_special_summon_from_extra")
+                or clause.get("duration") != lock["duration"] or clause.get("controller") != lock["controller"]
+                or clause.get("from_zones", []) != lock["from_zones"]):
+            return None
+        return dict(clause, condition="effect_use", whole_turn=False, allowed_summons=lock["allowed_summons"],
+                    lua_summon_lock=lock)
     kind = restriction["kind"]
     source = restriction.get("source", "")
+    if kind == "must_attack":
+        if (restriction.get("scope") == "this_card"
+                and restriction.get("condition") == "this_card_can_attack"
+                and restriction.get("duration") == "while_applicable"
+                and restriction.get("evidence_refs")):
+            return dict(restriction)
+        return None
     if kind == "cannot_summon":
         kind = ("cannot_normal_summon" if "通常召唤" in source else
                 "cannot_special_summon_from_extra" if "额外卡组" in source and "特殊召唤" in source else
@@ -667,8 +703,26 @@ def _restriction_contract(restriction):
         kind = "cannot_normal_summon" if "通常召唤" in source else kind
     else:
         kind = _RESTRICTION_ALIASES.get(kind, kind)
+    if kind == "special_summon_condition":
+        from .effect_records import extra_summon_method
+        method = extra_summon_method(source)
+        return (dict(restriction) if method and restriction.get("summon_kind") == method
+                and restriction.get("scope") == "this_card" and restriction.get("duration") == "intrinsic"
+                and restriction.get("condition") == "summon_method" and restriction.get("from_zones") == ["extra"]
+                and restriction.get("evidence_refs") and type(restriction.get("revive_limit")) is bool
+                and not restriction.get("unknown") else None)
     if kind in _INTRINSIC_RESTRICTIONS:
         rule = dict(restriction)
+        if rule.get("duration") == "summon_turn":
+            from .effect_block_rules import summon_turn_material_restriction
+            observed = summon_turn_material_restriction(source)
+            if (observed is not None and all(rule.get(key) == value for key, value in observed.items())
+                    and not any(rule.get(key) for key in ("controller", "owner", "whole_turn", "from_zones",
+                        "to_zone", "reason", "unknown", "allowed_summons", "includes_set"))):
+                return rule
+            return None
+        if "summon_kind" in rule:
+            return None
         if (rule.get("scope") != "this_card" or rule.get("duration") not in ("intrinsic", "while_applicable")
                 or any(rule.get(k) for k in ("selector", "selector_query", "exceptions", "except", "unknown",
                                             "controller", "owner", "whole_turn", "to_zone", "reason"))):
@@ -683,14 +737,18 @@ def _restriction_contract(restriction):
         if material and not match:
             conditional = re.fullmatch(r"这张卡在(?P<zone>手卡|墓地|场上|怪兽区域)存在(?:的场合)?[，,]" + body,
                                        rule.get("source", "").strip())
-        if not match and not conditional:
+        grave_only = (kind == "cannot_special_summon_this_card"
+                      and rule.get("source", "").strip() == "这张卡不能从墓地特殊召唤")
+        if not match and not conditional and not grave_only:
             return None
         if conditional and rule["duration"] != "while_applicable":
             return None
-        zone = {"手卡": "hand", "墓地": "grave", "场上": "field", "怪兽区域": "field"}.get(
+        zone = "grave" if grave_only else {"手卡": "hand", "墓地": "grave", "场上": "field", "怪兽区域": "field"}.get(
             conditional["zone"] if conditional else None)
+        if grave_only and rule["duration"] != "intrinsic":
+            return None
         condition = "this_card_in_monster_zone" if conditional and conditional["zone"] == "怪兽区域" else (
-            "this_card_in_zone" if conditional else "this_card")
+            "this_card_in_zone" if zone else "this_card")
         if (rule.get("condition", "this_card") not in ("this_card", condition)
                 or rule.get("from_zones", [zone] if zone else []) != ([zone] if zone else [])):
             return None
@@ -712,6 +770,21 @@ def _restriction_contract(restriction):
         if re.fullmatch(r'直到下个回合的结束时[，,]被送去墓地的卡不去墓地而除外',source):
             return dict(rule,controller='both',condition='effect_use',duration='next_turn_end',whole_turn=False)
         return None
+    grave_lock = re.fullmatch(
+        r'只要自己墓地有(?P<card>「[^」]+」)存在[，,]对方不能把墓地的卡的效果发动[，,]'
+        r'(?:也)?不能把墓地的怪兽特殊召唤', source)
+    if kind in ('cannot_activate', 'cannot_special_summon') and grave_lock and rule.get('scope') == 'player':
+        if rule.get('controller', 'opponent') != 'opponent' or rule.get('owner', 'opponent') != 'opponent':
+            return None
+        return dict(rule, controller='opponent', condition='named_card_in_own_grave', duration='while_applicable',
+                    from_zones=['grave'], required_presence={'owner': 'self', 'zone': 'grave',
+                                                             'exact_name': grave_lock['card'][1:-1]})
+    if kind == 'cannot_activate' and re.fullmatch(r'这个回合[，,]对方不能把墓地的卡的效果发动', source):
+        if (rule.get('scope') != 'player' or rule.get('controller', 'opponent') != 'opponent'
+                or rule.get('owner', 'opponent') != 'opponent'):
+            return None
+        return dict(rule, controller='opponent', condition='effect_use', duration='turn',
+                    whole_turn=False, from_zones=['grave'])
     if kind=='cannot_activate' and re.fullmatch(r'(?:(?:这个卡名的卡(?:在)?1回合只能发动1张)[，,])?'
             r'这张卡发动的回合[，,]自己不能把特殊召唤的怪兽以外的场上的怪兽的效果发动',source):
         return dict(rule,controller='self',condition='effect_activation',duration='turn',whole_turn=True,
@@ -721,8 +794,10 @@ def _restriction_contract(restriction):
             r'这些效果发动的回合[，,]自己不能(?:把怪兽)?特殊召唤',source)
         if prelude and rule.get('scope','player')=='player' and rule.get('controller','self')=='self' and rule.get('whole_turn',True) is True:
             return dict(rule,controller='self',condition='effect_activation',duration='turn',whole_turn=True)
-        limited=re.fullmatch(r'(?P<when>这个回合|发动这个效果的回合|这个效果(?:的)?发动后[，,]直到回合结束时)[，,]?'
-            r'(?P<player>自己|对方|双方)(?:若非(?P<unless>.+?)则|不是(?P<except>.+?))不能特殊召唤',source)
+        limited=re.fullmatch(r'(?P<when>这个回合|发动这个效果的回合|这个效果(?:的)?发动后[，,]'
+            r'直到(?:回合结束时|下次的?自己回合的结束时))[，,]?'
+            r'(?P<player>自己|对方|双方)(?:若非(?P<unless>.+?)则|不是(?P<except>.+?))'
+            r'不能(?P<extra>从额外卡组)?特殊召唤',source)
         if limited:
             from .effect_mechanisms import RACES
             text=limited['unless'] or limited['except'];predicate=None
@@ -736,19 +811,27 @@ def _restriction_contract(restriction):
             else:
                 types={'融合怪兽':0x41,'同调怪兽':0x2001,'超量怪兽':0x800001,'连接怪兽':0x4000001,'仪式怪兽':0x81}
                 if text in types:predicate={'field':'type_all','value':types[text]}
+                race_type = re.fullmatch(r'(?P<race>[^，,。]+族)(?P<type>融合怪兽|同调怪兽|超量怪兽|连接怪兽|仪式怪兽)', text)
+                if race_type and race_type['race'] in RACES:
+                    predicate = {'all': [{'field': 'race_any', 'value': RACES[race_type['race']]},
+                                         {'field': 'type_all', 'value': types[race_type['type']]}]}
                 attribute=re.fullmatch(r'(地|水|炎|风|光|暗|神)属性怪兽',text)
                 if attribute:predicate={'field':'attribute_any','value':{'地':1,'水':2,'炎':4,'风':8,'光':16,'暗':32,'神':64}[attribute[1]]}
             player={'自己':'self','对方':'opponent','双方':'both'}[limited['player']]
             whole='发动后' not in limited['when']
+            origins = ['extra'] if limited['extra'] else []
+            duration = 'next_own_turn_end' if '下次' in limited['when'] else 'turn'
             if (predicate is None or rule.get('scope','player')!='player'
                     or rule.get('controller',player)!=player
                     or rule.get('owner',player)!=player
                     or rule.get('whole_turn',whole) is not whole
-                    or rule.get('allowed_summons',predicate)!=predicate
+                    or rule.get('allowed_summons',predicate)!=predicate or rule.get('from_zones', origins) != origins
                     or any(rule.get(k) for k in ('unknown','selector','selector_query','exceptions','except','reason','to_zone'))):
                 return None
-            return dict(rule,controller=player,condition='effect_activation',duration='turn',
-                whole_turn=whole,allowed_summons=predicate)
+            if origins:
+                rule['from_zones'] = origins
+            return dict(rule,controller=player,condition='effect_use' if duration == 'next_own_turn_end' else 'effect_activation',
+                duration=duration,whole_turn=whole,allowed_summons=predicate)
     bodies = {
         "cannot_draw": r"(?P<player>自己|对方|双方)不能(?P<draw_reason>用卡的效果|用效果)?抽卡",
         "cannot_add_hand": r"(?P<player>自己|对方|双方)不能(?:从(?P<zone>卡组|墓地|除外状态)把卡|把卡)加入手卡",
@@ -879,13 +962,14 @@ def _record_applicability(record):
     return None
 
 
-def _record_facts(code, records, *, zone="main", same_name=None, inventory=None, dependencies=None, controller=None, functional=False):
+def _record_facts(code, records, *, zone="main", same_name=None, inventory=None, dependencies=None, controller=None, functional=False, static=False):
     """Preserve recognized observations, without guessing opaque selectors.
 
     Costs/targets/trigger clauses become explicit input ports. A host may supply
     their sourced support. Unknown fields stay on the affected effect. No use of
     route_ready, no full-text parsing, and no catalog-wide material search.
     """
+    static = static or functional
     records = tuple(records)
     index_counts = Counter(record["effect_index"] for record in records)
     scoped_counts = Counter((record.get('scope'),record['effect_index']) for record in records)
@@ -893,10 +977,17 @@ def _record_facts(code, records, *, zone="main", same_name=None, inventory=None,
         ref = f"catalog:{code}:{record['effect_index']}"
         source = f"{record['semantic_version']}:{record['text_sha256']}:{record['effect_index']}"
         inputs, unknown, conditions, claims, pools = [], list(record["unknown"]), [], [], []
-        if functional and record['count_limits'] and all(c.get('status')=='known' for c in record['count_limits']):
-            # Static uses reserve the printed count. No negated activation is
-            # being executed, so its unknown refund policy is not a prerequisite.
-            unknown = [v for v in unknown if v!='count_negation_policy']
+        if static:
+            # Parser diagnostics for the same clause describe one static gap.
+            # Refund policy belongs to an actual negated activation.
+            unknown = [v for v in unknown if v not in (
+                'activation_boundary', 'activation_condition', 'additional_activation_conditions',
+                'cost_or_condition', 'count_negation_policy')
+                and (v != 'resolution' or not record['operations'])]
+        if functional:
+            # The printed grouping is diagnostic. Actual trigger, payment,
+            # resolution, count and restriction gaps have their own facts.
+            unknown = [v for v in unknown if v != 'unnumbered_effect_boundaries']
         repeated = index_counts[record["effect_index"]] > 1
         if repeated:
             # Pendulum and monster sections can both number an effect ①.
@@ -904,7 +995,7 @@ def _record_facts(code, records, *, zone="main", same_name=None, inventory=None,
             # or claiming that the parser has resolved the section's scope.
             ref += f":record:{position}"
             source += f":record:{position}"
-            if not record.get('scope') or scoped_counts[record.get('scope'),record['effect_index']]>1:
+            if not functional and (not record.get('scope') or scoped_counts[record.get('scope'),record['effect_index']]>1):
                 unknown.append("repeated_effect_number_scope_unresolved")
         if record.get('branch_records'):
             from .effect_records import operation_record
@@ -913,7 +1004,7 @@ def _record_facts(code, records, *, zone="main", same_name=None, inventory=None,
                 scoped.update(operations=[operation], relation_ref=ref+':'+operation['choice'],
                     operation_refs={op.get('block_id'):ref+':op:'+str(index) for index,op in _record_outputs(record)})
                 for fact, branch_pools in _record_facts(code, (scoped,), zone=zone, same_name=same_name,
-                        inventory=inventory, dependencies=dependencies, controller=controller, functional=functional):
+                        inventory=inventory, dependencies=dependencies, controller=controller, functional=functional, static=static):
                     yield replace(fact, fact_id=ref+':op:'+str(oi), effect_ref=ref), branch_pools
             continue
         ref = record.get('relation_ref', ref)
@@ -928,26 +1019,50 @@ def _record_facts(code, records, *, zone="main", same_name=None, inventory=None,
                 "additional_activation_conditions", "count_limit", "resolution", "unparsed_resolution_or_restriction")]
             inputs.append(Need(ref + ":applicability", field_applicability, mode="presence"))
         elif trigger.get("event") in ("unknown", None):
-            unknown.append("activation_condition_unknown")
+            if not static:
+                unknown.append("activation_condition_unknown")
         else:
+            attributes = (f"card:{code}",)
+            if latest_entry := trigger.get("latest_entry"):
+                attributes += (f"latest_entry:{latest_entry}",)
+            if sent_controller := trigger.get("hand_deck_controller"):
+                attributes += (f"hand_deck_sent_controller:{sent_controller}",)
             inputs.append(Need(ref + ":trigger", Resource("activation", zone=trigger.get("zone"),
-                reason=trigger.get("reason"), event=trigger["event"], attributes=(f"card:{code}",)), mode="presence"))
+                origin=trigger.get("previous_zone"), reason=trigger.get("reason"), event=trigger["event"],
+                attributes=attributes), mode="presence"))
         if not field_applicability and record["conditions"]["status"] != "recognized":
-            unknown.append("additional_activation_conditions")
+            unknown.append("activation_condition_unparsed" if static else "additional_activation_conditions")
         for category in ("costs", "targets"):
             for i, item in enumerate(record[category]):
                 quantity = item.get("quantity")
+                lp_payment = item.get("lua_lp_payment") if static and category == "costs" else None
+                if static and quantity is None:
+                    requirement = dependencies.item_requirement(item, category) if dependencies else None
+                    quantity = requirement['minimum'] if requirement else None
+                attributes = (item.get("source") or ref + f":{category}:{i}",)
+                if lp_payment:
+                    attributes += (lp_payment[0]["reference"],)
+                if category == "costs" and item.get('subject') == 'this_card' and item.get('source_card_id') == code:
+                    attributes += ('source_card:' + str(code),)
                 resource = Resource("payment" if category == "costs" else "target",
-                    reason=item.get("reason"), attributes=(item.get("source") or ref + f":{category}:{i}",))
+                    reason=item.get("reason"), attributes=attributes)
                 state_payment = item.get('consumes_card') is False or item.get('resource') in ('public_state','card_state')
                 inputs.append(Need(ref + f":{category}:{i}", resource, quantity or 1,
-                                   "consume" if category == "costs" and not state_payment else "presence"))
-                if category=='costs' and state_payment:
-                    unknown.append(f"costs:{i}:state_change_requires_binding")
-                if quantity is None:
-                    unknown.append(f"{category}:{i}:quantity_unknown")
+                                   "consume" if category == "costs" and not state_payment else "presence",
+                                   lp_divisor=lp_payment[0]["divisor"] if lp_payment else None))
+                if not static:
+                    if category=='costs' and state_payment:
+                        unknown.append(f"costs:{i}:state_change_requires_binding")
+                    if quantity is None:
+                        unknown.append(f"{category}:{i}:quantity_unknown")
         for i, limit in enumerate(record["count_limits"]):
             scope = limit.get("scope", "unknown")
+            if static and (counter := limit.get("lua_counter")):
+                pid = f"catalog-lua-limit:{counter['script_card_id']}:{counter['code']}"
+                pool_source = f"c{counter['script_card_id']}.lua SetCountLimit code {counter['code']}"
+                pools.append(ResourcePool(pid, pool_source, capacity=limit["maximum"]))
+                claims.append(Claim(pid))
+                continue
             # Each-option limits are not a single shared one-use pool. Keep
             # their scoped record until this adapter can allocate per option.
             if limit.get("status") == "known" and scope.startswith("same_name"):
@@ -958,6 +1073,9 @@ def _record_facts(code, records, *, zone="main", same_name=None, inventory=None,
                         unknown.append(f"count_scope:{i}:{scope}")
                         continue
                     suffix += ':'+next(iter(choices))
+                section = limit.get('subject', {}).get('section')
+                if section is not None:
+                    suffix += ':' + section
                 if repeated and scope == "same_name_this_effect":
                     suffix += f":record:{position}"
                 pid = f"catalog-limit:{same_name or code}:{suffix}"
@@ -972,32 +1090,62 @@ def _record_facts(code, records, *, zone="main", same_name=None, inventory=None,
                 unknown.append(f"count_scope:{i}:{scope}")
         for restriction in restrictions:
             conditions.append("restriction:" + restriction["source"])
-            unknown.append("restriction_joint_scope_unresolved")
+            if not static:
+                unknown.append("restriction_joint_scope_unresolved")
         for i, op in _record_outputs(record):
+            shared_unknown = tuple(sorted(set(unknown)))
+            if static:
+                phase = (op or {}).get('phase')
+                if (op or {}).get("block_id") in record.get("confirmed_resolution_prefix", ()):
+                    shared_unknown = tuple(v for v in shared_unknown if v != "unparsed_resolution_or_restriction")
+                shared_unknown = tuple(f'catalog-text:{ref.removeprefix("catalog:")}:{gap}' for gap in shared_unknown
+                    if gap != 'activation_condition_unparsed' or record['conditions'].get('source')
+                    or phase not in ('continuous', 'rule', 'summon_procedure'))
             if op is None:
                 yield RelationFact(ref + ":adoption", ref, Resource("effect_adoption", attributes=(ref,)),
                     source, code, zone, inputs=InputGroup("all", tuple(inputs)) if inputs else None,
-                    claims=tuple(claims), conditions=tuple(conditions), unknown=tuple(sorted(set(unknown)))), pools
+                    claims=tuple(claims), conditions=tuple(conditions), unknown=shared_unknown), pools
                 continue
             origin = op.get("from_zones", ())
             attrs = tuple(v for v in ("selector:" + op["selector"] if op.get("selector") else None,
                                       "owner:" + op["owner"] if op.get("owner") else None) if v)
-            extra_unknown = list(unknown)
+            extra_unknown = list(shared_unknown)
             operation_conditions=list(conditions)
             operation_inputs=list(inputs)
+            for state in op.get('state_conditions', ()):
+                if state['kind'] != 'occurred_this_turn':
+                    continue
+                alternatives = tuple(Need(ref + ':applicability:' + event,
+                    Resource('effect_applicability', zone=state['zone'], event=event,
+                        attributes=(f'card:{code}', 'state:occurred_this_turn')), mode='presence')
+                    for event in state['events'])
+                operation_inputs.append(InputGroup('any', alternatives))
             for connector in record.get('block_view',{}).get('connectors',()):
                 if connector.get('target')==op.get('block_id') and connector.get('condition_source'):
                     operation_conditions.append('operation_condition:'+connector['condition_source'])
                     if not any(state['source']==connector['condition_source'] for state in op.get('state_conditions',())):
                         extra_unknown.append('operation_condition_unresolved')
             if op.get('depends_on'):
-                operation_conditions.extend('preceding_operation:'+v for v in op['depends_on'])
-                refs=record.get('operation_refs') or {v.get('block_id'):ref+':op:'+str(j) for j,v in _record_outputs(record)}
+                observed = {v.get('block_id'): v for v in record['operations']}
+                refs = record.get('operation_refs') or {v.get('block_id'): ref+':op:'+str(j)
+                    for j, v in _record_outputs(record)}
+                if functional and any(previous in refs and previous in observed
+                                      and observed[previous].get('choice') == op.get('choice')
+                                      for previous in op['depends_on']):
+                    # The prerequisite already reserves this same activation,
+                    # costs and target. Picking them again can change the target.
+                    operation_inputs.clear()
                 for previous in op['depends_on']:
+                    group = op.get('simultaneous_group')
+                    simultaneous = group and observed.get(previous, {}).get('simultaneous_group') == group
+                    operation_conditions.append(('required_same_processing:' if simultaneous else 'preceding_operation:') + previous)
                     if previous in refs and functional:
                         operation_inputs.append(Need(ref+':preceding:'+str(i)+':'+previous,
                             Resource('functional_operation',attributes=(refs[previous],)),mode='presence'))
-                    elif previous not in refs:
+                    elif previous not in refs and not (
+                            static and observed.get(previous, {}).get('processing_role') == 'auxiliary'):
+                        # Known auxiliary steps belong to the complete static
+                        # inventory check, without their own function ports.
                         extra_unknown.append('operation_sequence_unresolved:'+previous)
             if len(origin) > 1:
                 if not (record.get('fusion_material_selection') and op['kind']=='return_fusion_materials') and (
@@ -1040,7 +1188,7 @@ def _cursor_value(value):
     if is_dataclass(value):
         value = asdict(value)
     if isinstance(value, dict):
-        return [[_cursor_value(k), _cursor_value(v)] for k, v in sorted(value.items(), key=lambda p: repr(p[0]))]
+        return [[_cursor_value(k), _cursor_value(v)] for k, v in value.items()]
     if isinstance(value, (list, tuple)):
         return [_cursor_value(v) for v in value]
     return value
@@ -1074,12 +1222,14 @@ class _AllocationWork:
         self.should_stop = should_stop
         self.steps = 0
         self.operations = {}
+        self.shared_operations = None
         self.preview = preview
 
     def record(self, kind, inputs):
         from .build_contracts import digest
         key = kind + ':' + digest(_cursor_value(inputs))
-        return self.operations.setdefault(key, {})
+        operations = self.shared_operations if kind == 'shared' and self.shared_operations is not None else self.operations
+        return operations.setdefault(key, {})
 
     def check(self):
         if self.remaining <= 0 or self.should_stop is not None and self.should_stop():
@@ -1127,7 +1277,8 @@ def _shared_allocation(index, tree, stock, *, existential):
         states = max(1, min(1000000, work.remaining if work is not None else index.context.budget.allocations))
         value = solve_requirements(tree, stock, coverage=True,
             budget=SolverBudget(max_states=states, max_solutions=1 if existential else 128),
-            continuation=record.get('continuation'), should_stop=work.should_stop if work is not None else None)
+            continuation=record.get('continuation'), should_stop=work.should_stop if work is not None else None,
+            existential=existential)
         if work is not None:
             work.remaining -= value['explored_states']
             work.steps += value['explored_states']
@@ -1275,6 +1426,11 @@ def _capacity(index, counts):
             result[key] *= sum(counts[k] for k in pool.count_inventory)
     for f in index.facts.values():
         if f.output_pool is None:
+            if f.output.kind == "functional_operation":
+                # A saved prerequisite may already refer to this Boolean proof
+                # before the resumed traversal visits its supplier.
+                present = f.card_id is None or counts[(f.zone, f.card_id)] > 0
+                result.setdefault("operation-proof:" + f.fact_id, int(present))
             amount = f.quantity
             if amount is not None and f.inventory_scaled:
                 amount *= counts[(f.zone, f.card_id)]
@@ -1311,6 +1467,9 @@ def _transfer_available_zone(fact, counts, deck_events=1):
 
 
 def _usage_needs(index):
+    cached = getattr(index, "_usage_needs_cache", None)
+    if cached is not None:
+        return cached
     pending = [(u.inputs, "use:" + u.use_id) for u in index.context.uses]
     pending.extend((f.inputs, "effect:" + f.effect_ref + ":" + f.choice) for f in index.facts.values() if f.inputs)
     result = {}
@@ -1320,6 +1479,7 @@ def _usage_needs(index):
             pending.extend((v, prefix + ":" + str(i)) for i, v in enumerate(item.items))
         else:
             result[("presence:" if item.mode == "presence" else "consume:") + prefix + ":" + item.need_id] = item
+    index._usage_needs_cache = result
     return result
 
 
@@ -1515,7 +1675,7 @@ def _allocate_inventory_usage(result, index, counts, schedule=None, returns=None
         result["unknown"].append("inventory_allocation_budget")
         return
     return_selectors, selections = {}, {}
-    usage_needs = _usage_needs(index)
+    usage_needs = _usage_needs(index) if returns else None
     for (pid, token), released in sorted((returns or {}).items()):
         for _, _, fid in released:
             transfer = _pool_transfer(index, pid, fid, usage_needs.get(token))
@@ -1582,12 +1742,32 @@ def _allocate_inventory_usage(result, index, counts, schedule=None, returns=None
             result["return_selections"] = selections
 
 
+def _lp_usage(entries, index, capacity):
+    divisors = [index.lp_payment_needs[token] for token in entries if token in index.lp_payment_needs]
+    if not divisors:
+        return _demand(entries), False
+    fixed = _demand({token: amount for token, amount in entries.items() if token not in index.lp_payment_needs})
+    # Paying fixed costs first leaves the most LP. For the other order,
+    # ceil(LP * product((d - 1) / d)) bounds the surviving LP from below.
+    numerator, denominator = capacity + 1, 1
+    for divisor in divisors:
+        numerator *= divisor - 1
+        denominator *= divisor
+    minimum_remaining = (numerator + denominator - 1) // denominator
+    return fixed, minimum_remaining <= fixed <= capacity
+
+
 def _check_static_usage(result, index, capacities):
     for pid, entries in result["usage"].items():
         amount, capacity = _demand(entries), capacities.get(pid)
         if capacity is None:
             result["unknown"].append("capacity:" + pid)
-        elif amount > capacity:
+            continue
+        if pid == LP_PAYMENT_POOL:
+            amount, depends_on_order = _lp_usage(entries, index, capacity)
+            if depends_on_order:
+                result["unknown"].append("relative_lp_payment_order:" + pid)
+        if amount > capacity:
             result["conflicts"].append({"pool": pid, "required": amount, "capacity": capacity})
     counts = getattr(index, "_active_counts", None)
     if counts is not None:
@@ -1922,11 +2102,11 @@ def _combine_summary(rows, operator, key, index, capacities, states):
     return _check_usage(result, index, capacities, states)
 
 
-def _combine(rows, operator, key, index, capacities, states):
+def _combine(rows, operator, key, index, capacities, states, *, existential=False):
     """Keep alternatives intact until the enclosing ALL checks their resources."""
     if not rows:
         return _blank("supported")
-    record, work = _allocation_record(index, 'combine', (rows, operator, key))
+    record, work = _allocation_record(index, 'exists' if existential else 'combine', (rows, operator, key))
     if 'result' in record:
         return _restore_relation(deepcopy(record['result']))
     exhausted = any(r.get("branches_incomplete", False) for r in rows)
@@ -1940,6 +2120,9 @@ def _combine(rows, operator, key, index, capacities, states):
         if work is not None and work.preview and any(b['status'] == 'supported' for b in branches):
             exhausted = True
             break
+        # Old saves recorded the in-flight child's work in the outer memo.
+        # Finish that choice there before starting a cursor-local memo.
+        legacy_child = record.get('started') and 'child_operations' not in record
         if work is not None:
             try:
                 work.tick(record)
@@ -1951,6 +2134,13 @@ def _combine(rows, operator, key, index, capacities, states):
         cursor = record['cursor']
         selected = [options[cursor[0]][cursor[1]]] if operator == 'any' else [
             choices[i] for choices, i in zip(options, cursor)]
+        parent_operations = work.operations if work is not None else None
+        parent_shared = work.shared_operations if work is not None else None
+        if work is not None and not legacy_child:
+            work.operations = record.setdefault('child_operations', {})
+            # Identical allocator inputs can recur across distinct branches.
+            if parent_shared is None:
+                work.shared_operations = parent_operations
         try:
             branch = _combine_summary(list(selected), "all", key, index, capacities, states)
         except _AllocationPending:
@@ -1958,13 +2148,26 @@ def _combine(rows, operator, key, index, capacities, states):
                 raise
             exhausted = True
             break
-        branches.extend(branch.get('branches', [branch]))
+        finally:
+            if work is not None:
+                work.operations = parent_operations
+                work.shared_operations = parent_shared
+        values = branch.get('branches', [branch])
+        if existential:
+            witness = next((value for value in values if value['status'] == 'supported'), None)
+            if witness is not None:
+                result = _combine_summary([witness], 'any', key, index, capacities, states)
+                result['branches'] = [witness]
+                record['result'] = deepcopy(result)
+                return result
+        branches.extend(values)
         if operator == 'any':
             row, item = cursor
             record['cursor'] = ([row, item + 1] if item + 1 < len(options[row]) else
                 [row + 1, 0] if row + 1 < len(options) else None)
         else:
             record['cursor'] = _next_product(cursor, [len(v) for v in options])
+        record.pop('child_operations', None)
         record.pop('started', None)
     result = _combine_summary(branches, 'any', key, index, capacities, states) if branches or not exhausted else _blank('unknown')
     # Failed branches cannot supply a later ALL. Keep uncertain branches even
@@ -2060,13 +2263,13 @@ def _partial_allocations(partial, quantity, budget, *, work_state=None, work=Non
 
 
 @_cached_allocation(1, (0, 5, 6))
-def _group(group, index, states, counts, capacities, prefix, blocked=None):
+def _group(group, index, states, counts, capacities, prefix, blocked=None, *, existential=False):
     if group is None:
         return _blank("supported")
     if isinstance(group, InputGroup):
         from .construction_recognition import allocate_relation_group
         allocation = None if any(_recoveries(p) for p in index.pools.values()) else (
-            allocate_relation_group(group, index, states, counts, capacities, prefix, blocked))
+            allocate_relation_group(group, index, states, counts, capacities, prefix, blocked, existential=existential))
         if allocation is not None:
             if allocation["status"] == "missing":
                 missing = [n.need_id for n in _needs(group)
@@ -2074,7 +2277,8 @@ def _group(group, index, states, counts, capacities, prefix, blocked=None):
                 allocation["gaps"] = sorted(missing) or allocation["gaps"]
             return allocation
         return _combine([_group(v, index, states, counts, capacities, prefix + f":{i}", blocked)
-                         for i, v in enumerate(group.items)], group.operator, prefix, index, capacities, states)
+                         for i, v in enumerate(group.items)], group.operator, prefix, index, capacities, states,
+                        existential=existential)
     need = group
     rows = []
     partial = {}
@@ -2090,14 +2294,19 @@ def _group(group, index, states, counts, capacities, prefix, blocked=None):
             if not alternatives:
                 continue
             state = _combine(alternatives, "any", prefix+":cycle-free", index, capacities, states)
-        amount = fact.quantity
+        # A functional operation is a Boolean proof when used as a
+        # prerequisite. Its movement quantity stays on the original fact.
+        existence = (fact.output.kind == 'functional_operation' and fact.output_pool is None
+                     and need.mode == 'presence' and need.quantity == 1)
+        amount = 1 if existence else fact.quantity
         if amount is not None and fact.inventory_scaled:
             amount *= counts[(fact.zone, fact.card_id)]
         capacity = capacities.get(fact.output_pool) if fact.output_pool else amount
         if amount is not None and capacity is not None:
             amount = min(amount, capacity)
         row = deepcopy(state)
-        pool = fact.output_pool or "output:" + fact.effect_ref + ":" + fact.output.kind
+        pool = ('operation-proof:' + fid if existence else
+                fact.output_pool or "output:" + fact.effect_ref + ":" + fact.output.kind)
         if amount is None:
             unbounded = True
         else:
@@ -2152,7 +2361,7 @@ def _group(group, index, states, counts, capacities, prefix, blocked=None):
         if result["status"] == "unknown" and not result["unknown"]:
             result["unknown"].append("conditional_quantity_supply:" + need.need_id)
     else:
-        result = _combine(rows, "any", prefix + ":" + need.need_id, index, capacities, states)
+        result = _combine(rows, "any", prefix + ":" + need.need_id, index, capacities, states, existential=existential)
     result["quantities"][need.need_id] = {"required": need.quantity, "capacity_upper": upper,
         "shortfall_lower": None if upper is None else max(0, need.quantity-upper)}
     return _unknown_support(result)
@@ -2191,27 +2400,31 @@ def order_possible(members, edges):
 
 
 def evaluate_relations(skeleton, context, index, *, previous=None, inventory_counts=None,
-                       continuation=None, should_stop=None, resumable=False):
+                       continuation=None, should_stop=None, resumable=False, existential=False):
     """Least supported closure on a finite graph; no source means no support.
 
     A previous evaluation reuses unaffected states, not a second matching pass.
     Shared usage and probabilities are cheap global summaries of current states.
     """
     ctx = _context(context)
+    if existential and (len(ctx.uses) != 1 or not ctx.uses[0].required or ctx.constraints):
+        raise ContractError('existence-only relation evaluation requires one isolated use')
     if not isinstance(index, RelationIndex) or index.context != ctx:
         raise ContractError("relation index belongs to another context")
     if index.name_groups != getattr(context, "same_name_groups", ()):
         raise ContractError("same-name identities changed; rebuild the relation index")
     for code, snapshot in index.catalog_snapshot.items():
         row = index.catalog.assets.rows.get(code, {})
-        if snapshot != (row.get("desc"), row.get("alias"), row.get("type")):
+        if snapshot != (row.get("desc"), row.get("alias"), row.get("type"),
+                        *native_card_identity(index.catalog.assets.rows, code)):
             raise ContractError("catalog facts changed; rebuild the affected relation index")
     if hasattr(context, "task"):
         from .construction_layers import _inventory as validate_inventory
         validate_inventory(skeleton, context)
     started = perf_counter()
     counts = _inventory(skeleton) if inventory_counts is None else Counter(inventory_counts)
-    if inventory_counts is not None and (hasattr(context, "task") or previous is not None
+    if inventory_counts is not None and (hasattr(context, "task")
+            or previous is not None and previous.data.get('inventory_projection') is None
             or any(z not in ("main", "extra") or type(n) is not int or n < 0 for (z, _), n in counts.items())):
         raise ContractError("direction inventory projection requires isolated static relation context")
     if inventory_counts is not None:
@@ -2245,7 +2458,8 @@ def evaluate_relations(skeleton, context, index, *, previous=None, inventory_cou
     from .build_contracts import digest
     binding=digest(dict(facts=[asdict(f) for f in index.facts.values()],uses=[asdict(u) for u in ctx.uses],
         pools=[asdict(p) for p in index.pools.values()],constraints=[asdict(c) for c in ctx.constraints],
-        inventory=sorted((z,c,n) for (z,c),n in counts.items())))
+        inventory=sorted((z,c,n) for (z,c),n in counts.items()),
+        **({'existential': True} if existential else {})))
     def same_state(left, right):
         # Allocation witnesses contain ordered tuples; JSON represents them
         # as lists. That representation change is not a new resource fact.
@@ -2298,7 +2512,7 @@ def evaluate_relations(skeleton, context, index, *, previous=None, inventory_cou
                 *(('atom', condition) for condition in f.conditions)])
             branch['unknown'] = sorted(set(branch['unknown']) | set(f.unknown))
             branch['support_expression'] = _expression('all', [branch['support_expression'],
-                *(('atom', 'fact:' + fid + ':' + v) for v in f.unknown)])
+                *(('atom', 'fact:' + (v if v.startswith('catalog-text:') else fid + ':' + v)) for v in f.unknown)])
             claims = {c.pool_id: {('presence:' if c.mode == 'presence' else 'activation:') +
                 f.effect_ref + ':' + f.choice: c.quantity} for c in f.claims}
             branch['usage'] = _merge_usage((branch['usage'], claims))
@@ -2308,6 +2522,8 @@ def evaluate_relations(skeleton, context, index, *, previous=None, inventory_cou
         return _map_branches(value, activate, fid, index, capacities, states)
 
     def joint_value(key, members):
+        if existential:
+            return uses[members[0]]
         # A terminal joint needs an existence proof, rather than the Cartesian
         # product of every use's complete witness set. Direct, unconditional
         # supplies are already supported by the same shared allocator.
@@ -2351,7 +2567,7 @@ def evaluate_relations(skeleton, context, index, *, previous=None, inventory_cou
                 u = ctx.uses[use_cursor]
                 uses[u.use_id] = unit('use', u.use_id, lambda: deepcopy(previous.use_states[u.use_id])
                     if reused and 'use:' + u.use_id not in affected else
-                    _group(u.inputs, index, states, counts, capacities, 'use:' + u.use_id))
+                    _group(u.inputs, index, states, counts, capacities, 'use:' + u.use_id, existential=existential))
                 use_cursor += 1
             while joint_cursor < len(joint_definitions):
                 if should_stop is not None and should_stop():
@@ -2424,7 +2640,7 @@ def evaluate_relations(skeleton, context, index, *, previous=None, inventory_cou
                                 preview_queued.add(owner[5:])
             for u in ctx.uses[use_cursor:]:
                 uses[u.use_id] = provisional(lambda: _group(u.inputs, index, states, counts, capacities,
-                    'use:' + u.use_id), u.use_id)
+                    'use:' + u.use_id, existential=existential), u.use_id)
             for key, members in joint_definitions[joint_cursor:]:
                 joint_groups[key] = provisional(lambda: joint_value(key, members), key)
         finally:

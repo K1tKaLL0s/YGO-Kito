@@ -19,6 +19,15 @@ SOURCE = "real_core_paired_frozen_rule_driver_bo1_v1"
 DRIVER = "visible-dto-effect-protocol-baseline-v1"
 
 
+class FeedbackComparisonPending(ContractError):
+    """Paired verification ran out of budget before a complete label existed."""
+
+    def __init__(self, message, *, stage="comparison"):
+        super().__init__(message)
+        self.stage = stage
+        self.message = message
+
+
 def driver_binding():
     return {"version": DRIVER, "implementation_sha256": digest(inspect.getsource(choose_effect_duel_action)),
             "type": "visible_rule_engineering_baseline", "trained_policy": False}
@@ -130,11 +139,13 @@ def compare_candidates(task, assets, candidates, opponent, *, seeds=(7, 24), pur
                 if task.goal['kind']=='deck_constraints':profile['adapter_revision']=5
                 remaining = seconds - (time.monotonic() - started)
                 if remaining <= 0:
-                    raise ContractError("paired comparison budget exhausted; incomplete cases cannot become labels")
+                    raise FeedbackComparisonPending(
+                        "paired comparison budget exhausted; incomplete cases cannot become labels", stage="comparison")
                 summary, trace = run_effect_duel(assets.root, profile, seed=seed, budget_seconds=min(30., remaining))
                 remaining = seconds - (time.monotonic() - started)
                 if remaining <= 0:
-                    raise ContractError("paired replay budget exhausted; no completed comparison claimed")
+                    raise FeedbackComparisonPending(
+                        "paired replay budget exhausted; no completed comparison claimed", stage="replay")
                 verified, replayed = run_effect_duel(assets.root, {}, replay=trace, budget_seconds=min(30., remaining))
                 if replayed != trace or not verified["replay_verified"]:
                     raise ContractError("real comparison replay diverged")
@@ -159,6 +170,69 @@ def compare_candidates(task, assets, candidates, opponent, *, seeds=(7, 24), pur
     comparison["comparison_sha256"] = digest(comparison_projection(comparison))
     validate_comparison(task, assets, comparison)
     return comparison, traces
+
+
+def compare_feedback_revision(task, assets, active_deck, revised_deck, opponent, *, seeds=(7, 24),
+                              purpose="construction_train", seconds=120., hard_check=None):
+    """Compare active vs revised deck after post-admission feedback using a frozen policy and 0 static scoring."""
+    from .construction_progress import FEEDBACK_HARD_CHECK_VERSION, feedback_hard_check
+    if hard_check is None:
+        hard_check = feedback_hard_check(task, revised_deck, assets)
+    elif (not isinstance(hard_check, dict) or hard_check.get("version") != FEEDBACK_HARD_CHECK_VERSION
+          or hard_check.get("task_sha256") != task.sha256
+          or hard_check.get("deck_sha256") != digest(revised_deck.to_dict())):
+        raise ContractError("feedback duel comparison hard check does not bind the revised candidate")
+    if hard_check.get("passed") is not True:
+        raise ContractError("post-admission feedback revision failed hard constraints: " + ";".join(hard_check.get("reasons", ())))
+    assets.validate(task, active_deck)
+    active_sha = digest(active_deck.to_dict())
+    revised_sha = digest(revised_deck.to_dict())
+    if active_deck == revised_deck:
+        return dict(
+            kind="feedback_duel_comparison_v1",
+            adopt=False,
+            status="unchanged_inventory",
+            active_deck_sha256=active_sha,
+            revised_deck_sha256=revised_sha,
+            hard_check=hard_check,
+            comparison=None,
+            traces=[],
+            static_scoring_calls=0,
+        )
+    try:
+        comparison, traces = compare_candidates(task, assets, [active_deck, revised_deck], opponent,
+                                                seeds=seeds, purpose=purpose, seconds=seconds)
+    except FeedbackComparisonPending as error:
+        # Budget exhaustion is a pending verification, not a rejection and not
+        # an optimization label. The incumbent stays active; the caller keeps
+        # the proposal and resume state for another verification attempt.
+        return dict(
+            kind="feedback_duel_comparison_v1",
+            adopt=False,
+            status="pending_verification",
+            pending_verification=True,
+            reason="comparison_budget_exhausted",
+            stage=error.stage,
+            message=str(error),
+            active_deck_sha256=active_sha,
+            revised_deck_sha256=revised_sha,
+            hard_check=hard_check,
+            comparison=None,
+            traces=[],
+            static_scoring_calls=0,
+        )
+    adopt = comparison.get("preferred_index") == 1
+    return dict(
+        kind="feedback_duel_comparison_v1",
+        adopt=adopt,
+        status=comparison.get("status"),
+        active_deck_sha256=active_sha,
+        revised_deck_sha256=revised_sha,
+        hard_check=hard_check,
+        comparison=comparison,
+        traces=traces,
+        static_scoring_calls=0,
+    )
 
 
 def real_game_dataset(task, assets, comparison):

@@ -53,10 +53,51 @@ class LogicMetadata:
 
 
 @dataclass(frozen=True)
+class EffectRequirements:
+    """Printed limits of an effect block, independent of its holder's tags."""
+
+    selector_setcode: int | None = None
+    material_setcode: int | None = None
+    from_zone: str | None = None
+    to_zone: str | None = None
+    reason: str | None = None
+    trigger: str | None = None
+    trigger_reason: str | None = None
+
+    def __post_init__(self):
+        if not self.to_dict():
+            raise ContractError("effect requirements cannot be empty")
+        for key in ("selector_setcode", "material_setcode"):
+            value = getattr(self, key)
+            if value is not None:
+                integer(value, key, 1, 65535)
+        for key in ("from_zone", "to_zone"):
+            value = getattr(self, key)
+            if value is not None:
+                member(value, key, ("deck", "extra", "hand", "field", "grave", "banished", "xyz_material", "pendulum"))
+        for key in ("reason", "trigger_reason"):
+            value = getattr(self, key)
+            if value is not None:
+                member(value, key, ("effect", "cost"))
+        if self.trigger is not None:
+            short(self.trigger, "effect trigger")
+        elif self.trigger_reason is not None:
+            raise ContractError("trigger reason needs a trigger")
+
+    def to_dict(self):
+        return {key: value for key, value in asdict(self).items() if value is not None}
+
+    @classmethod
+    def from_dict(cls, value):
+        return cls(**fields(value, set(), set(cls.__dataclass_fields__)))
+
+
+@dataclass(frozen=True)
 class LogicNode:
     node_id: str
     tags: tuple[LogicTag, ...]
     metadata: tuple[LogicMetadata, ...] = ()
+    requirements: EffectRequirements | None = None
 
     def __post_init__(self):
         short(self.node_id, "logic node ID")
@@ -66,6 +107,10 @@ class LogicNode:
         if (not isinstance(self.metadata, tuple) or len(self.metadata) > 8
                 or any(not isinstance(m, LogicMetadata) for m in self.metadata)):
             raise ContractError("typed bounded logic metadata required")
+        if self.requirements is not None and (
+                not isinstance(self.requirements, EffectRequirements)
+                or not any(tag.dimension in ("effect", "effect_type") for tag in self.tags)):
+            raise ContractError("printed limits require a functional effect block")
 
     @property
     def tag_identity(self):
@@ -75,11 +120,19 @@ class LogicNode:
     def display_label(self):
         return "·".join(t.value for t in self.tags)
 
+    def to_dict(self):
+        data = {"node_id": self.node_id, "tags": [asdict(tag) for tag in self.tags],
+                "metadata": [asdict(item) for item in self.metadata]}
+        if self.requirements is not None:
+            data["requirements"] = self.requirements.to_dict()
+        return data
+
     @classmethod
     def from_dict(cls, value):
-        d = fields(value, {"node_id", "tags", "metadata"})
+        d = fields(value, {"node_id", "tags", "metadata"}, {"requirements"})
         return cls(d["node_id"], tuple(LogicTag.from_dict(t) for t in array(d["tags"], "tags")),
-                   tuple(LogicMetadata.from_dict(m) for m in array(d["metadata"], "metadata")))
+                   tuple(LogicMetadata.from_dict(m) for m in array(d["metadata"], "metadata")),
+                   EffectRequirements.from_dict(d["requirements"]) if "requirements" in d else None)
 
 
 @dataclass(frozen=True)
@@ -142,7 +195,11 @@ class ConstructionLogic:
     def to_dict(self):
         # A JSON round trip detaches caller-owned data and normalizes tuples.
         from .validation import canonical_json, parse_json
-        return parse_json(canonical_json(asdict(self)))
+        data = {"logic_id": self.logic_id, "nodes": [node.to_dict() for node in self.nodes],
+                "connectors": [asdict(edge) for edge in self.connectors],
+                "entry_nodes": self.entry_nodes, "goal_nodes": self.goal_nodes,
+                "revision": self.revision, "parent_sha256": self.parent_sha256}
+        return parse_json(canonical_json(data))
 
     @classmethod
     def from_dict(cls, value):
@@ -155,6 +212,20 @@ class ConstructionLogic:
     @property
     def sha256(self):
         return digest(self.to_dict())
+
+
+def has_scoped_effect_blocks(graph):
+    """Recognize an effect graph that carries its matching scope into fill."""
+    if graph is None:
+        return False
+    if not isinstance(graph, ConstructionLogic):
+        graph = ConstructionLogic.from_dict(graph)
+    for node in graph.nodes:
+        dimensions = {tag.dimension for tag in node.tags}
+        if node.requirements is not None or (
+                dimensions.intersection({"field", "race"}) and dimensions.intersection({"effect", "effect_type"})):
+            return True
+    return False
 
 
 def reachable(entries, connectors):
@@ -240,13 +311,20 @@ class ConstructionSession:
     proposals; absence is reported rather than filled with rule-made templates.
     """
 
-    def __init__(self, request, task, *, lexicon=None, classifier=None):
+    def __init__(self, request, task, *, lexicon=None, classifier=None, construction_request=None):
         from .build_contracts import BuildTask
         from .build_intent import classify_build_intent
         short(request, "user request", 4096)
         if not isinstance(task, BuildTask):
             raise ContractError("existing typed BuildTask required")
         self.request = request
+        self.construction_request = None
+        if construction_request is not None:
+            from .course_construction_request import validate_construction_request
+            expected = validate_construction_request(construction_request)
+            if request != expected["text"]:
+                raise ContractError("structured construction request differs from user wording")
+            self.construction_request = expected
         self._task = task.to_dict()
         self.task_sha256 = task.sha256
         self.goal_sha256 = digest({"request": request, "task": self._task})
@@ -303,18 +381,23 @@ class ConstructionSession:
         return {"status": "logic_revised", "logic_sha256": self.logic.sha256,
                 "goal_sha256": self.goal_sha256, "training_status": "provider_supplied_no_training_claim"}
 
+    def logic_context(self, role):
+        context = {"request": self.request, "goal_sha256": self.goal_sha256,
+                   "task": self.task.to_dict(), "logic": self.logic.to_dict() if self.logic else None,
+                   "feedback": [dict(f) for f in self.feedback], "role": role}
+        if self.construction_request is not None:
+            context["construction_request"] = dict(self.construction_request)
+        from .construction_candidates import attributed_feedback
+        context["attributed_feedback"] = attributed_feedback(self)
+        return context
+
     def propose_logic(self, role, provider):
         self.check_goal()
         member(role, "logic provider role", ("build_goal", "build_optimizer"))
         if provider is None:
             return {"status": "graph_provider_unavailable", "role": role,
                     "training_status": "graph_generation_not_trained_in_this_change"}
-        context = {"request": self.request, "goal_sha256": self.goal_sha256,
-                   "task": self.task.to_dict(), "logic": self.logic.to_dict() if self.logic else None,
-                   "feedback": [dict(f) for f in self.feedback], "role": role}
-        from .construction_candidates import attributed_feedback
-        context["attributed_feedback"]=attributed_feedback(self)
-        proposal = fields(provider(context), {"logic", "reason"})
+        proposal = fields(provider(self.logic_context(role)), {"logic", "reason"})
         self.check_goal()
         self.submit_logic(ConstructionLogic.from_dict(proposal["logic"]), role=role, reason=proposal["reason"])
         return {"status": "logic_revised", "logic_sha256": self.logic.sha256}
@@ -325,7 +408,8 @@ class ConstructionSession:
             "goal_sha256": self.goal_sha256, "classification": self.classification.to_dict(),
             "logic": self.logic.to_dict() if self.logic else None, "history": self.history, "feedback": self.feedback,
             "construction_progress": self.construction_progress, "optimization_feedback": self.optimization_feedback,
-            "logic_requirements_sha256":getattr(self,"logic_requirements_sha256",None)}
+            "logic_requirements_sha256":getattr(self,"logic_requirements_sha256",None),
+            **({"construction_request": dict(self.construction_request)} if self.construction_request is not None else {})}
 
     def to_dict(self):
         from .validation import canonical_json, parse_json

@@ -1,0 +1,173 @@
+{
+  "schema_version": "1.3.2",
+  "counterfactual_pair": {
+    "positive_id": "record:6df3d3eef35fa29c89131d2e1143e3b7",
+    "positive_qdef": "gravekeeper-spiritualist-complete-fusion-material-control",
+    "negative_id": "record:d7bd78091a06978fb615d1b23d58a237",
+    "negative_qdef": "gravekeeper-spiritualist-one-material-exact-unit-negative"
+  },
+  "five_quantity_audit": {
+    "unit_required_separated": false,
+    "unit_allocated_separated": false,
+    "deck_inventory_separated": true,
+    "state_accessible_present": false,
+    "reserved_resources_present": false,
+    "note": "In v3 cumulative-test Gravekeeper rows, deck inventory is identical (same deck) while focal group / unit copy count differentiates 2 vs 1 material; explicit 5-quantity fields and visible_state are absent (null) in v3."
+  },
+  "input_diffs": {
+    "record_id": {
+      "complete_2_material": "record:6df3d3eef35fa29c89131d2e1143e3b7",
+      "negative_1_material": "record:d7bd78091a06978fb615d1b23d58a237"
+    },
+    "query_definition": {
+      "complete_2_material": "gravekeeper-spiritualist-complete-fusion-material-control",
+      "negative_1_material": "gravekeeper-spiritualist-one-material-exact-unit-negative"
+    },
+    "input_key": {
+      "complete_2_material": "69e31c4bc587db016e8c5c7865c9e8891a77b061e76ca4d2ea1337bbbdcc036d",
+      "negative_1_material": "d3200f3de3d600e319062ad73c3cc22246203e26d3c51a09789d5322a8896b02"
+    },
+    "unit": {
+      "complete_2_material": {
+        "function_id": "function:fusion_summon",
+        "members": [
+          [
+            47355498,
+            1
+          ],
+          [
+            58657303,
+            2
+          ],
+          [
+            79206925,
+            1
+          ]
+        ],
+        "unit_id": "focal",
+        "variant": "complete"
+      },
+      "negative_1_material": {
+        "function_id": "function:fusion_summon",
+        "members": [
+          [
+            47355498,
+            1
+          ],
+          [
+            58657303,
+            1
+          ],
+          [
+            79206925,
+            1
+          ]
+        ],
+        "unit_id": "focal",
+        "variant": "complete"
+      }
+    }
+  },
+  "identical_input_key": false,
+  "targets_comparison": {
+    "positive_targets": {
+      "compatibility": [],
+      "pairs": [],
+      "roles": [],
+      "task_labels": [
+        {
+          "annotation_complete": false,
+          "cells": {
+            "fusion_summon": {
+              "confidence": 0.95,
+              "evidence_kind": "reviewed_card_text_and_declared_context",
+              "evidence_refs": [
+                "coverage-review.json#/specs/gravekeeper-spiritualist-complete-fusion-material-control"
+              ],
+              "review_status": "reviewed",
+              "status": "known",
+              "value": 1
+            },
+            "once_per_turn": {
+              "confidence": 0.95,
+              "evidence_kind": "reviewed_card_text_and_declared_context",
+              "evidence_refs": [
+                "coverage-review.json#/specs/gravekeeper-spiritualist-complete-fusion-material-control"
+              ],
+              "review_status": "reviewed",
+              "status": "known",
+              "value": 1
+            }
+          },
+          "subject": [
+            "card:58657303"
+          ],
+          "task": "mechanism"
+        }
+      ]
+    },
+    "negative_targets": {
+      "compatibility": [],
+      "pairs": [],
+      "roles": [
+        [
+          "query:unit",
+          [
+            {
+              "confidence": 1.0,
+              "evidence_kind": "unknown",
+              "evidence_refs": [],
+              "review_status": "unreviewed",
+              "status": "unknown",
+              "value": null
+            },
+            {
+              "confidence": 1.0,
+              "evidence_kind": "unknown",
+              "evidence_refs": [],
+              "review_status": "unreviewed",
+              "status": "unknown",
+              "value": null
+            },
+            {
+              "confidence": 1.0,
+              "evidence_kind": "unknown",
+              "evidence_refs": [],
+              "review_status": "unreviewed",
+              "status": "unknown",
+              "value": null
+            },
+            {
+              "confidence": 1.0,
+              "evidence_kind": "unknown",
+              "evidence_refs": [],
+              "review_status": "unreviewed",
+              "status": "unknown",
+              "value": null
+            },
+            {
+              "confidence": 0.9,
+              "evidence_kind": "reviewed_card_text_and_declared_context",
+              "evidence_refs": [
+                "coverage-review.json#/specs/gravekeeper-spiritualist-one-material-exact-unit-negative"
+              ],
+              "review_status": "reviewed",
+              "status": "known",
+              "value": 0
+            }
+          ]
+        ]
+      ],
+      "task_labels": []
+    }
+  },
+  "saved_predictions": {
+    "positive_raw": null,
+    "negative_raw": null
+  },
+  "error_attribution": {
+    "data_interface_gap": "Missing independent unit_required / unit_allocated / state_accessible / reserved_resources separation and Necrovalley (47355498) UNSEEN_OR_UNRESOLVED_FUNCTION in graph_diagnostics.",
+    "candidate_gap": "Natural candidate overflow=True (capped at 20).",
+    "model_gap": "Must distinguish 2->1 unit allocation drop even when deck_inventory remains >=2."
+  }
+}

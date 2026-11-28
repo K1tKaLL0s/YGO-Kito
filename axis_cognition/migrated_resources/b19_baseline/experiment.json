@@ -1,0 +1,21 @@
+{
+  "architecture": {
+    "dropout": 0.1,
+    "feature_schema": "axis-graph-v3",
+    "graph_block_size": 512,
+    "graph_edge_budget": 262144,
+    "graph_node_budget": 65536,
+    "hidden_dim": 64,
+    "message_rounds": 2,
+    "seed": 261114,
+    "stream_mode": "dual",
+    "use_route_features": false
+  },
+  "binding": {
+    "calibration": "aef7de009be5d1bad79f7e6b07502400fc983ba62819fc2b3350b17fb70f7c4b",
+    "dataset": "9dd3466d5dd8ce6584321967e1a265c3d5c732ed5f5440ca48e29b7a1ec82083",
+    "recipe": "48c0c0fd47eb87613e45643547b14a32484a608e2ee5c4799e60cdc7d6f18cb5",
+    "split": "0146acdaa6e6fd6a0f2a20af2a46c54f99f4ca91a6fa521bfc1d52f30476f310"
+  },
+  "sampler": "axis-source-shards-v3-m5"
+}

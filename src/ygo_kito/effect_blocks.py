@@ -16,7 +16,8 @@ import tempfile
 from .effect_block_rules import FUNCTIONS, structural_records
 
 BLOCK_VERSION = "public-effect-blocks-v1"
-BLOCK_REVISION = 'local-library-review-20261111-b19'
+BLOCK_REVISION = 'local-library-review-20261122-b39-printed'
+LUA_BLOCK_REVISION = 'local-library-review-20261122-b46'
 LABELS = {
     "send_grave": "送墓", "search": "检索", "recover": "回收", "add_hand": "加入手牌",
     "draw": "抽卡", "special_summon": "特召", "fusion_summon": "融合召唤",
@@ -47,6 +48,10 @@ ACTIVATION = re.compile(r"(?:才能|可以|则能|即可)(?:把这张卡|把这�
                         r"从以下(?:效果)?选择1个发动(?:（[^（）]*）|\([^()]*\))*[。；;]|选择下面1个效果发动[。；;]|"
                         r'(?<=怪兽)发动[。；;]|(?<=那个效果)发动[。；;]|把以下效果发动[。；;]|'
                         r'(?<=解放)发动[。；;]|(?<=墓地)发动[。；;]|(?<=除外)发动[。；;]|(?<=取除)发动[。；;]|(?<=调整)发动[。；;]')
+
+
+POSITION_ACTIVATION_OPTIONS = re.compile(
+    r'(?P<pendulum>灵摆召唤的)?这张卡(?:在)?自己主要阶段(?:可以|能)把表示形式的以下效果发动[。．.\s]*')
 
 
 def activation_parts(text):
@@ -279,6 +284,15 @@ _ACTIONS = (
 )
 _COMPILED_ACTIONS = tuple((k, re.compile(p)) for k,p in (*_ACTIONS,*((k,p) for k,_,p in FUNCTIONS)))
 
+_PROTECTION_EVENTS = {'特殊召唤': 'special_summon', '反转': 'flip', '反转召唤': 'flip_summon'}
+_PROTECTION_EVENT = '|'.join(_PROTECTION_EVENTS)
+_PROTECTION_EFFECT = r'(?:对方的)?(?:卡的)?效果'
+_SUMMON_TURN_PROTECTION = re.compile(
+    rf'(?P<condition>这张卡在(?P<events>(?:{_PROTECTION_EVENT})(?:[·、](?:{_PROTECTION_EVENT}))*)的回合)'
+    r'[，,]?\s*不(?:会)?被'
+    rf'(?:(?P<battle>战斗)(?:(?:[·、]|以及|或)(?P<combined>{_PROTECTION_EFFECT}))?'
+    rf'|(?P<effect>{_PROTECTION_EFFECT}))破坏')
+
 
 def _connectors(head, body, mode, scope, row):
     values = []
@@ -340,6 +354,8 @@ def block_view(record, row):
     multi_choice=re.search(r'从以下效果选择支付的基本分每(\d+)为1个的数量发动',text)
     conditional_choice=re.search(r'([^。\r\n]+场合)[，,]可以选择两方发动',text)
     if multi_choice:choice=True
+    if '●' in text and POSITION_ACTIVATION_OPTIONS.fullmatch(text.split('●', 1)[0]):
+        choice = True
     if '●' in text and record['costs'] and re.search(r'●[^●]+发动',text) and not re.search(r'得到|获得',text.split('●',1)[0]):choice=True
     branch = 0
     scan=' '*offset+body
@@ -354,14 +370,43 @@ def block_view(record, row):
     from .effect_text import activation_headers
     for start,end,_ in activation_headers(text):
         scan=scan[:start]+' '*(end-start)+scan[end:]
+    if mode == 'unmarked' and scope == 'monster' and not flavor:
+        for sentence in re.finditer(r'[^。；;\r\n●]+', scan):
+            raw = sentence[0].strip()
+            protection = _SUMMON_TURN_PROTECTION.fullmatch(raw)
+            if not protection:
+                continue
+            start = sentence.start() + len(sentence[0]) - len(sentence[0].lstrip())
+            end = start + len(raw)
+            events = list(dict.fromkeys(_PROTECTION_EVENTS[event]
+                for event in re.split('[·、]', protection['events'])))
+            state = dict(kind='occurred_this_turn', events=events, subject='this_card', zone='field',
+                source=protection['condition'], timing='while_applicable')
+            kinds = []
+            if protection['battle']:
+                kinds.append(('battle_protection', None))
+            effect = protection['combined'] or protection['effect']
+            if effect:
+                kinds.append(('effect_protection', effect))
+            for kind, cause in kinds:
+                qualifiers = dict(subject='this_card', state_conditions=[state])
+                if cause and cause.startswith('对方的'):
+                    qualifiers['protected_from'] = 'opponent_effects'
+                blocks.append(dict(block_id=f'{key}:effect:{len(blocks)}',
+                    tag={'dimension': 'effect', 'value': LABELS[kind]}, kind=kind,
+                    phase='continuous', source=raw, source_span=[start, end], qualifiers=qualifiers,
+                    group=key, branch=text[:start].count('●'), order=start+protection.end('condition')))
+            # A summon in this state test describes when the protections apply.
+            scan = scan[:start] + ' ' * len(raw) + scan[end:]
     # Split on punctuation, retaining offsets into the unmodified source text.
     for match in re.finditer(r"[^。；;，,\r\n●]+", scan):
         raw = match[0].strip()
         if not raw or flavor or (not row.get('type',0)&0x20 and any(d['kind'] in ('printed_materials','ritual_association','no_pendulum_effect') for d in descriptions)) or mode=='boundary_unknown':continue
-        branch = scan[:match.start()].count("●")
         from .effect_text import mask_action_references
         clause = mask_action_references(_unquote(raw))
         start = match.start() + len(match[0])-len(match[0].lstrip())
+        # Activation masking keeps offsets, but can erase the option marker.
+        branch = text[:start].count("●")
         processing_clause=clause.split('（',1)[0].split('(',1)[0]
         if ACTIVATION.search(raw) and activation_parts(raw+'。')[3]=='activated':
             continue  # The option's activation payments are not resolution operations.
@@ -406,6 +451,8 @@ def block_view(record, row):
                 if kind=='name_change' and '卡名' not in raw and re.search(r'属性|种族',raw):continue
                 if kind=='destruction_replace' and '破坏' not in head+text[max(0,start-100):start]:continue
                 if kind=='reorder_deck' and re.search(r'回到|返回|放回',raw) and not re.search(r'翻开|确认',head+text[:start]):continue
+                if kind == 'response_lock' and prefix.endswith('自己'):
+                    continue  # A limit on one's own activations does not prevent an opponent response.
                 if clause.startswith('每次') and kind in ('special_summon','fusion_summon','synchro_summon','xyz_summon','link_summon','destroy','banish','release','activate_card'):continue
                 if kind not in ("battle_protection","effect_protection","unaffected","response_lock","activation_permission"):
                     if re.search(r"不能|无法|不会|不受|不是|不再|不当作", prefix) and not re.search(r'^(?:不是|不为)[^。]*的场合',prefix):continue
@@ -495,6 +542,10 @@ def block_view(record, row):
     if continuous:
         for c in connectors:c['starts_chain']=False
     for block in blocks:
+        for state in block['qualifiers'].get('state_conditions', ()):
+            connectors.append(dict(connector_id=f'{key}:connector:{len(connectors)}', kind='条件适用',
+                effect_key=key, source='condition', target=block['block_id'],
+                condition_source=state['source'], starts_chain=False))
         prior=text[:block['source_span'][0]].rstrip('，, ')
         condition=re.split(r'[。；;，,\r\n]',prior)[-1]
         if re.search(r'(?:场合|时|时候)$',condition) and not condition.startswith('直到'):
@@ -591,9 +642,14 @@ def record_operations(record):
                   block_id=block['block_id'],effect_key=record['effect_key'])
         if record['block_view']['alternatives']:op['choice']='option:'+str(block['branch'])
         prior=previous.get(block['branch'])
-        if prior and re.search(r'那之后|然后|之后',record['source_text'][prior['order']:block['order']]):
-            op['depends_on']=[prior['block_id']]
-        previous[block['branch']]=block
+        if kind == 'shuffle' and prior and prior['kind'] == 'return_deck' and prior['source_span'] == block['source_span']:
+            # Shuffling belongs to the return clause. A subsequent operation
+            # requires the card to have returned, including to the Extra Deck.
+            op['depends_on'] = [prior['block_id']]
+        else:
+            if prior and re.search(r'那之后|然后|之后',record['source_text'][prior['order']:block['order']]):
+                op['depends_on']=[prior['block_id']]
+            previous[block['branch']]=block
         result.append(op)
     return result
 
@@ -630,11 +686,8 @@ def identity_tags(row, set_names):
 def card_blocks(catalog, code, *, set_names=None):
     row = catalog.assets.rows[code]
     if set_names is None:
-        set_names = getattr(catalog.assets,"set_names",{})
-        commits = catalog.assets.receipt.get("source_commits",{})
-        if commits:
-            from .construction_inventory import archetype_names
-            set_names,_ = archetype_names(commits.get("database"),catalog.cards_sha256)
+        from .construction_inventory import asset_archetype_names
+        set_names, _ = asset_archetype_names(catalog.assets)
     records = catalog.effect_records(code)
     effects = [deepcopy(r["block_view"]) for r in records]
     # Preserve the two established construction identities as qualified aliases.
@@ -652,15 +705,19 @@ def card_blocks(catalog, code, *, set_names=None):
     for r in records:
         for restriction in r['card_restrictions']:
             if restriction not in restrictions:restrictions.append(deepcopy(restriction))
+    materials = next((deepcopy(r['printed_materials']) for r in records if r['scope']=='monster'), [])
+    material_source = next((s.strip() for s in prelude.splitlines() if re.search(r"[＋+×]",s)),None)
+    if materials and not material_source and materials[0].get('summon_type') == 'link':
+        material_source = materials[0]['source']
     if '这张卡不能特殊召唤' in prelude:
         restrictions.append(dict(kind='cannot_special_summon_this_card',scope='this_card',duration='intrinsic',source='这张卡不能特殊召唤'))
     if re.search(r'效果发动的回合[，,]自己不能攻击宣言',prelude):
         restrictions.append(dict(kind='cannot_declare_attack',scope='player',duration='whole_turn',condition='effect_activation',source=prelude.strip()))
-    return dict(dictionary_version=BLOCK_VERSION,dictionary_revision=BLOCK_REVISION,card_id=code,name=row.get('name',''),
+    revision = LUA_BLOCK_REVISION if catalog.lua_binding is not None else BLOCK_REVISION
+    return dict(dictionary_version=BLOCK_VERSION,dictionary_revision=revision,card_id=code,name=row.get('name',''),
                 cards_sha256=profile.cards_sha256,text_sha256=profile.text_sha256,
                 identity_tags=identity_tags(row,set_names), effects=effects, compatibility_tags=aliases,
-                summon_materials=next((deepcopy(r['printed_materials']) for r in records if r['scope']=='monster'),[]),
-                summon_material_source=next((s.strip() for s in prelude.splitlines() if re.search(r"[＋+×]",s)),None),
+                summon_materials=materials,summon_material_source=material_source,
                 card_restrictions=restrictions,card_prelude=prelude,
                 source_records=[{k:v for k,v in r.items() if k!='block_view'} for r in records])
 
@@ -681,6 +738,9 @@ def build_dictionary(catalog, path, *, source=None):
     from .card_identity import canonical_card_id
     codes=sorted(c for c,r in catalog.assets.rows.items()
                  if canonical_card_id(catalog.assets.rows,c)==c and not r.get('type',0)&0x4000 and r.get('name','').strip())
+    lua = catalog.lua_binding
+    lua_scripts, lua_alignments, lua_counters, lua_deck_sends = (Counter() for _ in range(4))
+    lua_self_send_costs = Counter()
     counts=Counter();functions=Counter();payments=Counter();procedures=Counter();restriction_counts=Counter();description_counts=Counter();unresolved=[]
     fd,tmp=tempfile.mkstemp(prefix=path.stem+'-',suffix='.building.sqlite3',dir=path.parent)
     import os
@@ -697,6 +757,13 @@ def build_dictionary(catalog, path, *, source=None):
             ''')
             for code in codes:
                 entry=catalog.effect_blocks(code)
+                lua_rows = [record['lua_source'] for record in entry['source_records'] if 'lua_source' in record]
+                if lua_rows:
+                    lua_scripts[lua_rows[0]['status']] += 1
+                    lua_alignments.update(row['alignment'] for row in lua_rows)
+                    lua_counters.update(row['count_status'] for row in lua_rows if 'count_status' in row)
+                    lua_deck_sends.update(row['deck_send_status'] for row in lua_rows if 'deck_send_status' in row)
+                    lua_self_send_costs.update(row['self_send_cost_status'] for row in lua_rows if 'self_send_cost_status' in row)
                 db.execute('insert into cards values(?,?,?)',(code,entry['name'],json.dumps(entry,ensure_ascii=False,separators=(',',':'))))
                 tags=[(code,t['dimension'],t['value'],'','') for t in entry['identity_tags']]
                 has_function=False
@@ -718,13 +785,18 @@ def build_dictionary(catalog, path, *, source=None):
                 db.executemany('insert into tags values(?,?,?,?,?)',tags)
                 counts['identity_tags']+=len(entry['identity_tags'])
                 counts['cards_with_functions' if has_function else 'cards_without_functions']+=1
-            manifest=dict(dictionary_version=BLOCK_VERSION,dictionary_revision=BLOCK_REVISION,source=source or {},cards_sha256=catalog.cards_sha256,
+            revision = LUA_BLOCK_REVISION if lua is not None else BLOCK_REVISION
+            manifest=dict(dictionary_version=BLOCK_VERSION,dictionary_revision=revision,source=source or {},cards_sha256=catalog.cards_sha256,
                           pool_scope='independent printed identities; non-token; named; no period/banlist filter',total_source_rows=len(catalog.assets.rows),
                           canonical_cards=len(codes),counts=dict(counts),function_blocks=dict(sorted(functions.items())),
                           cost_blocks=dict(sorted(payments.items())),unresolved_effects=unresolved,
                           procedure_blocks=dict(sorted(procedures.items())),
                           restriction_blocks=dict(sorted(restriction_counts.items())),description_blocks=dict(sorted(description_counts.items())),
                           training_started=False,cb_started=False)
+            if lua is not None:
+                manifest['lua'] = dict(binding=lua, card_script_status=dict(lua_scripts),
+                                       effect_alignment=dict(lua_alignments), effect_counters=dict(lua_counters),
+                                       effect_deck_sends=dict(lua_deck_sends), effect_self_send_costs=dict(lua_self_send_costs))
             db.execute('insert into metadata values(?,?)',('manifest',json.dumps(manifest,ensure_ascii=False)))
         os.replace(tmp,path)
         return manifest
