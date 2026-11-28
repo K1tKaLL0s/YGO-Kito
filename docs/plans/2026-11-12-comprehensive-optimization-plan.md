@@ -174,6 +174,10 @@ Windows CPU 定向回归 82 项通过。合成评估覆盖逐候选排序、权�
 
 锁定 WSL CPU 对 `ea850bf` 精确检出运行 1,625 项，共 28 个失败、31 个报错及零跳过。对前一版本 `b5f38ab` 复跑全部 51 个涉及用例，覆盖原检查中全部 55 种不同失败表现，其余为白名单中的重复执行。统筹、构筑宿主及课程适配的 WSL 定向检查 71 项通过。全量白名单及主分支集成仍待通过。[锁定 CPU 收据](../../../.cache/coordinator-execution-20261128/locked-cpu-ea850bf61813728c79a8564e775a234eb641d9d9/results.json) · [前一版本对照](../../../.cache/coordinator-execution-20261128/prior-failures/comparison.json) · [WSL 定向检查](../../../.cache/coordinator-execution-20261128/locked-cpu-extra.log)
 
+宿主增加独立参考牌表绑定后，`7160ac5` 精确检出的 WSL 定向回归 105 项、Windows 补测 27 项通过。完整卡池构筑将 `main-01-source-v1` 绑定为独立参考。搜索到期后继续收尾评分，首个候选累计枚举 1,205 个条件补全，最终在第 30 号检查点暂停隔离会话。四个候选的评分待完成，Gate 未评价，宿主可按原执行 ID 回读该暂停点。[参考配置验收](../../../.cache/coordinator-execution-20261128/locked-cpu-reference.log) · [检查点回读](../../../.cache/coordinator-execution-20261128/native-construction-referenced/paused-reload.json)
+
+在当前 main 的隔离索引试套统筹增量有路径和版本不兼容。补齐 Git 对象后，在已通过全量白名单的决斗提交 `e7c2f26` 上也确认了构筑、课程、接口及资料冲突，尚未形成通过全量门槛的合入候选。[main 兼容性回执](../../../.cache/coordinator-execution-20261128/main-compatibility-probe.log) · [决斗基线三方检查](../../../.cache/coordinator-execution-20261128/probe-duel-integration-complete-blobs.log)
+
 真实收益采用同一冻结输入下已执行的任务对。宿主通过 `ranking.dataset` 导出双方完整且同预算可比的已判定回执。通过 `coordinator-rank-evaluate` 按硬目标划分拟合和留出任务，比较固定调度的每小时问题解决数、选择质量和等待时间。旧台账缺少等待测量时仍可导出拟合样本。[统筹模型](../tech-review/active/custom-methods/coordinator.md)
 
 隔离实验采用两副工程牌表和 30 秒共同上限，实跑 12 个有原生终局的 BO1，形成 4 对任务。两对拟合，两对留出。留出按事前登记的先后手问题计，排序器取得 4 个结论且两次均选中优先方案，固定最小额度调度取得 2 个结论且两次均选择另一方案。排序器／固定调度的执行时间为 15.17／4.67 秒，平均排队为 1.03／5.10 秒。按本轮交替次序串行采集的实测执行和排队合计，每小时折算为 836／484 个结论。等待随采集次序变化，覆盖范围为一次与两次评估的额度选择。代表性工作目标和跨任务收益待实测。正式课程、原暂停构筑、基础 CB 实跑与 run-007 沿各自授权和暂停点管理。[事前协议](../../../.cache/coordinator-execution-20261128/native-ranking/plan.json) · [留出结果](../../../.cache/coordinator-execution-20261128/native-ranking/heldout-results.json)
