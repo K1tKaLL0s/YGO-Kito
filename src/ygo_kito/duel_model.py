@@ -10,6 +10,7 @@ import math
 
 import torch
 from torch import nn
+from torch.nn.utils import parametrize
 
 from .contracts import DecisionRequest, Observation
 from .device import model_device, move_batch
@@ -309,6 +310,18 @@ def terminal_class(reward):
     if type(reward) not in (int, float) or reward not in (-1., 0., 1.):
         raise ContractError("a clean terminal loss, draw or win is required")
     return int(reward)+1
+
+
+def effective_policy_state(model):
+    """Capture effective weights without changing an attached learner adapter."""
+    weights = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()
+               if ".parametrizations." not in "." + key}
+    for name, layer in model.named_modules():
+        if parametrize.is_parametrized(layer):
+            if not name or set(layer.parametrizations) != {"weight"}:
+                raise ContractError("unsupported duel inference parametrization")
+            weights[name + ".weight"] = layer.weight.detach().cpu().clone()
+    return weights
 
 
 def parameter_digest(model):

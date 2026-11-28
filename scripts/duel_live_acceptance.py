@@ -36,8 +36,12 @@ def sample(trainer, assets, profile, seat, *, seed=None, planning_mode, budget):
     trainer.config = replace(trainer.config, actor_seat=seat)
     opponent = assets.bind_rule_opponent(profile, "frozen-visible-rule", seat=1-seat)
     options = {"purpose": "validation", "seed": seed, "policy_seed": seed+913} if seed is not None else {"purpose": "train"}
-    return trainer.sample_episode(assets.root, profile, opponent_adapter=opponent, engine_factory=assets.engine_factory,
-                                  planning_mode=planning_mode, planning_budget=budget, **options)
+    episode = trainer.sample_episode(assets.root, profile, opponent_adapter=opponent, engine_factory=assets.engine_factory,
+                                     planning_mode=planning_mode, planning_budget=budget, **options)
+    worker = episode["summary"].get("inference_worker")
+    if not worker or worker["device"] != str(trainer.device) or worker["seat"] != seat:
+        raise ContractError("real decision path did not use its isolated seat inference lease")
+    return episode
 
 
 def pair_checks(trainer, assets, config, cases, budget, output):
@@ -50,8 +54,10 @@ def pair_checks(trainer, assets, config, cases, budget, output):
             data = episode["summary"]
             modes[mode].extend(data["decision_timings"])
             pair[mode] = {"outcome": data["outcome"], "reward": data["terminal_reward"],
-                          "native_decisions": data["native_decisions"], "card_use": data["card_use"]}
+                          "native_decisions": data["native_decisions"], "card_use": data["card_use"],
+                          "inference_worker": data["inference_worker"], "trajectory_sha256": data["trajectory_sha256"]}
             write(output/f"pair-{seed}-{seat}-{mode}.private-replay.json", episode["_private_audit"])
+        pair["same_native_trajectory"] = pair["direct"]["trajectory_sha256"] == pair["bounded"]["trajectory_sha256"]
         rows.append(pair)
         print(canonical_json({"pair_finished": [seed, seat]}), flush=True)
     summaries = {}
@@ -161,7 +167,9 @@ def main():
         raise ContractError("terminal outcome head was lost on checkpoint reload")
     write(args.output/"training-proof.json", dict(update, observed_optimizer_step=max(optimizer_steps),
                                                    stale_trajectory_rejected=stale_rejected, checkpoint_reload=True,
+                                                   inference_worker=episode["summary"]["inference_worker"],
                                                    device=str(trainer.device), direct_update_steps=0, evaluation_update_steps=0))
+    trainer.close_inference()
     print(canonical_json({"pairs": len(pairs), "bo3_games": len(board["game_receipts"]), "update": update["optimizer_step"],
                           "metrics": comparison["metrics"], "head_delta_l2": update["terminal_head_delta_l2"]}))
 

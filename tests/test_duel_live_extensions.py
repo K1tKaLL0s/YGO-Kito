@@ -1,4 +1,5 @@
 from dataclasses import replace
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -9,10 +10,12 @@ import torch
 from tests.test_duel_planning import event, planner, window
 from ygo_kito.build_contracts import DeckParts, digest
 from ygo_kito.duel_choice import AsyncDuelSearch
+from ygo_kito.duel_inference import SeatInference
 from ygo_kito.duel_model import DuelActorCritic, DuelModelConfig, PlayerEncoder, score_outcomes, terminal_class
 from ygo_kito.duel_usage import construction_card_use, game_card_use, REASON_COST, REASON_MATERIAL
 from ygo_kito.hierarchical_policy import score_requests
 from ygo_kito.scenario_course import ScenarioCourse
+from ygo_kito.validation import ContractError
 
 
 class LiveDecisionTests(unittest.TestCase):
@@ -74,6 +77,37 @@ class LiveDecisionTests(unittest.TestCase):
         self.assertAlmostEqual(short["outcome_loss_draw_win"][2], .75*.85+.25*.4)
         self.assertTrue(any(c.card_id == 3 and c.zone == "graveyard" for view in observed for c in view.cards))
         self.assertTrue(all(view.observer == req.observation.observer for view in observed))
+
+    def test_process_matches_policy_and_value_head_and_rejects_another_seat(self):
+        req = window()
+        config = DuelModelConfig()
+        vocab = [1, 2, 3, 9]
+        encoder = PlayerEncoder(vocab, config)
+        model = DuelActorCritic(config, len(vocab), terminal_outcomes=True).eval()
+        logits, values, outcome_logits = score_requests(model, encoder, [req], terminal_outcomes=True)
+        with SeatInference(model, encoder, 0, "cpu") as worker:
+            child = worker.process
+            self.assertNotEqual(child.pid, os.getpid())
+            for actual, expected in zip(worker.score(req), (logits, values, outcome_logits), strict=True):
+                torch.testing.assert_close(actual, expected.detach())
+            outcome, = worker.outcomes((req.observation,))
+            torch.testing.assert_close(torch.tensor(outcome), outcome_logits[0].softmax(0).detach())
+            other = replace(req.observation, observer=1, cards=())
+            other_request = replace(req, observation=other, actions=(req.actions[-1],))
+            with self.assertRaisesRegex(ContractError, "bound seat"):
+                worker.outcomes((other,))
+            with self.assertRaisesRegex(ContractError, "bound seat"):
+                worker.score(other_request)
+            with torch.no_grad():
+                model.terminal_outcome_head.bias[2] += 1.
+            worker.rebind(model, 1)
+            self.assertIs(worker.process, child)
+            actual = worker.score(other_request)[2]
+            expected = score_requests(model, encoder, [other_request], terminal_outcomes=True)[2]
+            torch.testing.assert_close(actual, expected.detach())
+            with self.assertRaisesRegex(ContractError, "bound seat"):
+                worker.score(req)
+        self.assertIsNotNone(child.poll())
 
 
 class ActualCardUseTests(unittest.TestCase):

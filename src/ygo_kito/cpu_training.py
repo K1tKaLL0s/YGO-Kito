@@ -16,6 +16,7 @@ import platform
 import random
 import sqlite3
 import time
+from weakref import finalize
 
 import torch
 from torch.distributions import Categorical
@@ -33,6 +34,7 @@ from .hierarchical_policy import score_requests, sample_index, validate_receipt
 from .duel_planning import DuelPlanner, VERSION as PLANNING_VERSION, replay_planning_bias
 from .duel_timing import SeatTimingJournal
 from .duel_choice import AsyncDuelSearch
+from .duel_inference import SeatInference
 from .duel_usage import game_card_use
 from .build_contracts import DeckParts
 from .device import (resolve_device, execution_metadata, checkpoint_device, optimizer_to,
@@ -148,6 +150,25 @@ class CpuTrainer:
         self.batch_rng = torch.Generator(device="cpu").manual_seed(config.batch_seed)
         self.updates, self.episode_cursor = 0, 0
         self._pending_episode_digest=None
+        self._inference = self._inference_cleanup = None
+
+    def close_inference(self):
+        if self._inference_cleanup is not None:
+            self._inference_cleanup()
+            self._inference = self._inference_cleanup = None
+
+    def _seat_inference(self, seat):
+        if self._inference is not None and self._inference.compatible(self.encoder, self.device):
+            try:
+                self._inference.rebind(self.model, seat)
+            except BaseException:
+                self.close_inference()
+                raise
+            return self._inference, True
+        self.close_inference()
+        self._inference = SeatInference(self.model, self.encoder, seat, self.device).__enter__()
+        self._inference_cleanup = finalize(self, self._inference.close)
+        return self._inference, False
 
     def sample_episode(self, root, profile, *, purpose="train", seed=None,
                        policy_seed=None, opponent="visible-effects-first-v1",opponent_adapter=None,engine_factory=None,
@@ -214,6 +235,13 @@ class CpuTrainer:
             timing = SeatTimingJournal(cfg.actor_seat)
         with (factory(root, scenario="effect-duel", deck_profile=profile, seed=seed,selection_key=selection_key) as engine,
               timing.attach(engine) if timing is not None else nullcontext(), ExitStack() as resources):
+            inference = None
+            if has_outcomes and getattr(engine, "modern_actions", False):
+                setup_started = time.perf_counter()
+                inference, worker_reused = self._seat_inference(cfg.actor_seat)
+                setup_seconds = time.perf_counter() - setup_started
+                started += setup_seconds
+                leaf_evaluator = inference.outcomes
             facts = public_card_facts(root)
             # The planner receives ONLY the actor's unordered inventory and
             # sanitized own CB intents. Never pass profile/engine/seed/rows
@@ -262,7 +290,8 @@ class CpuTrainer:
                 elif request.observation.observer == cfg.actor_seat and (driver is None or request.prompt.message in assigned):
                     tick = time.perf_counter()
                     with torch.no_grad():
-                        scored = score_requests(self.model,self.encoder,[request], **scoring)
+                        scored = (inference.score(request) if inference is not None else
+                                  score_requests(self.model, self.encoder, [request], **scoring))
                         logits, values = scored[:2]
                         observed = timing.observed(request) if response_likelihoods is not None else ()
                         outcome = scored[2][0].softmax(0) if has_outcomes else None
@@ -337,6 +366,8 @@ class CpuTrainer:
                        "trajectory_sha256": hashlib.sha256(canonical_json(audit).encode()).hexdigest()}
             if record_decision_path:
                 summary.update(decision_path=mode, decision_timings=decisions)
+            if inference is not None:
+                summary["inference_worker"] = dict(inference.receipt, setup_ms=setup_seconds*1000, reused=worker_reused)
             if getattr(engine, "modern_actions", False):
                 seat = cfg.actor_seat
                 deck = DeckParts(tuple(profile["decks"][seat]), tuple(profile.get("extras", [[], []])[seat]),
