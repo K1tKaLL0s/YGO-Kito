@@ -15,7 +15,7 @@
 
 ### 2. 实践案例 / 预计实践效果
 
-11 月 14 日记录了 10 项需求解释测试和 12 个实际 CLI 场景。涉及其他主题、起手或终场等扩展条件，仍可能只能解释，不能进入后续构筑。 [真实 CLI 与复核范围](../../../../docs/plans/MASTER-CHECKLIST.md)
+11 月 14 日记录了 10 项需求解释测试和 12 个实际 CLI 场景。统筹可通过 `construction-interpret` 或工作目标 `construction_interpret` 回收解释结果。扩展约束进入正式构筑的进度见顺位 05。[正式任务接线与复核](../../../plans/2026-11-12-comprehensive-optimization-plan.md#task-05)
 
 预计实践效果　保留“恰好两个”和“至少两个”等差异，能避免下游对另一个目标优化。增益取决于这些字段确实被构筑入口消费。
 
@@ -25,11 +25,9 @@
 
 ### 4. 已有实现与后继技术
 
-- 已有实现　[既有范围分类](../../../../src/ygo_kito/intent_model.py) · [CLI 分派](../../../../src/ygo_kito/cli.py) · [统筹网络](../../../../src/ygo_kito/coordinator_model.py)
+- 已有实现　[需求解释器](../../../../src/ygo_kito/construction_request_intent.py) · [正式请求解析](../../../../src/ygo_kito/course_construction_request.py) · [CLI 分派](../../../../src/ygo_kito/cli.py)
 - 已知局限与风险　词表覆盖、名称歧义、量词作用域以及正式任务合同限制支持范围。
 - 后继/替代技术　扩大正式消费范围时，让新字段进入 BuildTask、评价和交付，沿同一自然语言输入验证。
-
-工作区补证　统筹实现可在 `git show 50512de:src/ygo_kito/construction_request_intent.py` 调阅，正式请求合同在同一提交的 `course_construction_request.py`。
 
 ### 5. 变更日志
 

@@ -15,7 +15,7 @@
 
 ### 2. 实践案例 / 预计实践效果
 
-已有规划源码和定向测试覆盖 CB 转换、受限搜索、偏置和回放。新版可见时点还原、按窗口校准的阻抗与过期异步结果处理仍列于设计。 [实现与设计修复记录](../../../../docs/reports/2026-11-11-design-implementation-repair-runtime.md) · [条件路线与真实终局](../../../../docs/development/extra-material-feedback.md)
+已有规划源码和定向测试覆盖 CB 转换、受限搜索、偏置和回放。决斗树已实现无界面窗口校准、有界搜索和过期结果复核。对应实测与客户端验证进度见顺位 14–16。[基础 CB](../../../plans/2026-11-12-comprehensive-optimization-plan.md#task-14) · [窗口校准](../../../plans/2026-11-12-comprehensive-optimization-plan.md#task-15) · [受限搜索](../../../plans/2026-11-12-comprehensive-optimization-plan.md#task-16)
 
 预计实践效果　预算集中在行动可能变化的窗口可节省计算。是否改善真实操作需在固定牌表、策略和时限下比较。
 

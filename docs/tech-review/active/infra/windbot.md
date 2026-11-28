@@ -15,7 +15,7 @@
 
 ### 2. 实践案例 / 预计实践效果
 
-Ice 的 73 个执行器全部完成实际构造。另有电子龙执行器的 16 局配对 BO1，记录为 `no_strict_label`。Pure 和 libWindbot 的源码覆盖分别登记。 [来源与资格分层](../../../../docs/development/maintained-bot-deployment.md)
+Ice 的 73 个执行器全部完成实际构造。另有电子龙执行器的 16 局配对 BO1，记录为 `no_strict_label`。Pure 和 libWindbot 的源码覆盖分别登记。锁定 2207 的配对录像和宿主 BO3 换备回执见顺位 13。[来源与资格分层](../../../../docs/development/maintained-bot-deployment.md) · [2207 核查](../../../plans/2026-11-12-comprehensive-optimization-plan.md#task-13)
 
 ### 3. 本项目内预期实现成果
 

@@ -1,4 +1,4 @@
-## YRP 录像与单席位资料提取（YRP1 / YRP2、LZMA1，v3 认知准备读取器）
+## YRP 录像与单席位资料提取（YRP1 / YRP2、LZMA1）
 
 - 所属分类　数据与模型
 - 当前状态　概念验证(PoC)
@@ -11,7 +11,7 @@
 ### 1. 具体内容与实现方法
 
 - 具体内容　`read_replay` 解析头部与受支持的布局，按 LZMA 属性解压并读取席位与 Main/Extra。单席位牌表可用于静态认知，回复帧还需对齐规则及合法菜单才可标为动作。
-- 实现方法　按牌表身份去重并保留录像、来源和席位。构筑和决斗模型的可见范围分别处理，未知 Side 保持未知。
+- 实现方法　解析结果保留录像摘要和两席 Main/Extra，现用数据生成按数量签名去重、按主系列划分。关联划分及可见动作证据按顺位 09 验收。[录像资料方案](../../../plans/2026-11-12-comprehensive-optimization-plan.md#task-09)
 
 ### 2. 实践案例 / 预计实践效果
 
@@ -23,11 +23,11 @@
 
 ### 4. 已有实现与后继技术
 
-- 已有实现　[认知数据准备](../../../../training/axis_generic/prepare_v3.py) · [玩家可见轨迹隔离](../../../../src/ygo_kito/data_isolation.py)
+- 已有实现　[现行录像解析器](../../../../../worktrees/ygo-construction/_publish_20261030/axis_cognition/src/axis_cognition/replay_pipeline.py) · [在用数据生成](../../../../../worktrees/ygo-construction/_publish_20261030/axis_cognition/src/axis_cognition/build_datasets.py) · [玩家可见轨迹隔离](../../../../src/ygo_kito/data_isolation.py)
 - 已知局限与风险　头部时间重复、未知卡号、规则版本和帧对齐都会影响历史推断。仓库自身的 JSON 重放使用另一种格式。
 - 后继/替代技术　先核对版本与席位，再增加可独立回读的动作窗口。未能对齐的素材仍可按已证实字段使用。
 
-工作区补证　开发工作区读取器 `training/axis_generic/replay_sources.py`、`replay_supervision.py` 与 [录像取材方案](../../../plans/2026-11-12-comprehensive-optimization-plan.md#task-09)记录了样本口径。
+历史 b19 资料的 SQLite 读取与动作候选草稿位于认知实验树的 `training/axis_generic/replay_sources.py`、`replay_supervision.py`。
 
 ### 5. 变更日志
 
