@@ -24,7 +24,9 @@ python -m ygo_kito coordinator-work-run --root "$native" --ledger "$out/ledger.s
   --execution-id gemini-2207-v5-route --run-basic-cb "$out/handoff.json" --cb-seconds 120
 ```
 
-2026-11-29 实测，原候选按当前评分器重新签发为交接版本 1。M1 用 Plan C 神经评分器给原牌表生成 10 个认知候选。在 120 秒预算下，正式任务派生出 8 个提案，含 5 个融合、2 个超量和 1 个连接目标。原生搜索均未取得成功路线，决斗回执为 `waiting_evidence`。一次独立复查后，统筹同样拒绝登记候选，台账没有派出这副牌的 BO1。[实际路线与决斗回执](../../../.cache/model-integration-20261129/route-v2.json) · [统筹登记结果](../../../.cache/model-integration-20261129/candidate-registration.json)
+2026-11-29 实测，原候选按当前评分器重新签发为交接版本 1。M1 用 Plan C 神经评分器分析同一牌表。基础 CB 根据公开召唤、送墓与实体所在区域绑定通用诱发确认，再核对实际连锁身份。直接双卡素材提案须先找到能同时保留两只上场怪兽的顺序。
+
+冻结 v5 原牌表以雷诺哈特单卡起手取得水仙女人鱼的完整原生回执，独立重放一致。逐项复跑此前八个提案，标准搜索确认水仙女人鱼，另四个融合目标在给定预算内未完成。两项超量和一项连接的原双卡起手未通过新提案检查。以正式统筹入口执行原交接后，路线核查返回 `completed`，决斗就绪返回 `ready`，接收一条基础 CB 分段。[逐项复核](../../../.cache/v5-basic-cb-fix-20261129/verification.md) · [统筹与决斗回执](../../../.cache/v5-basic-cb-fix-20261129/coordinator-route.json)
 
 每次重新签发的回执都应使用其实际摘要生成请求。决斗复核命令与独立推理文件格式见[决斗运行文档](duel-decision-runtime.md#发布版构筑与认知)。
 
