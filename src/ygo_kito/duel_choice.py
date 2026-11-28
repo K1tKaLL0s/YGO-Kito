@@ -24,7 +24,8 @@ def window_binding(request, planner, policy_identity):
                    "view": asdict(obs), "versions": asdict(request.context.versions), "policy": policy_identity,
                    "menu": [asdict(a) for a in request.actions], "selection": request.to_dict(),
                    "paid": commitments, "shared_counts": planner.limits.view(),
-                   "selected": list(planner.memory.selected), "pending": planner.memory.pending})
+                   "selected": list(planner.memory.selected), "pending": planner.memory.pending,
+                   "cb": planner.live_cb.binding() if planner.live_cb is not None else None})
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,7 @@ class AsyncDuelSearch:
         snapshot.memory = deepcopy(snapshot.memory)
         snapshot.limits = deepcopy(snapshot.limits)
         snapshot.response_belief = deepcopy(snapshot.response_belief)
+        snapshot.live_cb = deepcopy(snapshot.live_cb)
         frozen_request = deepcopy(request)
         frozen_logits = direct_logits.detach().cpu().clone()
 
@@ -91,6 +93,7 @@ class AsyncDuelSearch:
         self.planner.memory = proposal.planner.memory
         self.planner.limits = proposal.planner.limits
         self.planner.response_belief = proposal.planner.response_belief
+        self.planner.live_cb = proposal.planner.live_cb
         self.planner._response_identity = proposal.planner._response_identity
         self.planner.last_receipt = receipt
         return current_logits + current_logits.new_tensor(receipt["bias"]), receipt

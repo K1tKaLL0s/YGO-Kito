@@ -16,6 +16,7 @@ import time
 from .build_contracts import BuildTask, DeckParts, digest
 from .contracts import DecisionRequest
 from .duel_effect_limits import EffectLimitTracker, RULES
+from .duel_cb import LiveComboBinding
 from .duel_response import OPERATIONS, ResponseBelief, ResponseLikelihoods, context_for
 from .duel_timing import VIRTUAL_CLIENT
 from .rule_references import library_reference
@@ -250,12 +251,13 @@ class _Projection:
 
 class DuelPlanner:
     def __init__(self, *, own_deck=(), plans=(), facts=None, responses=None, budget=None,effect_limit_bindings=(),effect_records=None,
-                 response_likelihoods=None, fixed_response_probability=None):
+                 response_likelihoods=None, fixed_response_probability=None, live_cb=False):
         self.inventory = Counter(own_deck)  # own unordered contents only
         self.plans = tuple(plans)
         if (len(self.plans) > 8 or any(not isinstance(p, ComboPlan) for p in self.plans) or
                 len({p.plan_id for p in self.plans}) != len(self.plans)):
             raise ContractError("typed bounded own CB plans required")
+        self.live_cb = LiveComboBinding(self.plans) if live_cb and self.plans else None
         self.facts = {c: {k: row[k] for k in ("type", "level", "attack", "defense") if k in row}
                       for c, row in (facts or {}).items()}
         self.responses, self.budget = dict(responses or {}), budget or PlanningBudget()
@@ -381,6 +383,8 @@ class DuelPlanner:
             m.selected.clear()
         if obs.hand_counts[1-obs.observer] == 0:
             m.known_hand.clear(); m.possible_hand.clear()
+        if self.live_cb is not None:
+            self.live_cb.observe(request, self.limits.view())
 
     def _belief(self, request):
         obs, m = request.observation, self.memory
@@ -659,6 +663,8 @@ class DuelPlanner:
         return self._nodes >= self._root_limit or time.perf_counter() >= self._deadline
 
     def _cursors(self, request):
+        if self.live_cb is not None:
+            return self.live_cb.live_cursors
         m = self.memory
         result = []
         own = Counter((c.card_id,c.zone) for c in request.observation.cards if c.controller == request.observation.observer)
@@ -721,6 +727,12 @@ class DuelPlanner:
         return [n for n,p in enumerate(self.plans)
                 if self._step_matches(p,state.cursors[n],operation,codes,effect_description)]
 
+    def _root_matches(self, request, action, codes, state):
+        if self.live_cb is not None:
+            return [index for index, _ in self.live_cb.by_action.get(action.action_id, ())]
+        return self._matches(self._operation(request, action), codes, state,
+                             effect_description=None if action.details is None else action.details.description)
+
     def observe_responses(self, request, response_windows):
         obs = request.observation
         if self.response_likelihoods is not None:
@@ -769,8 +781,7 @@ class DuelPlanner:
         values = neural_logits.detach().cpu().tolist()
         def rank(i):
             a = request.actions[i]; codes = tuple(ids[r] for r in a.card_refs if r in ids)
-            matches = self._matches(self._operation(request,a), codes, state,
-                                    effect_description=None if a.details is None else a.details.description)
+            matches = self._root_matches(request, a, codes, state)
             return values[i]+(2. if matches else 0.)
         # Keep a neural shortlist plus CB-compatible roots found within the
         # SAME time budget. Large declaration/selection windows cannot turn a
@@ -782,8 +793,7 @@ class DuelPlanner:
                 if scanned >= 1024 or time.perf_counter() >= self._deadline: break
                 scanned += 1
                 codes = tuple(ids[r] for r in a.card_refs if r in ids)
-                if self._matches(self._operation(request,a),codes,state,
-                        effect_description=None if a.details is None else a.details.description): pool.add(i)
+                if self._root_matches(request, a, codes, state): pool.add(i)
         roots = sorted(pool,key=lambda i:(-rank(i),i))[:self.budget.roots]
         baseline = self._value(state); scores = {}; branches = []
         for i in roots:
@@ -800,7 +810,7 @@ class DuelPlanner:
                 risk = belief["window_estimates"][operation]["probability"]
             description=None if a.details is None else a.details.description
             projection = self._project(state,operation,codes,root=True,effect_description=description) if codes and operation in ("summon","special_summon","activate","search") else None
-            matching = self._matches(operation, codes, state,effect_description=description)
+            matching = self._root_matches(request, a, codes, state)
             if operation == "activate" and not matching:
                 # Unsupported effect semantics retain the neural prior. A cost
                 # without its unknown benefit would systematically suppress it.
@@ -887,6 +897,8 @@ class DuelPlanner:
 
     def accepted(self, request, action):
         """Called only AFTER actual engine.submit returned successfully."""
+        if self.live_cb is not None:
+            self.live_cb.accepted(request, action)
         ids = {c.ref:c.card_id for c in request.observation.cards if c.card_id is not None}
         ids.update({c.ref:c.card_id for c in request.search_choices})
         ids.update({c.ref:c.card_id for c in request.selection_choices if c.card_id is not None})

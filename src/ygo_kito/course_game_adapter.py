@@ -544,6 +544,8 @@ class CourseGameAdapter:
                 sample_policy_sha256=episode["policy_sha256"], sample_policy_version=episode["policy_version"])
             if "card_use" in summary:
                 record["card_use"] = dict(summary["card_use"], construction_sha256=digest(self._originals[self.actor_id].to_dict()))
+            if "cb_continuation" in summary:
+                record["cb_continuation"] = summary["cb_continuation"]
             record["data"] = self._index(spec, episode)
             if self.purpose == "train":
                 record["model_update_started"] = True

@@ -219,7 +219,8 @@ class CpuTrainer:
                 tuple(profile.get('extras',[[],[]])[cfg.actor_seat]), plans=combo_plans,
                 facts=facts if planning_facts is None else planning_facts,
                 responses=planning_responses, budget=planning_budget,effect_limit_bindings=effect_limit_bindings,
-                response_likelihoods=response_likelihoods, fixed_response_probability=fixed_response_probability)
+                response_likelihoods=response_likelihoods, fixed_response_probability=fixed_response_probability,
+                live_cb=getattr(engine, "modern_actions", False))
             search = resources.enter_context(AsyncDuelSearch(planner, policy_hash)) if mode == "bounded" else None
             driver,assigned=(None,())
             if curriculum is not None:
@@ -338,6 +339,9 @@ class CpuTrainer:
                 deck = DeckParts(tuple(profile["decks"][seat]), tuple(profile.get("extras", [[], []])[seat]),
                                  tuple(profile.get("sides", [[], []])[seat]))
                 summary["card_use"] = game_card_use(deck, engine._observation(seat), steps)
+            if planner.live_cb is not None:
+                planner.live_cb.finish(engine._observation(cfg.actor_seat))
+                summary["cb_continuation"] = planner.live_cb.result()
             if training_attempt_cursor is not None: summary["sampling_attempt_cursor"] = sample_cursor
             if curriculum is not None:
                 summary['curriculum']={'kind':'engineering-scripted-prefix-and-baseline-continuation',

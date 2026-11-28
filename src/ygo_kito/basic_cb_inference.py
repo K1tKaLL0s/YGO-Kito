@@ -376,16 +376,17 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
                                'origin':'inferred_after_construction_gate'})
                 break # One basic route suffices for this bounded inference; no optimality claim.
     if before!=(task.sha256,digest(deck.to_dict())):raise ContractError('Basic CB inference cannot modify construction or its goal')
-    completed=bool(routes) or (bool(candidates) and len(attempts)==len(candidates) and
+    searched = any(expanded(attempt['proof']) for attempt in attempts)
+    completed=bool(routes) or (searched and len(attempts)==len(candidates) and
         all(a['proof'].get('native_route',a['proof']).get('normal_completion') is True for a in attempts))
     from .basic_cb_scope import VERSION
     return {'schema_version':2,'scope_version':VERSION,'kind':'basic_cb_inference_after_construction','task_sha256':task.sha256,
         'construction_gate':deepcopy(construction_gate), 'execution_authorized':True,
         'candidate_version':construction_gate['candidate_version'],
         'subject_deck_sha256':before[1],'status':('routes_inferred' if routes else
-            'no_route_found' if completed else 'bounded_inference_unknown' if attempts else 'not_run'),
+            'no_route_found' if completed else 'bounded_inference_unknown' if searched else 'not_run'),
         'stop_reason':('route_inferred' if routes else 'no_supported_proposals' if not candidates else
-            'completed_without_route' if completed else 'incomplete_route_search' if attempts else 'no_action_expansion'),
+            'completed_without_route' if completed else 'incomplete_route_search' if searched else 'no_action_expansion'),
         'candidate_generation':ranking,'candidate_count':len(candidates),'attempts':attempts,'routes':routes,
         'symbolic_route_templates':dict(BLOCK_ROUTES),'scoring_theme':theme,
         'initial_state_mode':'hypothetical_exact_hand_v1','opening_probability_evaluated':False,
