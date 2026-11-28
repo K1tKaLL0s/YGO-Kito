@@ -47,6 +47,7 @@ def construction():
           '\u602a\u517d\u9001\u53bb\u5893\u5730\uff0c\u5c06\u90a31\u53ea\u878d\u5408'
           '\u602a\u517d\u4ece\u989d\u5916\u5361\u7ec4\u878d\u5408\u53ec\u5524\u3002')
     rows={c:dict(id=c,type=0x1001 if c==1 else 1,level=4,desc='',name=str(c)) for c in task.pool}
+    rows[1]['desc'] = '①：自己主要阶段才能发动。这张卡从手卡特殊召唤。'
     rows[20].update(type=2,level=0,desc=text)
     rows[42].update(type=0x41,level=8)
     rows[43].update(type=0x2001,level=8)

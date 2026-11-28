@@ -255,7 +255,8 @@ class ScenarioCourseTests(unittest.TestCase):
         h.assets.rows[1].update(type=33, desc='这个卡名的①效果1回合只能使用1次。'
             '①：自己主要阶段才能发动。从自己卡组上面把2张卡送去墓地。')
         h.assets.rows[2].update(type=33, desc='这个卡名的①效果1回合只能使用1次。'
-            '①：这张卡被效果送去墓地的场合才能发动。抽1张。')
+            '①：这张卡被效果送去墓地的场合才能发动。抽1张。'
+            '②：自己主要阶段才能发动。这张卡从手卡特殊召唤。')
         h.assets.rows[42] = dict(h.assets.rows[3], id=42, type=0x800001,
                                 name='synthetic-xyz-contract-only', desc='4星怪兽×2')
         # Exercise model generation and the normal discovery/replay contract.

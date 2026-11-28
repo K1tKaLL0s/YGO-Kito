@@ -97,6 +97,7 @@ def _feedback_fixture():
             "name": f"synthetic-{cid}",
             "desc": "①：把卡组1只怪兽加入手卡。" if cid in (1, 3, 5, 7, 9, 11) else "Synthetic vanilla monster.",
         }
+    rows[2].update(type=33, desc='①：自己主要阶段才能发动。这张卡从手卡特殊召唤。')
     rows[37] = {
         "id": 37,
         "alias": 0,
