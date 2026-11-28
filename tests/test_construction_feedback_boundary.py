@@ -1,5 +1,5 @@
 """CPU tests for initial S2->S3-S5 admission vs post-admission feedback routing (0 static scoring calls)."""
-from copy import deepcopy
+from copy import copy, deepcopy
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -97,7 +97,6 @@ def _feedback_fixture():
             "name": f"synthetic-{cid}",
             "desc": "①：把卡组1只怪兽加入手卡。" if cid in (1, 3, 5, 7, 9, 11) else "Synthetic vanilla monster.",
         }
-    rows[2].update(type=33, desc='①：自己主要阶段才能发动。这张卡从手卡特殊召唤。')
     rows[37] = {
         "id": 37,
         "alias": 0,
@@ -277,6 +276,20 @@ def _mock_candidate_rows(decks, cap=5):
 
 
 class ConstructionFeedbackBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        from ygo_kito.basic_cb_inference import proposals
+
+        def cb_proposals(task, deck, assets, **options):
+            # Keep the separately controlled S5 scoring fixture intact. The
+            # synthetic CB verifier uses a catalog with one real hand extender.
+            cb_assets = copy(assets)
+            cb_assets.rows = dict(assets.rows)
+            cb_assets.rows[2] = dict(assets.rows[2], type=33,
+                desc='①：自己主要阶段才能发动。这张卡从手卡特殊召唤。')
+            return proposals(task, deck, cb_assets, **options)
+
+        self.enterContext(patch('ygo_kito.basic_cb_inference.proposals', side_effect=cb_proposals))
+
     def test_initial_reject_then_post_admission_feedback_bypasses_static_scoring(self):
         kernel, selection, task, assets, strong_deck, below_ref_deck, _ = _feedback_fixture()
 
