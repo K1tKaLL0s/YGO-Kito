@@ -24,7 +24,7 @@ from .agent_monitor import RunMonitor, RunReporter
 from .agent_registry import identifier
 from .contracts import ActionSelection
 from .duel_model import (DuelActorCritic, DuelModelConfig, FEATURE_VERSION, PlayerEncoder, has_terminal_outcomes,
-                         parameter_digest, terminal_class)
+                         parameter_digest, score_outcomes, terminal_class)
 from .effect_duel import choose_effect_duel_action, public_card_facts
 from .native import NativeError, NativeNormalEngine
 from .native_assets import verify_resources
@@ -173,6 +173,9 @@ class CpuTrainer:
         curriculum=cfg.curriculum
         has_outcomes = getattr(self.model, "terminal_outcome_head", None) is not None
         scoring = {"terminal_outcomes": True} if has_outcomes else {}
+        def outcome_leaves(observations):
+            return score_outcomes(self.model, self.encoder, observations)
+        leaf_evaluator = outcome_leaves if has_outcomes else None
         mode = member(planning_mode or ("bounded" if has_outcomes else "legacy"), "duel decision path",
                       ("legacy", "direct", "bounded"))
         record_decision_path = mode != "legacy"
@@ -263,14 +266,13 @@ class CpuTrainer:
                         logits, values = scored[:2]
                         observed = timing.observed(request) if response_likelihoods is not None else ()
                         outcome = scored[2][0].softmax(0) if has_outcomes else None
-                        expected = float(outcome[2]-outcome[0]) if outcome is not None else None
                         status = "direct"
                         if mode == "legacy":
                             planned, planning = planner.evaluate(request, logits[0], response_windows=observed,
-                                                                 terminal_value=expected)
+                                                                 leaf_evaluator=leaf_evaluator)
                         elif search is not None and not force_direct:
                             proposal, status = search.search(request, logits[0], response_windows=observed,
-                                                             terminal_value=expected)
+                                                             leaf_evaluator=leaf_evaluator)
                             if engine.pending is not request:
                                 planner.observe_responses(request, observed)
                                 request = engine.next_decision()
@@ -281,7 +283,7 @@ class CpuTrainer:
                                 planner.observe_responses(request, observed)
                                 status = "stale_search"
                             elif planning is not None:
-                                status = "bounded_search"
+                                status = "bounded_search" if planning["evaluated_roots"] else "unscored_search"
                         else:
                             planner._observe(request)
                             planner.observe_responses(request, observed)
@@ -293,6 +295,7 @@ class CpuTrainer:
                             timing_row = {"status": status, "direct_top": int(logits[0].argmax()),
                                           "effective_top": int(planned.argmax()),
                                           "projection_nodes": 0 if planning is None else planning["nodes"],
+                                          "outcome_observations": 0 if planning is None else planning["outcome_observations"],
                                           "extra_engine_advances": 0}
                             if outcome is not None:
                                 timing_row["terminal_loss_draw_win"] = outcome.tolist()

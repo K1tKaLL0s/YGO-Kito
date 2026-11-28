@@ -9,7 +9,7 @@ import torch
 from tests.test_duel_planning import event, planner, window
 from ygo_kito.build_contracts import DeckParts, digest
 from ygo_kito.duel_choice import AsyncDuelSearch
-from ygo_kito.duel_model import DuelActorCritic, DuelModelConfig, PlayerEncoder, terminal_class
+from ygo_kito.duel_model import DuelActorCritic, DuelModelConfig, PlayerEncoder, score_outcomes, terminal_class
 from ygo_kito.duel_usage import construction_card_use, game_card_use, REASON_COST, REASON_MATERIAL
 from ygo_kito.hierarchical_policy import score_requests
 from ygo_kito.scenario_course import ScenarioCourse
@@ -20,11 +20,11 @@ class LiveDecisionTests(unittest.TestCase):
         current = window()
         root_logits = torch.tensor([2., 1., -3.])
         with AsyncDuelSearch(planner(), "current-model") as search:
-            proposal, status = search.search(current, root_logits, terminal_value=.1)
+            proposal, status = search.search(current, root_logits, leaf_evaluator=lambda rows: [(0.2, 0.5, 0.3)]*len(rows))
             self.assertEqual(status, "prepared")
             self.assertIsNotNone(proposal)
             _, receipt = search.apply(proposal, current, root_logits)
-            self.assertEqual(receipt["terminal_value"], .1)
+            self.assertEqual(receipt["baseline_loss_draw_win"], (0.2, 0.5, 0.3))
             cards = (replace(current.observation.cards[0], ref="shifted-entity"), *current.observation.cards[1:])
             changed_action = replace(current.actions[0], card_refs=("shifted-entity",))
             moved = replace(current, observation=replace(current.observation, cards=cards),
@@ -48,7 +48,32 @@ class LiveDecisionTests(unittest.TestCase):
         logits, value, probabilities = score_requests(model, encoder, [window()], terminal_outcomes=True)
         self.assertEqual((logits.shape, value.shape, probabilities.shape), ((1, 3), (1,), (1, 3)))
         self.assertAlmostEqual(float(probabilities.softmax(-1).sum().detach()), 1., places=6)
+        baseline, = score_outcomes(model, encoder, [window().observation])
+        torch.testing.assert_close(torch.tensor(baseline), probabilities[0].softmax(0).detach())
         self.assertEqual([terminal_class(r) for r in (-1., 0., 1.)], [0, 1, 2])
+
+    def test_leaf_outcomes_distinguish_reached_boards_and_fold_response_probabilities(self):
+        req = window()
+        observed = []
+
+        def evaluate(rows):
+            observed.extend(rows)
+            outcomes = []
+            for view in rows:
+                monsters = {c.card_id for c in view.cards if c.zone == "monster"}
+                outcomes.append((.1, .05, .85) if 3 in monsters else
+                                (.6, .1, .3) if monsters - {2} else (.3, .3, .4))
+            return outcomes
+
+        logits = torch.zeros(3)
+        projected, receipt = planner(fixed_response_probability=.25).evaluate(req, logits, leaf_evaluator=evaluate)
+        short = next(row for row in receipt["branches"] if row["action_index"] == 1)
+        self.assertEqual(int(projected.argmax()), 1)
+        self.assertGreater(receipt["outcome_observations"], 2)
+        self.assertEqual(receipt["baseline_loss_draw_win"], (.3, .3, .4))
+        self.assertAlmostEqual(short["outcome_loss_draw_win"][2], .75*.85+.25*.4)
+        self.assertTrue(any(c.card_id == 3 and c.zone == "graveyard" for view in observed for c in view.cards))
+        self.assertTrue(all(view.observer == req.observation.observer for view in observed))
 
 
 class ActualCardUseTests(unittest.TestCase):

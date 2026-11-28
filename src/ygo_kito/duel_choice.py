@@ -40,6 +40,7 @@ class AsyncDuelSearch:
         self.planner, self.policy_identity = planner, policy_identity
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="duel-search")
         self.pending = None
+        self.turn, self.turn_spent = None, 0.
 
     def __enter__(self):
         return self
@@ -49,7 +50,7 @@ class AsyncDuelSearch:
             self.pending.cancel()
         self.pool.shutdown(wait=True, cancel_futures=True)
 
-    def search(self, request, direct_logits, *, response_windows=(), terminal_value=None):
+    def search(self, request, direct_logits, *, response_windows=(), leaf_evaluator=None):
         if not isinstance(request, DecisionRequest) or request.context.seed is not None:
             raise ContractError("search requires the current seed-free legal seat window")
         self.planner._observe(request)
@@ -59,7 +60,14 @@ class AsyncDuelSearch:
         if self.pending is not None and not self.pending.done():
             self.planner.observe_responses(request, response_windows)
             return None, "previous_search_running"
-        deadline = time.perf_counter() + self.planner.budget.seconds
+        if request.observation.turn != self.turn:
+            self.turn, self.turn_spent = request.observation.turn, 0.
+        remaining_turn = self.planner.budget.turn_seconds - self.turn_spent
+        if remaining_turn <= 0:
+            self.planner.observe_responses(request, response_windows)
+            return None, "turn_budget"
+        started = time.perf_counter()
+        deadline = started + min(self.planner.budget.seconds, remaining_turn)
         binding = window_binding(request, self.planner, self.policy_identity)
         snapshot = copy(self.planner)
         snapshot.memory = deepcopy(snapshot.memory)
@@ -71,11 +79,12 @@ class AsyncDuelSearch:
 
         def calculate():
             _, receipt = snapshot.evaluate(frozen_request, frozen_logits, response_windows=response_windows,
-                                           terminal_value=terminal_value, deadline=deadline)
+                                           leaf_evaluator=leaf_evaluator, deadline=deadline)
             return SearchProposal(binding, receipt, snapshot)
 
         remaining = deadline-time.perf_counter()
         if remaining <= 0:
+            self.turn_spent += time.perf_counter()-started
             self.planner.observe_responses(request, response_windows)
             return None, "time_budget"
         self.pending = self.pool.submit(calculate)
@@ -85,6 +94,8 @@ class AsyncDuelSearch:
             self.pending.cancel()
             self.planner.observe_responses(request, response_windows)
             return None, "time_budget"
+        finally:
+            self.turn_spent += time.perf_counter()-started
 
     def apply(self, proposal, current, current_logits):
         if proposal is None or proposal.binding != window_binding(current, self.planner, self.policy_identity):

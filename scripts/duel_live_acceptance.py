@@ -62,6 +62,7 @@ def pair_checks(trainer, assets, config, cases, budget, output):
                            "response_ms": quantiles([r["end_to_end_ms"] for r in decisions]),
                            "searched_response_ms": quantiles([r["end_to_end_ms"] for r in searched]) if searched else None,
                            "projection_nodes": sum(r["projection_nodes"] for r in decisions),
+                           "outcome_observations": sum(r["outcome_observations"] for r in searched),
                            "extra_engine_advances": sum(r["extra_engine_advances"] for r in decisions),
                            "terminal_wins": sum(row[mode]["reward"] == 1. for row in rows),
                            "actual_engine_decisions": sum(row[mode]["native_decisions"] for row in rows)}
@@ -69,6 +70,8 @@ def pair_checks(trainer, assets, config, cases, budget, output):
             summaries[mode]["changed_top_rate"] = summaries[mode]["changed_top"]/len(searched)
     if not summaries["bounded"]["searched_windows"] or not summaries["bounded"]["projection_nodes"]:
         raise ContractError("bounded search was never applied to a real key window")
+    if summaries["bounded"]["outcome_observations"] <= summaries["bounded"]["searched_windows"]:
+        raise ContractError("the outcome model never scored distinct projected boards in real search")
     write(output/"paired-response-timings.json", modes)
     return {"pairs": rows, "metrics": summaries, "paired_reward_delta": mean(r["bounded"]["reward"]-r["direct"]["reward"] for r in rows)}
 
@@ -120,6 +123,7 @@ def main():
     p.add_argument("--baseline-config", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--device", required=True)
+    p.add_argument("--search-seconds", type=float, default=.075)
     args = p.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     config = read_json(args.baseline_config)
@@ -127,7 +131,7 @@ def main():
     train_seed = 821670
     trainer = CpuTrainer(CpuTrainingConfig(episode_seconds=60., native_decision_limit=2300, game_seeds=(train_seed,)),
                          sorted(assets.allowed_card_ids), device=args.device, terminal_outcomes=True)
-    budget = PlanningBudget(nodes=96, depth=4, seconds=.075)
+    budget = PlanningBudget(nodes=96, depth=4, seconds=args.search_seconds)
     pairs = [(seed, seat) for seed in (821601, 821602) for seat in (0, 1)]
     before = parameter_digest(trainer.model)
     write(args.output/"plan.json", {"paired_cases": pairs, "isolated_update_seed": train_seed,
