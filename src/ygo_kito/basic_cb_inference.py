@@ -441,7 +441,7 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
     if len(candidates) < limit:
         candidates.extend(c for c in proposals(task, deck, assets, limit=limit) if c not in candidates)
         candidates = candidates[:limit]
-    from .cb_effect_points import route_effect_points
+    from .cb_effect_points import route_comparison_key, route_effect_points, select_verified_route
     theme=scoring_theme or 'material_summon'
     points=route_effect_points(theme)
     scores=[0.]*len(candidates);ranking='bounded_public_effect_material_proposals'
@@ -462,7 +462,9 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
         exploration=native.get('exploration',native.get('route_evidence',{}).get('exploration',{}))
         if 'nodes_expanded' in exploration:return exploration['nodes_expanded']>0
         return bool(native.get('responses'))  # legacy receipts need actual decisions
-    attempts=[];routes=[];random_endpoints=[];verify=verifier or verify_goal
+    attempts=[];verified_routes=[];random_endpoints=[];verify=verifier or verify_goal
+    resource_preferred = None
+    comparison_key = None
     families={}
     for i,candidate in enumerate(candidates[len(planned):], start=len(planned)):
         route=candidate.goal['route_goal']
@@ -472,10 +474,15 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
     # Setup, including a cold torch import, is not action exploration time.
     started=time.monotonic()
     for i in order:
+        candidate = candidates[i]
+        if i >= len(planned) and verified_routes:
+            if planned and comparison_key is None:
+                break  # The registered common-fork alternatives were both considered.
+            if route_comparison_key(candidate.goal['route_goal']) != comparison_key:
+                continue
         remaining=seconds-(time.monotonic()-started)
         if budget is not None:remaining=min(remaining,budget.check('before_basic_cb_route'))
         if remaining<=0:break
-        candidate=candidates[i]
         # Allow native startup and action exploration within the original
         # inference deadline; later interleaved proposals may remain untried.
         blind = i < len(planned) and planned[i][1]
@@ -498,18 +505,28 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
                                           deadline=deadline)
             random_endpoints.append(dict(estimate, task=candidate.to_dict(), task_sha256=candidate.sha256,
                                          deck_sha256=before[1], native_mainline_verified='batches' in estimate))
-            continue
+            if not verified or not any(endpoint.get('after_continuation', {}).get('hits', 0)
+                                       for endpoint in estimate.get('endpoints', ())):
+                continue
         if verified:
             blocks=route_blocks(candidate.goal['route_goal'])
             breakdown=[{'kind':kind,'base':1.,'theme_adjustment':points[kind]-1.,
                         'points':points[kind]} for kind in blocks]
-            routes.append({'task':candidate.to_dict(),'proof':proof,
-                           'effect_blocks':blocks,'score':sum(b['points'] for b in breakdown),
-                           'score_breakdown':breakdown,'score_after_legality':True,
-                           'assumption':'conditional_own_opening_from_this_deck',
-                           'mainline':deepcopy(scope),
-                           'origin':'inferred_after_construction_gate'})
-            break # One basic route suffices for this bounded inference; no optimality claim.
+            row = {'task':candidate.to_dict(),'proof':proof,
+                   'effect_blocks':blocks,'score':sum(b['points'] for b in breakdown),
+                   'score_breakdown':breakdown,'score_after_legality':True,
+                   'assumption':'conditional_own_opening_from_this_deck',
+                   'mainline':deepcopy(scope),
+                   'origin':'inferred_after_construction_gate'}
+            if blind:
+                row['random_supply_profile'] = estimate['profile']
+                resource_preferred = row
+            elif i >= len(planned) and comparison_key is None:
+                comparison_key = route_comparison_key(candidate.goal['route_goal'])
+            verified_routes.append(row)
+    selected, selection_rule = select_verified_route(verified_routes, resource_preferred)
+    routes = [selected] if selected is not None else []
+    alternatives = [row for row in verified_routes if row is not selected]
     if before!=(task.sha256,digest(deck.to_dict())):raise ContractError('Basic CB inference cannot modify construction or its goal')
     searched = any(expanded(attempt['proof']) for attempt in attempts)
     endpoints_estimated = any(result.get('samples', 0) > 0 for result in random_endpoints)
@@ -531,6 +548,10 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
             'no_supported_proposals' if not candidates else
             'completed_without_route' if completed else 'incomplete_route_search' if searched else 'no_action_expansion'),
         'candidate_generation':ranking,'candidate_count':len(candidates),'attempts':attempts,'routes':routes,
+        'route_selection': {'rule': selection_rule,
+                            'selected_task_sha256': selected['proof']['task_sha256'] if selected is not None else None,
+                            'alternative_task_sha256s': [row['proof']['task_sha256'] for row in alternatives]},
+        'alternate_routes': alternatives,
         'random_endpoint_estimates':random_endpoints,
         'symbolic_route_templates':dict(BLOCK_ROUTES),'scoring_theme':theme,
         'initial_state_mode':'hypothetical_exact_hand_v1','opening_probability_evaluated':False,

@@ -47,7 +47,9 @@ def _verified_native_receipt(task,deck,assets,proof):
     from .contracts import DecisionRequest,Observation
     from .extra_routes import completed_special_summon,completed_fusion_summon,matches_fusion_summon_evidence
     from .normal_duel import request_digest
-    from .route_search import DRIVER,action_intent,discovery_exploration,resolved_chain_cards
+    from .route_search import (
+        DRIVER,action_intent,discovery_binding,discovery_exploration,resolved_chain_cards,route_witness,
+    )
     from .validation import fields,integer
     assets.validate(task,deck)
     subject=digest(deck.to_dict());native_task=route_task(task)
@@ -61,7 +63,7 @@ def _verified_native_receipt(task,deck,assets,proof):
                    'core_attempts','responses','core_event_kinds','trajectory_sha256','elapsed_seconds','unmet','route_evidence'})
     evidence=fields(native['route_evidence'],{'driver','opponent','conditional_only','material_preference','sum_choices',
         'final_observation','core_event_audit_not_policy_input','versions','exploration'},
-        {'private_selection_key_audit_only','fusion_summon_evidence','opening_assumption','basic_cb_scope'})
+        {'private_selection_key_audit_only','fusion_summon_evidence','objective_evidence','opening_assumption','basic_cb_scope'})
     exploration=discovery_exploration(evidence['exploration'])
     integer(exploration['branch_budget'],'CB receipt branch budget',1,64)
     integer(exploration['branches_executed'],'CB receipt branch count',1,exploration['branch_budget'])
@@ -79,8 +81,10 @@ def _verified_native_receipt(task,deck,assets,proof):
             exploration.get('required_activations',[])!=task.goal.get('required_activations',[]) or
             exploration.get('required_chain_resolutions',[])!=task.goal.get('required_chain_resolutions',[])):
         return False
-    mask={'fusion_summon':0x40,'synchro_summon':0x2000,'xyz_summon':0x800000}[native_task.goal['kind']]
-    if not assets.rows[native_task.goal['card_id']]['type']&mask:return False
+    kind = native_task.goal['kind']
+    mask={'fusion_summon':0x40,'synchro_summon':0x2000,'xyz_summon':0x800000}.get(kind)
+    if kind != 'effect_resolution' and (mask is None or not assets.rows[native_task.goal['card_id']]['type']&mask):
+        return False
     attempts=native['core_attempts']
     if not isinstance(attempts,list) or not 1<=len(attempts)<=64:return False
     for attempt in attempts:
@@ -104,8 +108,16 @@ def _verified_native_receipt(task,deck,assets,proof):
     observation=Observation.from_dict(evidence['final_observation'])
     if observation.observer!=0 or observation.turn!=1 or observation.turn_player!=0:return False
     target=native_task.goal['card_id']
-    if not completed_special_summon(events,observation,0,target):return False
-    if not any(target in i['card_ids'] and i['operation'] in ('select','special_summon') for i in intents):return False
+    if kind == 'effect_resolution':
+        binding = discovery_binding(native_task, deck, assets)
+        actual = route_witness(native_task.goal, events, observation, **binding) if binding is not None else None
+        if actual is None or actual != evidence.get('objective_evidence'):
+            return False
+        if not any(target in i['card_ids'] and i['operation'] == 'activate' for i in intents):
+            return False
+    else:
+        if not completed_special_summon(events,observation,0,target):return False
+        if not any(target in i['card_ids'] and i['operation'] in ('select','special_summon') for i in intents):return False
     activated={e['public_card'] for e in events if e['kind']==70 and e.get('player')==0 and 'public_card' in e}
     if (not set(task.goal.get('required_activations',()))<=activated or
             not set(task.goal.get('required_chain_resolutions',()))<=resolved_chain_cards(events)):return False
@@ -164,6 +176,10 @@ def verified_conditional_basic_cb(task,deck,basic_cb,*,assets=None):
         if (scope.get('version') != VERSION or scope != route.get('mainline') or not scope.get('steps')
                 or scope.get('random_result_branches_expanded') is not False or scope.get('unknown')):continue
         try:
+            if route.get('random_supply_profile') is not None:
+                from .basic_cb_endpoints import PROFILE, confirmed_supply
+                if route['random_supply_profile'] != PROFILE or confirmed_supply(proof['native_route']) is None:
+                    continue
             if (proof.get('status')==accepted_status(derived) and proof.get('task_sha256')==derived.sha256 and
                     proof.get('deck_sha256')==subject and _verified_native_receipt(derived,deck,assets,proof)):return True
         except (ContractError,ValueError,TypeError,KeyError,AttributeError,IndexError):continue

@@ -6,6 +6,7 @@ import unittest
 from ygo_kito.basic_cb_endpoints import (
     KIT, MERRLI, REINO, RULK, SCHEIREN, confirmed_supply, estimate_endpoints,
 )
+from ygo_kito.cb_effect_points import select_verified_route
 
 
 def supply_receipt():
@@ -37,6 +38,17 @@ def supply_receipt():
 
 
 class BasicCBEndpointTest(unittest.TestCase):
+    def test_higher_verified_score_changes_selection_within_the_same_objective(self):
+        def row(score, target=RULK, opening=(REINO,)):
+            return dict(score=score, task=dict(goal=dict(route_goal=dict(kind='fusion_summon',
+                card_id=target, starting_conditions=dict(player=0, turn=1, requires_opening_hand=list(opening))))))
+
+        first, better = row(2), row(3)
+        higher_but_different_goal, higher_but_extra_hand = row(5, KIT), row(9, opening=(REINO, MERRLI))
+        selection, rule = select_verified_route([first, higher_but_different_goal, higher_but_extra_hand, better])
+        self.assertIs(selection, better)
+        self.assertEqual(rule, 'verified_effect_points_same_objective')
+
     def test_same_chain_and_uniform_inventory_are_required(self):
         receipt = supply_receipt()
         self.assertEqual([r['quantity'] for r in confirmed_supply(receipt)], [3, 5])
