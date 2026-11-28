@@ -16,7 +16,7 @@ import time
 from .build_contracts import DISCOVERY_GOALS, SUMMON_ROUTE_TYPES, digest
 from .contracts import ActionSelection
 from .duel_usage import REASON_COST, REASON_MATERIAL
-from .extra_routes import completed_special_summon, completed_fusion_summon, profile_for
+from .extra_routes import completed_special_summon, completed_fusion_summon, matches_fusion_summon_evidence, profile_for
 from .native import NativeError, NativeNormalEngine
 from .normal_duel import request_digest
 from .native_protocol import public_operation
@@ -434,13 +434,21 @@ def discover_goal(task, deck, assets, *, seconds=10., attempts=16, decision_budg
                             "last_completed_branch_resources": last_resources}}
 
 
+def discovery_exploration(value):
+    """Fields shared by discovery, exact replay and the duel receipt reader."""
+    return fields(value, {'branches_executed', 'branch_budget', 'discovered_intents',
+                          'prewritten_route_supplied', 'failed_branches'},
+                  {'required_activations', 'required_chain_resolutions', 'intent_schema_version',
+                   'nodes_expanded', 'native_submissions', 'retained'})
+
+
 def replay_discovered_goal(task, deck, assets, proof,*,required_activations=(),required_chain_resolutions=()):
     assets.validate(task, deck)
     fields(proof, {"status", "card_list_legal", "task_sha256", "deck_sha256", "starting_condition", "random_dependency",
                    "core_attempts", "responses", "core_event_kinds", "trajectory_sha256", "elapsed_seconds", "unmet", "route_evidence"})
     evidence = fields(proof["route_evidence"], {"driver", "opponent", "conditional_only", "material_preference", "sum_choices",
         "final_observation", "core_event_audit_not_policy_input", "versions", "exploration"}, {"private_selection_key_audit_only","fusion_summon_evidence","opening_assumption","basic_cb_scope","objective_evidence"})
-    exploration = fields(evidence["exploration"], {"branches_executed", "branch_budget", "discovered_intents", "prewritten_route_supplied", "failed_branches"},{'required_activations','required_chain_resolutions','intent_schema_version','nodes_expanded'})
+    exploration = discovery_exploration(evidence["exploration"])
     intent_schema=exploration.get('intent_schema_version',1)
     integer(intent_schema,'discovered intent schema',1,2)
     integer(exploration["branch_budget"], "replay branch budget", 1, 64)
@@ -521,7 +529,7 @@ def replay_discovered_goal(task, deck, assets, proof,*,required_activations=(),r
         activated={e['public_card'] for e in engine.events if e['kind']==70 and e.get('player')==0 and 'public_card' in e}
         completed = route_witness(task.goal, engine.events, engine._observation(0), fusion_effects=fusion_effects, **binding)
         if task.goal['kind']=='fusion_summon':
-            if completed is None or completed != evidence.get('fusion_summon_evidence'):
+            if not matches_fusion_summon_evidence(completed, evidence.get('fusion_summon_evidence')):
                 raise ContractError('fusion replay lacks its resolved-effect/material-return/summon binding')
         elif task.goal['kind'] in ('link_summon','ritual_summon','effect_resolution') and completed != evidence.get('objective_evidence'):
             raise ContractError('replayed objective evidence differs')

@@ -45,9 +45,9 @@ def _verified_native_receipt(task,deck,assets,proof):
     """
     from .build_semantics import route_task,validate_counts
     from .contracts import DecisionRequest,Observation
-    from .extra_routes import completed_special_summon,completed_fusion_summon
+    from .extra_routes import completed_special_summon,completed_fusion_summon,matches_fusion_summon_evidence
     from .normal_duel import request_digest
-    from .route_search import DRIVER,action_intent,resolved_chain_cards
+    from .route_search import DRIVER,action_intent,discovery_exploration,resolved_chain_cards
     from .validation import fields,integer
     assets.validate(task,deck)
     subject=digest(deck.to_dict());native_task=route_task(task)
@@ -62,8 +62,7 @@ def _verified_native_receipt(task,deck,assets,proof):
     evidence=fields(native['route_evidence'],{'driver','opponent','conditional_only','material_preference','sum_choices',
         'final_observation','core_event_audit_not_policy_input','versions','exploration'},
         {'private_selection_key_audit_only','fusion_summon_evidence','opening_assumption','basic_cb_scope'})
-    exploration=fields(evidence['exploration'],{'branches_executed','branch_budget','discovered_intents','prewritten_route_supplied','failed_branches'},
-        {'required_activations','required_chain_resolutions','intent_schema_version','nodes_expanded'})
+    exploration=discovery_exploration(evidence['exploration'])
     integer(exploration['branch_budget'],'CB receipt branch budget',1,64)
     integer(exploration['branches_executed'],'CB receipt branch count',1,exploration['branch_budget'])
     integer(exploration.get('nodes_expanded'),'CB receipt expanded nodes',1)
@@ -127,7 +126,7 @@ def _verified_native_receipt(task,deck,assets,proof):
         from .fusion_witness import validate_fusion_witness
         witness=native_task.goal['fusion_witness'];validate_fusion_witness(witness,task.pool,assets)
         actual=completed_fusion_summon(events,observation,0,target,witness)
-        if actual is None or actual!=evidence.get('fusion_summon_evidence'):return False
+        if not matches_fusion_summon_evidence(actual, evidence.get('fusion_summon_evidence')):return False
     elif native_task.goal['kind']=='synchro_summon':
         if not choices:return False  # Actual offered sum/material choices must be retained.
     elif native_task.goal['kind']=='xyz_summon':

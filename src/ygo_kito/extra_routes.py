@@ -94,6 +94,7 @@ def completed_fusion_summon(events, observation, player, code, fusion_effects):
     window=max([chained]+[i for i in range(chained+1,start) if events[i]['kind'] in (72,73)])
     materials=[{'event_index':i,**e} for i,e in enumerate(events[window+1:start],window+1)
                if e['kind']==50 and e.get('player')==player and e.get('reason',0)&0x40008==0x40008 and
+               (e.get('from_zone'), e.get('to_zone')) != (1, 1) and
                e.get('from_zone') in (1,2,4,8,16,32,64) and e.get('to_zone') in witness['allowed_destination_zones']]
     if len(materials)<witness['minimum_materials'] or any(not any(e['from_zone']==z for e in materials) for z in witness['required_source_zones']):
         return None
@@ -102,6 +103,15 @@ def completed_fusion_summon(events, observation, player, code, fusion_effects):
             'target_card':code,'summon_start_event_index':start,'summon_complete_event_index':complete,
             'materials':materials,'material_identity_in_hidden_deck_read':False,
             'conditional_only':True,'whole_graph_execution_verified':False}
+
+
+def matches_fusion_summon_evidence(actual, recorded):
+    if (actual is None or not isinstance(recorded, dict) or not isinstance(recorded.get('materials'), list)
+            or any(not isinstance(move, dict) for move in recorded['materials'])):
+        return False
+    # Older receipts included internal deck-order moves in the material list.
+    transfers = [move for move in recorded['materials'] if (move.get('from_zone'), move.get('to_zone')) != (1, 1)]
+    return actual == dict(recorded, materials=transfers)
 
 
 def profile_for(deck, *, opponent=None):

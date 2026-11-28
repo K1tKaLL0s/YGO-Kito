@@ -4,7 +4,8 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
-from ygo_kito.basic_cb_scope import LinearMainline, random_outputs, VERSION
+from ygo_kito.basic_cb_scope import LinearMainline, OPTIONAL_TRIGGER_PROMPT, random_outputs, VERSION
+from ygo_kito.contracts import ActionDetails, CardView, PublicEvent, PublicEventDetails, PublicLocation, SelectionChoice
 from ygo_kito.effect_mechanisms import analyze_card, SEMANTIC_VERSION
 from ygo_kito.effect_records import effect_records
 
@@ -31,6 +32,61 @@ def record(reason='effect'):
 class BasicCBScopeTests(unittest.TestCase):
     def guard(self,reason='effect'):
         return LinearMainline(NS(effect_records=lambda c:[record(reason)]),(1,2),())
+
+    def test_optional_trigger_uses_completed_public_summon_and_checks_the_chain_link(self):
+        code = 1002
+        on_summon = dict(record(), trigger={'event': 'normal_or_special_summon', 'zone': 'field'})
+        on_send = dict(record(), effect_index=2, trigger={'event': 'sent_to_grave', 'zone': 'grave'})
+        guard = LinearMainline(NS(effect_records=lambda _code: [on_summon, on_send]), (code,), ())
+        monster = CardView('p0.monster.0', 0, 0, 'monster', 'public', code)
+        req = request((monster,))
+        req.prompt.message = 12
+        yes = NS(kind='yes', card_refs=(monster.ref,), details=ActionDetails(description=OPTIONAL_TRIGGER_PROMPT))
+        summon = PublicEvent('summon', 'summon', (code,),
+                             PublicEventDetails(60, player=0, locations=(PublicLocation(0, 'monster', 0),)))
+        complete = PublicEvent('complete', 'summon', details=PublicEventDetails(61))
+        movement = dict(kind=50, player=0, from_zone=2, to_zone=4, public_card=code)
+        guard.observe(req.observation, [movement])
+        req.observation.public_history = (summon,)
+        self.assertFalse(guard.allows(req, yes))
+        req.observation.public_history += (complete,)
+        self.assertTrue(guard.allows(req, yes))
+        # Two effects that could be offered at this same window are ambiguous.
+        on_send['trigger'] = {'event': 'normal_summon', 'zone': 'field'}
+        self.assertFalse(guard.allows(req, yes))
+        on_send['trigger'] = {'event': 'sent_to_grave', 'zone': 'grave'}
+        req.prompt.message = 11
+        guard.select(req, NS(kind='pass', card_refs=(), details=None))
+        req.prompt.message = 12
+        self.assertFalse(guard.allows(req, yes))
+        req.observation.public_history += (summon, complete)
+        guard.select(req, yes)
+        self.assertFalse(guard.supports_goal({'kind': 'effect_resolution'}))
+        guard.observe(req.observation, [movement, dict(kind=70, player=0, link=1, public_card=code,
+                                                       description=code * 16 + 1)])
+        self.assertIn('trigger_confirmation_effect_mismatch', guard.receipt()['unknown'])
+
+    def test_modern_directed_deck_choice_only_provides_provenance_for_selected_copy(self):
+        effect = dict(record(), operations=[dict(kind='send_grave', from_zones=['deck'], to_zone='grave',
+                                                  owner='self', reason='effect', random=False, quantity=1)])
+        guard = LinearMainline(NS(effect_records=lambda _code: [effect]), (1,), ())
+        req = request((card(1),))
+        directed = SelectionChoice('directed', 0, 'deck', 'observer', 7)
+        opponents = SelectionChoice('opponent', 1, 'deck', 'observer', 7)
+        req.selection_choices = (directed, opponents)
+        choose = NS(kind='select', card_refs=('directed',), details=None)
+        self.assertFalse(guard.allows(req, choose))
+        guard.select(req, action(1))
+        chained = [dict(kind=70, player=0, public_card=1, link=1), dict(kind=72, link=1)]
+        guard.observe(req.observation, chained)
+        self.assertTrue(guard.allows(req, choose))
+        self.assertFalse(guard.allows(req, NS(kind='select', card_refs=('opponent',), details=None)))
+        guard.select(req, choose)
+        req = request((card(1), card(7,'graveyard'), card(8,'graveyard')))
+        guard.observe(req.observation, chained + [dict(kind=50, player=0, from_zone=1, to_zone=16, public_card=c)
+                                                  for c in (7,8)] + [dict(kind=73, link=1)])
+        self.assertTrue(guard.allows(req, action(7, 'select', 'graveyard')))
+        self.assertFalse(guard.allows(req, action(8, 'select', 'graveyard')))
 
     def test_fixed_mill_allowed_and_hit_cannot_supply_trigger_or_material(self):
         guard=self.guard();req=request((card(1),card(2)))
@@ -207,6 +263,31 @@ class SymbolicObjectiveTests(unittest.TestCase):
         assets.rows[5]['desc'] = '这张卡不能作为连接素材。'
         self.assertFalse(any(v.goal['route_goal']['kind']=='link_summon' for v in proposals(task,deck,assets)))
 
+    def test_pair_checks_order_and_does_not_spend_the_other_material(self):
+        from ygo_kito.basic_cb_inference import proposals, two_material_opening
+        from ygo_kito.construction_inventory import InventoryDependencies
+        from ygo_kito.effect_mechanisms import MechanismCatalog
+
+        task, deck, assets = self.fixture()
+        assets.rows[101].update(level=2, desc='连接怪兽以外的怪兽2只')
+        for code in (3, 5):
+            assets.rows[code].update(type=33, level=4, desc='')
+        inventory = InventoryDependencies(MechanismCatalog(assets))
+        self.assertFalse(two_material_opening((3,5), 101, 'link', inventory))
+        self.assertFalse(any(p.goal['route_goal']['kind'] == 'link_summon' for p in proposals(task, deck, assets)))
+
+        assets.rows[5]['desc'] = ('①：自己主要阶段才能发动。这张卡从手卡特殊召唤，'
+                                  '从自己手卡选1只怪兽送去墓地。那之后，从自己卡组上面把3张卡送去墓地。')
+        self.assertFalse(two_material_opening((3,5), 101, 'link', inventory))
+
+        assets.rows[5]['desc'] = '①：自己场上没有效果怪兽存在的场合才能发动。这张卡从手卡特殊召唤。'
+        self.assertTrue(two_material_opening((3,5), 101, 'link', inventory))
+        self.assertTrue(any(p.goal['route_goal']['kind'] == 'link_summon' for p in proposals(task, deck, assets)))
+
+        assets.rows[5]['desc'] = ''
+        assets.rows[3]['desc'] = '①：这张卡召唤成功的场合才能发动。从手卡把1只4星以下的怪兽特殊召唤。'
+        self.assertTrue(two_material_opening((3,5), 101, 'link', inventory))
+
     def test_effect_quantity_binds_the_exact_solved_link_without_draw_identity(self):
         from ygo_kito.route_search import effect_goal_witness
         goal = dict(kind='effect_resolution', card_id=4,
@@ -230,6 +311,25 @@ class SymbolicObjectiveTests(unittest.TestCase):
         self.assertTrue(guard.supports_goal(goal))
         guard.unknown.append('random_identity_required')
         self.assertFalse(guard.supports_goal(goal))
+
+    def test_fusion_material_evidence_counts_transfers_and_ignores_deck_order_moves(self):
+        from ygo_kito.extra_routes import completed_fusion_summon, matches_fusion_summon_evidence
+
+        target = 5
+        observation = NS(cards=(NS(card_id=target, zone='monster', controller=0, visibility='public'),))
+        witness = dict(effect_assessments=[{'card_id': 1}], allowed_destination_zones=[1],
+                       required_source_zones=[16], minimum_materials=2)
+        movement = dict(kind=50, to_zone=1, player=0, reason=0x40008)
+        prefix = [dict(kind=70, player=0, public_card=1, link=1), dict(kind=72, link=1),
+                  dict(movement, from_zone=16, public_card=1)]
+        suffix = [dict(movement, from_zone=1), dict(kind=62, player=0, public_summoning_card=target),
+                  dict(kind=63), dict(kind=73, link=1)]
+        self.assertIsNone(completed_fusion_summon(prefix + suffix, observation, 0, target, witness))
+        result = completed_fusion_summon(prefix + [dict(movement, from_zone=4, public_card=2)] + suffix,
+                                         observation, 0, target, witness)
+        self.assertEqual([move['from_zone'] for move in result['materials']], [16, 4])
+        legacy = dict(result, materials=[*result['materials'], dict(movement, from_zone=1, event_index=4)])
+        self.assertTrue(matches_fusion_summon_evidence(result, legacy))
 
     def test_summon_method_and_plan_goal_survive_public_binding(self):
         from ygo_kito.route_search import route_witness

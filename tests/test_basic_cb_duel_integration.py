@@ -29,6 +29,7 @@ class BasicCbDuelIntegrationTests(unittest.TestCase):
         assets.rows={c:{'id':c,'alias':0,'ot':1,'type':0x2001 if c in (42,43) else 0x1011 if c==1 else 17,
             'level':8 if c in (42,43) else 4,'setcode':0,'race':1,'attribute':1,
             'atk':1000,'def':1000,'name':'synthetic-'+str(c),'desc':''} for c in task.pool}
+        assets.rows[1]['desc'] = '①：自己主要阶段才能发动。这张卡从手卡特殊召唤。'
         calls=[]
         def synthetic_verifier(derived,current,current_assets,**kwargs):
             target=derived.goal['route_goal']['card_id'];calls.append(derived.sha256)

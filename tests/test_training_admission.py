@@ -86,6 +86,9 @@ class TrainingAdmissionTests(unittest.TestCase):
         task,deck,assets,cb=receipt_fixture()
         with patch('ygo_kito.extra_routes.engine_for_goal') as native:
             self.assertTrue(verified_conditional_basic_cb(task,deck,cb,assets=assets))
+            exploration = cb['routes'][0]['proof']['native_route']['route_evidence']['exploration']
+            exploration.update(native_submissions=1, retained={'monsters': 1, 'hand': 0})
+            self.assertTrue(verified_conditional_basic_cb(task,deck,cb,assets=assets))
             for field in ('intents','materials','target','trajectory','opening','resource','attempts'):
                 broken=deepcopy(cb);proof=broken['routes'][0]['proof']['native_route'];evidence=proof['route_evidence']
                 if field=='intents':evidence['exploration']['discovered_intents']=[]

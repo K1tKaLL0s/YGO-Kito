@@ -184,6 +184,94 @@ def static_route_support(route, deck, catalog, *, required_effects=()):
     return None
 
 
+def _opening_field_conditions(record, field, inventory):
+    """Resolve the public field predicates of a summon against this opening."""
+    from .construction_inventory import matches, query_supported
+
+    for requirement in record.get('activation_requirements', ()):
+        query = inventory.resolve_query(requirement['query'])
+        if (requirement['owner'] != 'self' or requirement['origin'] != 'field'
+                or not query_supported(query)
+                or sum(matches(row, query) for row in field) < requirement['minimum']):
+            return False
+    for condition in record.get('activation_state_conditions', ()):
+        query = inventory.resolve_query(condition['query'])
+        if (condition['kind'] != 'absence' or condition['owner'] != 'self' or condition['zone'] != 'field'
+                or not query_supported(query)
+                or sum(matches(row, query) for row in field) > condition['maximum']):
+            return False
+    return True
+
+
+def _summons_opening_material(records, material, field, inventory, *, source, events):
+    from .construction_inventory import matches
+
+    for record in records:
+        procedure = record.get('summon_procedure', {})
+        if (source == 'hand' and procedure.get('from_zone') == 'hand' and procedure.get('to_zone') == 'field'
+                and procedure.get('quantity') == 1 and not record.get('unknown')):
+            condition = procedure['condition']
+            counts = {'self': len(field), 'opponent': 0}
+            if condition['kind'] == 'monster_count':
+                left, right = counts[condition['left']], counts[condition['right']]
+                if (condition['comparison'] == 'greater' and left > right
+                        or condition['comparison'] == 'less' and left < right):
+                    return True
+
+        trigger = record['trigger']
+        if (record['conditions']['status'] != 'recognized' or record.get('unknown')
+                or trigger.get('zone') != source or trigger.get('event') not in events
+                or record['costs'] or record['targets'] or record['restrictions']
+                or not _opening_field_conditions(record, field, inventory)):
+            continue
+        # The direct template needs one new hand body without spending either
+        # material. A fixed deck mill can happen independently of that body.
+        placements = [op for op in record['operations'] if op['kind'] == 'special_summon']
+        if len(placements) != 1 or any(op['kind'] != 'special_summon' and not (
+                op['kind'] == 'mill' and op.get('random') is True and op.get('from_zones') == ['deck']
+                and type(op.get('quantity')) is int and op['quantity'] > 0) for op in record['operations']):
+            continue
+        placement = placements[0]
+        requirement = inventory.item_requirement(placement, 'operations')
+        if (requirement and placement.get('from_zones') == ['hand'] and placement.get('to_zone') == 'field'
+                and placement.get('owner') == 'self' and placement.get('quantity') == 1
+                and placement.get('random') is not True and not placement.get('depends_on')
+                and matches(inventory.rows[material], requirement['query'])):
+            return True
+    return False
+
+
+def two_material_opening(cards, target, kind, inventory):
+    """Bind two exact opening monsters to a direct field route, before proposing it."""
+    catalog = inventory.catalog
+    own_phase = ('own_main_phase', 'conditional_activation')
+
+    def eligible(code, method):
+        return inventory.candidate_status(code, dict(category='material', origin='field', summon_type=kind,
+            summon_history={'kind': method, 'this_turn': True}), target=target)[0] is True
+
+    def normal(code):
+        return catalog._normal_hand_opening(code) and eligible(code, 'normal_summon')
+
+    def special(code, field=(), previous=None):
+        if not eligible(code, 'special_summon') or inventory.candidate_status(code, dict(category='operations',
+                operation={'kind': 'special_summon', 'from_zones': ['hand']}))[0] is not True:
+            return False
+        if _summons_opening_material(catalog.effect_records(code), code, field, inventory,
+                                     source='hand', events=own_phase):
+            return True
+        return bool(field) and _summons_opening_material(catalog.effect_records(field[0]['id']), code, field,
+            inventory, source='field', events=(*own_phase, previous, 'normal_or_special_summon'))
+
+    for first, second in (cards, cards[::-1]):
+        field = (inventory.rows[first],)
+        if normal(first) and special(second, field, 'normal_summon'):
+            return True
+        if special(first) and (normal(second) or first != second and special(second, field, 'special_summon')):
+            return True
+    return False
+
+
 def proposals(task,deck,assets,limit=8):
     integer(limit,'basic CB proposal limit',1,8)
     rows=assets.rows;counts=Counter(deck.main);result=[]
@@ -211,7 +299,7 @@ def proposals(task,deck,assets,limit=8):
         add(deepcopy(task.goal['route_goal']))
         return result
     groups={}
-    from .construction_inventory import InventoryDependencies, matches, printed_link_material
+    from .construction_inventory import InventoryDependencies, matches, printed_extra_material_slots, printed_link_material
     inventory = InventoryDependencies(catalog)
     zones={'deck':1,'deck_bottom':1,'hand':2,'field':4,'grave':16,'graveyard':16,'banished':32}
     mains=list(counts)
@@ -267,20 +355,25 @@ def proposals(task,deck,assets,limit=8):
             if sum(counts[c] for c in materials) < count:
                 continue
             for cards in combinations_with_replacement(materials, count):
-                if not Counter(cards) - counts:
+                if not Counter(cards) - counts and (count != 2 or two_material_opening(cards, target, 'link', inventory)):
                     bucket.append((dict(kind=kind, card_id=target, starting_conditions=_starting(cards)), None))
                     if len(bucket) == limit:
                         break
         else:
+            xyz = kind == 'xyz_summon'
+            slots = printed_extra_material_slots(row) if xyz else []
+            if slots and slots[0]['count'] != 2:
+                continue
             for a in mains:
                 for b in mains:
                     if not rows[a]['type']&1 or not rows[b]['type']&1:continue
                     if a==b and counts[a]<2:continue
-                    if row['type']&0x800000:
+                    if xyz:
                         suitable=(rows[a]['level']&255)==(rows[b]['level']&255)==(row['level']&255)
+                        suitable = suitable and (not slots or all(matches(rows[c], slots[0]['selector_query']) for c in (a,b)))
                     else:
                         suitable=bool(rows[a]['type']&0x1000) and not rows[b]['type']&0x1000 and (rows[a]['level']&255)+(rows[b]['level']&255)==(row['level']&255)
-                    if suitable:
+                    if suitable and two_material_opening((a,b), target, 'xyz' if xyz else 'synchro', inventory):
                         if len(bucket)<limit:bucket.append(({'kind':kind,'card_id':target,
                              'starting_conditions':{'player':0,'turn':1,'requires_opening_hand':[a,b]}},None))
                         break
