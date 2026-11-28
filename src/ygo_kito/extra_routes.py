@@ -12,6 +12,7 @@ import time
 
 from .build_contracts import digest
 from .contracts import ActionSelection
+from .fusion_witness import FUSION_ZONES, is_fusion_material_transfer
 from .native import NativeNormalEngine
 from .normal_duel import request_digest
 from .validation import ContractError, canonical_json, integer, member
@@ -70,7 +71,6 @@ def completed_fusion_summon(events, observation, player, code, fusion_effects):
 
     MSG62/63 alone proves only Special Summon. Material moves are public zone/
     reason facts; this function never reads identities returned to a hidden deck.
-    Core constants: REASON_MATERIAL=0x8, REASON_FUSION=0x40000.
     """
     if not completed_special_summon(events, observation, player, code):
         return None
@@ -93,9 +93,9 @@ def completed_fusion_summon(events, observation, player, code, fusion_effects):
     # The next solved link owns this resolution window. Exclude earlier links.
     window=max([chained]+[i for i in range(chained+1,start) if events[i]['kind'] in (72,73)])
     materials=[{'event_index':i,**e} for i,e in enumerate(events[window+1:start],window+1)
-               if e['kind']==50 and e.get('player')==player and e.get('reason',0)&0x40008==0x40008 and
-               (e.get('from_zone'), e.get('to_zone')) != (1, 1) and
-               e.get('from_zone') in (1,2,4,8,16,32,64) and e.get('to_zone') in witness['allowed_destination_zones']]
+               if e['kind']==50 and e.get('player')==player
+               and is_fusion_material_transfer(e.get('reason',0), e.get('from_zone'), e.get('to_zone'))
+               and e.get('to_zone') in witness['allowed_destination_zones']]
     if len(materials)<witness['minimum_materials'] or any(not any(e['from_zone']==z for e in materials) for z in witness['required_source_zones']):
         return None
     return {'kind':'resolved-fusion-effect-and-materials-v1','witness_sha256':digest(witness),'fusion_effect_card':events[chained]['public_card'],
@@ -110,7 +110,9 @@ def matches_fusion_summon_evidence(actual, recorded):
             or any(not isinstance(move, dict) for move in recorded['materials'])):
         return False
     # Older receipts included internal deck-order moves in the material list.
-    transfers = [move for move in recorded['materials'] if (move.get('from_zone'), move.get('to_zone')) != (1, 1)]
+    decks = (FUSION_ZONES['deck'], FUSION_ZONES['extra'])
+    transfers = [move for move in recorded['materials']
+                 if not (move.get('from_zone') == move.get('to_zone') and move.get('to_zone') in decks)]
     return actual == dict(recorded, materials=transfers)
 
 

@@ -331,6 +331,15 @@ class SymbolicObjectiveTests(unittest.TestCase):
         legacy = dict(result, materials=[*result['materials'], dict(movement, from_zone=1, event_index=4)])
         self.assertTrue(matches_fusion_summon_evidence(result, legacy))
 
+        mixed = dict(witness, allowed_destination_zones=[1, 64])
+        extra_order = dict(movement, from_zone=64, to_zone=64)
+        same_zone_only = prefix + [extra_order] + suffix
+        self.assertIsNone(completed_fusion_summon(same_zone_only, observation, 0, target, mixed))
+        mixed_events = prefix + [dict(movement, from_zone=4, to_zone=64, public_card=2), extra_order] + suffix
+        self.assertIsNone(completed_fusion_summon(mixed_events, observation, 0, target, witness))
+        result = completed_fusion_summon(mixed_events, observation, 0, target, mixed)
+        self.assertEqual([(m['from_zone'], m['to_zone']) for m in result['materials']], [(16, 1), (4, 64)])
+
     def test_summon_method_and_plan_goal_survive_public_binding(self):
         from ygo_kito.route_search import route_witness
         from ygo_kito.duel_planning import plans_from_construction

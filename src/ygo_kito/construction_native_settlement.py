@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 
 from .build_contracts import digest
+from .fusion_witness import is_fusion_material_transfer
 
 
 _ZONES = {1: "deck", 2: "hand", 4: "field", 8: "field", 16: "grave", 32: "banished", 64: "extra",
@@ -63,7 +64,8 @@ def observed_goal_receipt(route, goal, evidence):
             fusion = route.get("fusion_witness")
             if fusion:
                 materials = [move for move in case["movements"]
-                             if move["owner"] == start["player"] and move["reason"] & 0x40008 == 0x40008
+                             if move["owner"] == start["player"]
+                             and is_fusion_material_transfer(move["reason"], move["origin"][1], move["destination"][1])
                              and move["destination"][1] in fusion["allowed_destination_zones"]]
                 if (case["card"] not in {row["card_id"] for row in fusion["effect_assessments"]}
                         or len({move["entity"] for move in materials}) < fusion["minimum_materials"]

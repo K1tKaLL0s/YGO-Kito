@@ -511,6 +511,8 @@ class MechanismCatalog:
         A proposal is conditional and still needs the existing basic core check.
         Unsupported materials/conditions do not become guessed openings.
         """
+        from .fusion_witness import material_destinations
+
         goals=[];allowed=frozenset(pool)
         enablers=[(c,e) for c in pool for e in self.card(c).grave_fusion if e.route_ready]
         starters=[(c,e) for c in pool if self._normal_hand_opening(c) for e in self.card(c).effects
@@ -534,14 +536,15 @@ class MechanismCatalog:
                     if not any(eligible(o) for o in sends):continue
                     if not fit_materials([self.assets.rows[starter],self.assets.rows[enabler]],target_profile.materials):continue
                     move=next(o for o in effect.observed_operations if o["kind"]=="return_fusion_materials")
-                    if not move.get("requires_this_grave_card"):continue
+                    destinations = material_destinations(move)
+                    if not move.get("requires_this_grave_card") or not destinations:continue
                     quote=effect.text
                     goals.append({"kind":"fusion_summon","card_id":target,
                         "starting_conditions":{"player":0,"turn":1,"requires_opening_hand":[starter]},
                         "fusion_witness":{"effect_assessments":[{"card_id":enabler,"tag":{"dimension":"effect_type","value":"fusion_summon"},
                             "status":"satisfied","cards_sha256":self.cards_sha256,"effect_text_sha256":self.card(enabler).text_sha256,
                             "quote":quote[:512],"source":SEMANTIC_VERSION,"note":"Recognized effect clause; proposed route requires actual core validation."}],
-                            "minimum_materials":2,"allowed_destination_zones":[1],"required_source_zones":[16]}})
+                            "minimum_materials":2,"allowed_destination_zones":destinations,"required_source_zones":[16]}})
                     if len(goals)>=limit:return goals
         return goals
 

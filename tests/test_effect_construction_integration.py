@@ -24,6 +24,19 @@ def legal_base(task,assets):
 
 
 class EffectConstructionIntegrationTests(unittest.TestCase):
+    def test_both_fusion_producers_bind_returns_to_main_and_extra(self):
+        from ygo_kito.basic_cb_inference import proposals
+
+        task, assets, _, kernel = assets_fixture()
+        routes = kernel.mechanisms.fusion_goals(task.pool, [114])
+        self.assertTrue(routes)
+        deck = legal_base(task, assets)
+        cb_routes = [candidate.goal['route_goal'] for candidate in proposals(task, deck, assets)
+                     if candidate.goal['route_goal']['kind'] == 'fusion_summon']
+        self.assertTrue(cb_routes)
+        for route in (*routes, *cb_routes):
+            self.assertEqual(route['fusion_witness']['allowed_destination_zones'], [1, 64])
+
     def test_shrunken_pool_cannot_export_an_outside_fusion_target_or_break_portfolio(self):
         task,assets,_,kernel=assets_fixture();catalog=kernel.mechanisms
         core=[100,101,114]

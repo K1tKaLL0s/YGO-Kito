@@ -21,13 +21,34 @@ from ygo_kito.construction_native import (
 )
 from ygo_kito.construction_native_evidence import chain_links, stock_prefix
 from ygo_kito.construction_native_settlement import (
-    install_execution_contracts, operation_groups, settled_executions,
+    install_execution_contracts, observed_goal_receipt, operation_groups, settled_executions,
 )
 from ygo_kito.effect_lua import LuaEffectSource
 from ygo_kito.native_rule_trace import align_rule_trace
 
 
 class ConstructionNativeTests(unittest.TestCase):
+    def test_observed_fusion_goal_counts_cross_zone_moves_to_both_decks(self):
+        witness = dict(effect_assessments=[{'card_id': 1}], minimum_materials=2,
+                       required_source_zones=[16], allowed_destination_zones=[1, 64])
+        route = dict(kind='fusion_summon', card_id=3, fusion_witness=witness,
+                     starting_conditions=dict(player=0, requires_opening_hand=[2]))
+        movement = dict(owner=0, reason=0x40008)
+        case = dict(status='observed', solved=10, card=1,
+                    operations=[dict(kind='fusion_summon', card=3, owner='self')],
+                    movements=[dict(movement, entity=1, origin=(0, 16), destination=(0, 1)),
+                               dict(movement, entity=2, origin=(0, 4), destination=(0, 64)),
+                               dict(movement, entity=4, origin=(0, 1), destination=(0, 1)),
+                               dict(movement, entity=5, origin=(0, 64), destination=(0, 64))])
+        evidence = dict(receipts=[dict(query=dict(seat=0, opening=[2]), first_turn_end=11,
+                                       native_executions=[case], receipt='proof')])
+        self.assertEqual(observed_goal_receipt(route, {}, evidence), 'proof')
+        witness['allowed_destination_zones'] = [1]
+        self.assertIsNone(observed_goal_receipt(route, {}, evidence))
+        witness['allowed_destination_zones'] = [1, 64]
+        del case['movements'][1]
+        self.assertIsNone(observed_goal_receipt(route, {}, evidence))
+
     def test_native_settlement_checks_source_copy_and_links_without_printed_record(self):
         source = dict(file="procedure.lua", lines=[81, 110], sha256="a" * 64)
         declaration = dict(type=0x10, event=1002, description=0, category=1,

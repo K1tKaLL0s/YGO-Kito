@@ -17,6 +17,7 @@ from .build_contracts import DISCOVERY_GOALS, SUMMON_ROUTE_TYPES, digest
 from .contracts import ActionSelection
 from .duel_usage import REASON_COST, REASON_MATERIAL
 from .extra_routes import completed_special_summon, completed_fusion_summon, matches_fusion_summon_evidence, profile_for
+from .fusion_witness import is_fusion_material_transfer
 from .native import NativeError, NativeNormalEngine
 from .normal_duel import request_digest
 from .native_protocol import public_operation
@@ -406,7 +407,8 @@ def discover_goal(task, deck, assets, *, seconds=10., attempts=16, decision_budg
                         'goal_special_summon_completed':task.goal['kind'] != 'effect_resolution' and completed_special_summon(
                             engine.events, engine._observation(0), 0, task.goal['card_id']),
                         'fusion_material_moves':[{k:e[k] for k in ('kind','from_zone','to_zone','reason','player') if k in e}
-                            for e in engine.events if e['kind']==50 and e.get('reason',0)&0x40008==0x40008],
+                            for e in engine.events if e['kind']==50
+                            and is_fusion_material_transfer(e.get('reason',0), e.get('from_zone'), e.get('to_zone'))],
                         'last_own_legal_intents':intents[-20:],
                         'chain_and_summon_events':[e for e in engine.events if e['kind'] in (62,63,70,72,73,74,75,76)][-32:]})
                     branch_diagnostics=branch_diagnostics[-4:]

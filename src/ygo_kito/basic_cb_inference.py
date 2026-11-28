@@ -13,6 +13,7 @@ from .build_contracts import BuildTask, EXTRA_ROUTE_GOALS, SUMMON_ROUTE_TYPES, d
 from .construction_binding import CardTagAssessment
 from .construction_logic import LogicTag
 from .effect_mechanisms import MechanismCatalog, SEMANTIC_VERSION
+from .fusion_witness import FUSION_ZONES, material_destinations
 from .validation import ContractError, integer
 
 EXTRA=0x40|0x2000|0x800000|0x4000000
@@ -301,7 +302,6 @@ def proposals(task,deck,assets,limit=8):
     groups={}
     from .construction_inventory import InventoryDependencies, matches, printed_extra_material_slots, printed_link_material
     inventory = InventoryDependencies(catalog)
-    zones={'deck':1,'deck_bottom':1,'hand':2,'field':4,'grave':16,'graveyard':16,'banished':32}
     mains=list(counts)
     pairs=[(a,b) for a,b in combinations_with_replacement(mains,2)
            if rows[a]['type']&1 and rows[b]['type']&1 and (a!=b or counts[a]>1)]
@@ -319,14 +319,14 @@ def proposals(task,deck,assets,limit=8):
                     # Only parsed material instructions establish sources and
                     # destinations; an unknown Fusion clause supplies neither.
                     for op in fusion_material_moves(effect,rows[code]['type']):
-                        sources=op.get('from_zones',());destination=zones.get(op.get('to_zone'))
+                        sources=op.get('from_zones',());destinations=material_destinations(op)
                         # An explicit self-in-grave material clause establishes
                         # the required source. Hand/field are optional other
                         # materials, not separate mandatory prerequisites.
                         if (effect.trigger.get('event')=='sent_to_grave' and
                                 re.search(r'(?:包含|包括)墓地的这张卡',effect.text)):
                             sources=tuple(z for z in sources if z in ('grave','graveyard'))
-                        if not sources or any(z not in zones for z in sources) or destination is None:continue
+                        if not sources or any(z not in FUSION_ZONES for z in sources) or not destinations:continue
                         assessment=asdict(CardTagAssessment(code,LogicTag('effect_type','fusion_summon'),'satisfied',
                             profile.cards_sha256,profile.text_sha256,effect.text[:512],SEMANTIC_VERSION,
                             'Parsed material instruction in effect '+str(effect.index)+'; legality requires core execution.'))
@@ -340,8 +340,8 @@ def proposals(task,deck,assets,limit=8):
                                 if len(bucket)>=limit:break
                                 bucket.append(({'kind':'fusion_summon','card_id':target,
                                     'starting_conditions':{'player':0,'turn':1,'requires_opening_hand':opening},
-                                    'fusion_witness':{'minimum_materials':2,'required_source_zones':[zones[source]],
-                                        'allowed_destination_zones':[destination],'effect_assessments':[assessment]}},code))
+                                    'fusion_witness':{'minimum_materials':2,'required_source_zones':[FUSION_ZONES[source]],
+                                        'allowed_destination_zones':destinations,'effect_assessments':[assessment]}},code))
                             if len(bucket)>=limit:break
         elif kind == 'link_summon':
             clause = printed_link_material(row)
