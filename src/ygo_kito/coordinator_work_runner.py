@@ -136,17 +136,21 @@ def play_release_job(worker, job_id, release, source, checkpoint, binding, oppon
         worker_id = "released-duel-evaluator"
         call(worker, "job.claim", {"job_id": job_id, "worker_id": worker_id})
         actor.config = replace(actor.config, actor_seat=seat)
+        game_review = None
         try:
             episode = actor.sample_episode(assets.root, profile, purpose="validation", seed=job["seed"],
                 policy_seed=policy_seed, opponent_adapter=opponent, engine_factory=assets.engine_factory,
                 combo_plans=plans, cognition=release)
+            from .coordinator_review import review_game
             summary = episode["summary"]
+            game_review = review_game(episode, task=task, release=release)
             winner = summary["outcome"]["winner"]
             outcome = "win" if winner == seat else "loss" if winner in (0, 1) else "draw"
         except SampleBudgetExceeded as error:
-            if not worker.policy.terminal_matches_only:
-                raise
             summary = {k: error.partial[k] for k in ("trajectory_sha256", "resource_boundary")}
+            if not worker.policy.terminal_matches_only:
+                return {"job_id": job_id, "status": "needs_inspection", "reason": "compute_truncated",
+                        "duel": summary, "handoff_sha256": digest(source)}
             outcome = "compute_truncated"
         result = {"result_id": "release-" + digest(job_id)[:32], "job_id": job_id, "worker_id": worker_id,
                   "forecast_id": job["forecast_id"], "candidate_id": job["candidate_id"],
@@ -156,6 +160,8 @@ def play_release_job(worker, job_id, release, source, checkpoint, binding, oppon
             terminal = outcome != "compute_truncated"
             result.update(core_terminal_received=terminal, termination_kind="native_terminal" if terminal else "compute_budget",
                           sample_completed=terminal, model_update_started=False, model_update_completed=False)
+        if game_review is not None:
+            result["game_reviews"] = [{"game_number": 1, "review": game_review}]
         call(worker, "results.append", {"results": [result]})
         return {"job_id": job_id, "result": result, "duel": summary, "plan_ids": [p.plan_id for p in plans],
                 "handoff_sha256": digest(source)}

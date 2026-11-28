@@ -158,8 +158,8 @@ class Coordinator:
     def _published_manifest(self):
         if self.release is not None:
             return self.release.manifest
-        path = Path(__file__).resolve().parents[2] / "configs/gemini-2207-release.json"
-        return json.loads(path.read_text(encoding="utf-8"))
+        from .published_construction import DEFAULT_RELEASE
+        return json.loads(DEFAULT_RELEASE.read_text(encoding="utf-8"))
 
     def _candidate(self, params):
         d = fields(params, {"candidate_id", "parent_candidate_id", "task", "deck", "build_models"}, {"duel_execution_id"})
@@ -485,7 +485,13 @@ class Coordinator:
                         number = integer(parts["game_number"], "reviewed small game", 1, 1 if d["unit"] == "BO1" else 3)
                         review = fields(parts["review"], {"kind", "trajectory_sha256", "policy_sha256", "actor_seat",
                             "outcome", "task_sha256", "decision_count", "original_reachability", "recommendation",
-                            "decisions_for_review"}, {"declared_outcome", "opponent_negations"})
+                            "decisions_for_review"}, {"declared_outcome", "opponent_negations", "cognition"})
+                        if "cognition" in review:
+                            cognition = fields(review["cognition"], {"release_id", "observer", "visible_opponent_cards", "analysis"})
+                            if (cognition["observer"] != review["actor_seat"] or review["actor_seat"] != info["actor_seat"]
+                                    or cognition["release_id"] != info.get("duel_readiness", {}).get("release_id")
+                                    or review["policy_sha256"] != info["scope"]["actor_policy_sha256"]):
+                                raise ContractError("cognition review differs from the dispatched seat, policy or release")
                         if (number in numbers or review["kind"] != "seat-game-review-v1"
                                 or review["task_sha256"] != info["task_sha256"]):
                             raise ContractError("game review differs from the leased task or repeats a small game")

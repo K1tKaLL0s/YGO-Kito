@@ -3,10 +3,14 @@
 from collections import Counter
 from pathlib import Path
 from hashlib import file_digest
+import re
 
 from .build_contracts import BuildTask, DeckParts, digest
 from .construction_progress import FUNCTIONAL_GATE_VERSION
 from .validation import ContractError, fields, read_json
+
+
+DEFAULT_RELEASE = Path(__file__).resolve().parents[2] / "configs/gemini-2207-release.json"
 
 
 class PublishedConstruction:
@@ -103,14 +107,20 @@ class PublishedConstruction:
                 "analysis": self.analyze_cards(counts) if counts else None}
 
     def analyze_request(self, text, interpretation):
-        named = {code: 1 for code, row in self.assets.rows.items()
-                 if row.get("name") and row["name"] in text}
         formal = interpretation.get("formal_request")
         original = self.standalone.construction_request
-        if (not named and formal and original and
+        if (formal and original and
                 {k: v for k, v in formal.items() if k != "text"} == {k: v for k, v in original.items() if k != "text"}):
             return {"basis": "published_candidate_for_request",
                     "analysis": self.analyze_cards(Counter(self.deck.main + self.deck.extra))}
+        named = {}
+        for code, row in self.assets.rows.items():
+            name = row.get("name")
+            if not name or name not in text:
+                continue
+            if name.isascii() and not re.search(r"(?<![0-9A-Za-z])" + re.escape(name) + r"(?![0-9A-Za-z])", text):
+                continue
+            named[code] = 1
         return {"basis": "named_cards_in_request", "card_ids": sorted(named),
                 "analysis": self.analyze_cards(named) if named else None}
 

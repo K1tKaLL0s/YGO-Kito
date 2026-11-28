@@ -14,6 +14,7 @@ from .config import load_config
 from .contracts import ActionSelection, DecisionRequest, validate_selection
 from .engine import EngineUnavailable, engine_status, open_engine
 from .native import NativeError, run_native_smoke
+from .published_construction import DEFAULT_RELEASE
 from .storage import Store
 from .validation import ContractError, canonical_json, integer, read_json
 
@@ -29,7 +30,7 @@ def _work_ranker(path, source):
 
 def _published_options(command, *, required=False):
     command.add_argument("--model-release", type=Path, default=(
-        Path(__file__).resolve().parents[2] / "configs/gemini-2207-release.json" if required else None))
+        DEFAULT_RELEASE if required else None))
     command.add_argument("--artifact-root", type=Path, help="local project root containing release artifacts")
     command.add_argument("--model-device", default="cuda:0")
 
@@ -39,7 +40,7 @@ def _load_published(args, *, default=False):
     path = args.model_release
     if path is None and not default:
         return None
-    path = path or Path(__file__).resolve().parents[2] / "configs/gemini-2207-release.json"
+    path = path or DEFAULT_RELEASE
     root = args.artifact_root
     if root is None:
         weights = read_json(path)["weights"]
@@ -627,6 +628,10 @@ def main(argv=None) -> int:
                 if (args.role in ("coordinator", "build_goal", "build_optimizer") and args.source == "real_engine"
                         and isinstance(payload, dict) and payload.get("method") == "handoff.submit"):
                     from .build_pipeline import BuildAssets
+                    params = payload.get("params")
+                    if (release is None and isinstance(params, dict)
+                            and params.get("build_models") == read_json(DEFAULT_RELEASE)["build_models"]):
+                        release = _load_published(args, default=True)
                     assets = release.assets if release else BuildAssets(args.root)
                 if (args.work_data_index is not None and args.role == "coordinator"
                         and isinstance(payload, dict) and payload.get("method") == "work.dispatch"):

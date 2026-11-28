@@ -192,6 +192,9 @@ class HostConstructionBackend:
         key = (task.sha256, digest(codec.to_dict()))
         if task.sha256 not in self._builders:
             if self.release is None:
+                from .published_construction import DEFAULT_RELEASE
+                if task.is_formal_construction and task.sha256 == read_json(DEFAULT_RELEASE)["task_sha256"]:
+                    raise ConstructionUnavailable("configure --model-release for the published construction task")
                 self._builders[task.sha256] = BuildTrainer(task, assets, BuildTrainingConfig(), device=self._device)
             else:
                 if task.sha256 != self.release.standalone.task.sha256:

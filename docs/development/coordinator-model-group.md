@@ -24,6 +24,8 @@ python -m ygo_kito coordinator-work-run --root "$native" --ledger "$out/ledger.s
   --execution-id gemini-2207-v5-route --run-basic-cb "$out/handoff.json" --cb-seconds 120
 ```
 
+2026-11-29 实测，原候选按当前评分器重新签发为交接版本 1。M1 用 Plan C 神经评分器给原牌表生成 10 个认知候选。在 120 秒预算下，正式任务派生出 8 个提案，含 5 个融合、2 个超量和 1 个连接目标。原生搜索均未取得成功路线，决斗回执为 `waiting_evidence`。一次独立复查后，统筹同样拒绝登记候选，台账没有派出这副牌的 BO1。[实际路线与决斗回执](../../../.cache/model-integration-20261129/route-v2.json) · [统筹登记结果](../../../.cache/model-integration-20261129/candidate-registration.json)
+
 每次重新签发的回执都应使用其实际摘要生成请求。决斗复核命令与独立推理文件格式见[决斗运行文档](duel-decision-runtime.md#发布版构筑与认知)。
 
 ## 控制与模型分工
