@@ -55,7 +55,7 @@
 | 自研方法 | 玩家视角的条件 CB 与 Expectimax 规划 | player-view-cb-expectimax-v1 | 概念验证(PoC) | 项目自研 | 高 | 2026-11-20 | 2026-12-20 | [详情](./active/custom-methods/duel-planning.md) |
 | 自研方法 | BO1/BO3 比赛、换备与冻结对手 | MatchRunner / SelfPlaySeries，按规则和对手身份绑定 | 概念验证(PoC) | 项目自研 | 高 | 2026-11-20 | 2026-12-20 | [详情](./active/custom-methods/match-selfplay.md) |
 | 自研方法 | 统筹网络、预测登记与任务分配 | scope-context-v2 / mechanism-context-v3 | 概念验证(PoC) | 项目自研 | 高 | 2026-11-20 | 2026-12-20 | [详情](./active/custom-methods/coordinator.md) |
-| 自研方法 | 轴、机制包与泛用性认知图网络 | axis-graph-v3 / b19（独立环境） | 概念验证(PoC) | 项目自研 | 高 | 2026-11-20 | 2026-12-20 | [详情](./active/custom-methods/axis-recognition.md) |
+| 自研方法 | 轴、机制包与泛用性认知图网络 | M1 Plan C v1.3.2 | 构筑 assist、下游影子分析 | 项目自研 | 高 | 2026-11-29 | 2026-12-29 | [详情](./active/custom-methods/axis-recognition.md) |
 | 自研方法 | 认知数据分组、校准和能力评价 | axis v3，固定 18 学习头，b19 后处理 | 生产使用 | 项目自研 | 高 | 2026-11-20 | 2026-12-20 | [详情](./active/custom-methods/axis-evaluation.md) |
 | 自研方法 | 四角色 LoRA 适配器 | AdapterConfig / lora-engineering-v1 | 概念验证(PoC) | 项目实现自研，LoRA 方法有公开论文 | 中 | 2026-11-20 | 2026-12-20 | [详情](./active/custom-methods/lora.md) |
 | 自研方法 | 席位轨迹分片与数据隔离 | DataIndex / DataAdmission，版本随运行清单 | 生产使用 | 项目自研 | 中 | 2026-11-20 | 2027-02-20 | [详情](./active/custom-methods/training-data-index.md) |

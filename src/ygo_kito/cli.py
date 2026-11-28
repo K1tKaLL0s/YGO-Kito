@@ -27,6 +27,28 @@ def _work_ranker(path, source):
     return CoordinatorTaskRanker.restore(torch.load(path, weights_only=True, map_location="cpu"), source=source)
 
 
+def _published_options(command, *, required=False):
+    command.add_argument("--model-release", type=Path, default=(
+        Path(__file__).resolve().parents[2] / "configs/gemini-2207-release.json" if required else None))
+    command.add_argument("--artifact-root", type=Path, help="local project root containing release artifacts")
+    command.add_argument("--model-device", default="cuda:0")
+
+
+def _load_published(args, *, default=False):
+    from .published_construction import PublishedConstruction
+    path = args.model_release
+    if path is None and not default:
+        return None
+    path = path or Path(__file__).resolve().parents[2] / "configs/gemini-2207-release.json"
+    root = args.artifact_root
+    if root is None:
+        weights = read_json(path)["weights"]
+        root = next((p for p in Path(__file__).resolve().parents if (p / weights).is_file()), None)
+    if root is None:
+        raise ContractError("supply --artifact-root for this release")
+    return PublishedConstruction.load(path, root, args.root, args.model_device)
+
+
 def parser():
     result = argparse.ArgumentParser(prog="ygo-kito", description=__doc__)
     result.add_argument("--config", type=Path, help="TOML configuration; place before command")
@@ -196,6 +218,25 @@ def parser():
     work_mode.add_argument("--construction-config", type=Path)
     work_mode.add_argument("--route-evidence", type=Path, help="recheck a saved conditional CB inference")
     work_mode.add_argument("--run-basic-cb", type=Path, help="explicit host input containing the task, deck, Gate and seconds")
+    work.add_argument("--cb-seconds", type=float, default=20., help="basic CB search budget for a released handoff")
+    _published_options(control)
+    _published_options(work)
+    for name in ("construction-handoff", "duel-review-handoff", "duel-play-handoff"):
+        command = sub.add_parser(name, help="evaluate the released construction candidate or review its CB on the duel side")
+        _published_options(command, required=True)
+        command.add_argument("--root", type=Path, required=True, help="locked native resource root")
+        if name != "construction-handoff":
+            command.add_argument("handoff", type=Path)
+        if name == "duel-review-handoff":
+            command.add_argument("--inference", type=Path)
+        if name == "duel-play-handoff":
+            command.add_argument("--duel-checkpoint", type=Path, required=True)
+            command.add_argument("--duel-binding", type=Path, required=True)
+            command.add_argument("--opponent-deck", type=Path, required=True)
+            command.add_argument("--ledger", type=Path, required=True)
+            command.add_argument("--job-id", required=True)
+            command.add_argument("--feedback-policy", type=Path, default=Path("configs/coordinator-feedback-engineering.json"))
+            command.add_argument("--policy-seed", type=int, required=True)
     rank = sub.add_parser("coordinator-rank-evaluate", help="fit task comparisons and score disjoint executed holdout comparisons")
     rank.add_argument("input", type=Path)
     rank.add_argument("--ledger", type=Path, required=True)
@@ -241,6 +282,7 @@ def parser():
     extra_accept.add_argument("--run-id", required=True)
     for name in ("agent-serve", "agent-call"):
         agent = sub.add_parser(name, help="host-scoped local JSON tools; no provider or training launch")
+        _published_options(agent)
         if name == "agent-call":
             agent.add_argument("input", type=Path)
         agent.add_argument("--role", choices=("monitor", "trainer", "manager", "opponent"), default="monitor")
@@ -270,6 +312,21 @@ def main(argv=None) -> int:
             from .native_assets import require_resource_receipt
             require_resource_receipt(args.root)
         match args.command:
+            case "construction-handoff":
+                output = _load_published(args).reassess()
+            case "duel-review-handoff":
+                output = _load_published(args).duel_review(read_json(args.handoff),
+                    read_json(args.inference) if args.inference else None)
+            case "duel-play-handoff":
+                from .build_contracts import DeckParts
+                from .coord_contracts import FeedbackPolicy
+                from .coordinator import Coordinator
+                from .coordinator_work_runner import play_release_job
+                release = _load_published(args)
+                worker = Coordinator(args.ledger, FeedbackPolicy.from_dict(read_json(args.feedback_policy)), role="duel_worker")
+                output = play_release_job(worker, args.job_id, release, read_json(args.handoff), args.duel_checkpoint,
+                    read_json(args.duel_binding), DeckParts.from_dict(read_json(args.opponent_deck)),
+                    policy_seed=args.policy_seed, device=args.model_device)
             case "construction-interpret":
                 from .construction_request_intent import interpret_construction_request
 
@@ -565,18 +622,19 @@ def main(argv=None) -> int:
                 from .coord_contracts import FeedbackPolicy
                 from .coordinator import Coordinator
                 payload = read_json(args.input)
+                release = _load_published(args)
                 assets = work_index = None
                 if (args.role in ("coordinator", "build_goal", "build_optimizer") and args.source == "real_engine"
                         and isinstance(payload, dict) and payload.get("method") == "handoff.submit"):
                     from .build_pipeline import BuildAssets
-                    assets = BuildAssets(args.root)
+                    assets = release.assets if release else BuildAssets(args.root)
                 if (args.work_data_index is not None and args.role == "coordinator"
                         and isinstance(payload, dict) and payload.get("method") == "work.dispatch"):
                     from .data_isolation import DataIndex
 
                     work_index = DataIndex(args.work_data_index, read_only=True)
                 host = Coordinator(args.ledger, FeedbackPolicy.from_dict(read_json(args.feedback_policy)), role=args.role,
-                                   source=args.source, assets=assets, create=args.create, work_index=work_index,
+                                   source=args.source, assets=assets, create=args.create, work_index=work_index, release=release,
                                    work_ranker=_work_ranker(args.work_ranker, args.source))
                 output = host.dispatch(payload)
                 print(canonical_json(output))
@@ -601,8 +659,16 @@ def main(argv=None) -> int:
                     return PeriodBuildAssets(args.root, period["period_id"], period["environment"], resource_workspace,
                                              adapter_revision=period.get("adapter_revision", 5))
 
+                source = read_json(args.route_evidence or args.run_basic_cb) if not args.construction_config else None
+                released_input = isinstance(source, dict) and source.get("schema") == "construction-handoff-v1"
+                release = _load_published(args, default=released_input)
+                if release:
+                    if period and (release.assets.period_id != period["period_id"] or
+                                   release.assets._environment_input != period["environment"]):
+                        raise ContractError("period configuration differs from the release")
+                    assets_factory = lambda: release.assets
                 resources = digest([str(args.root.resolve()), str(resource_workspace), period])
-                host = Coordinator(args.ledger, FeedbackPolicy.from_dict(read_json(args.feedback_policy)), role="coordinator",
+                host = Coordinator(args.ledger, FeedbackPolicy.from_dict(read_json(args.feedback_policy)), role="coordinator", release=release,
                                    work_ranker=_work_ranker(args.work_ranker, "real_engine"))
                 if args.construction_config:
                     from .construction_service import HostConstructionBackend
@@ -610,7 +676,7 @@ def main(argv=None) -> int:
                     if args.state_root is None:
                         raise ContractError("construction work requires an explicit host state directory")
                     config = read_json(args.construction_config)
-                    backend = HostConstructionBackend.from_config(workspace, args.root, config, assets_factory=assets_factory)
+                    backend = HostConstructionBackend.from_config(workspace, args.root, config, assets_factory=assets_factory, release=release)
                     binding = {"state_root": str(args.state_root.resolve()), "config_sha256": digest(config), "resources": resources}
                     backend.attach_state_root(args.state_root)
                     try:
@@ -621,8 +687,8 @@ def main(argv=None) -> int:
                 else:
                     if args.resume_construction or args.state_root is not None or args.work_seconds is not None:
                         raise ContractError("construction state options require a construction executor")
-                    output = check_route(host, args.execution_id, read_json(args.route_evidence or args.run_basic_cb),
-                                         assets_factory, resource_binding=resources, run_native=args.run_basic_cb is not None)
+                    output = check_route(host, args.execution_id, source, assets_factory, resource_binding=resources,
+                                         run_native=args.run_basic_cb is not None, cb_seconds=args.cb_seconds)
             case "coordinator-rank-evaluate":
                 from .coord_contracts import FeedbackPolicy
                 from .coordinator import Coordinator
@@ -661,12 +727,14 @@ def main(argv=None) -> int:
                 from .agent_bridge import AgentBridge, serve_bridge
                 backend = None
                 construction_backend = None
+                if args.model_release is not None and args.construction_config is None:
+                    raise ContractError("agent construction release requires a configured construction backend")
                 if args.construction_config is not None:
                     if args.role != "manager":
                         raise ContractError("construction host configuration requires manager role")
                     from .construction_service import HostConstructionBackend
                     construction_backend = HostConstructionBackend.from_config(
-                        Path(__file__).resolve().parents[2], args.root, read_json(args.construction_config))
+                        Path(__file__).resolve().parents[2], args.root, read_json(args.construction_config), release=_load_published(args))
                 if args.local_training_config is not None and not args.local_cpu_control:
                     raise ContractError("local training configuration requires explicit local CPU control")
                 if args.local_cpu_control:

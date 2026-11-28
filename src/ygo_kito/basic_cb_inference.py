@@ -201,7 +201,8 @@ def proposals(task,deck,assets,limit=8):
         # Only the derived inference task binds the already-present route cards.
         # The construction task has no fixed CB component requirement.
         raw['requirements']=inference_requirements(task,deck,goal)
-        raw.update(task_id='basic-cb-'+digest({'construction':task.sha256,'route':route,'effect':effect})[:24],goal=goal)
+        prefix = 'formal-cb-' if task.is_formal_construction else 'basic-cb-'
+        raw.update(task_id=prefix+digest({'construction':task.sha256,'route':route,'effect':effect})[:24],goal=goal)
         candidate=BuildTask.from_dict(raw)
         if candidate not in result:result.append(candidate)
     # An explicit construction objective is authoritative. Verify that same
@@ -342,7 +343,10 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
         import torch
         model=builder.models['build_goal'];mode=model.training;model.eval()
         try:
-            with torch.no_grad():scores=[float(model(builder.encoder.batch(c,[deck])).item()) for c in candidates]
+            from .device import model_device
+            with torch.no_grad():
+                scores = [float(model(builder.encoder.batch(c, [deck], device=model_device(model))).item())
+                          for c in candidates]
         finally:model.train(mode)
         if any(not math.isfinite(n) for n in scores):raise ContractError('Non-finite basic CB search ordering')
         ranking='existing_goal_model_search_order_uncalibrated_not_quality'

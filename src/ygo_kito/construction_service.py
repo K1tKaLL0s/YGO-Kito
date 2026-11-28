@@ -89,6 +89,7 @@ class HostConstructionBackend:
         self._builders = {}
         self._adapters = {}
         self._runtime = _runtime_options(runtime)
+        self.release = None
         self._reference_id = reference_id
         self._reference_path = None
         if reference_id is not None:
@@ -105,7 +106,7 @@ class HostConstructionBackend:
         self._closed = False
 
     @classmethod
-    def from_config(cls, workspace, native_root, value, *, assets_factory=None):
+    def from_config(cls, workspace, native_root, value, *, assets_factory=None, release=None):
         config = fields(value, {"intent_model", "binding_data"}, {"logic_checkpoint", "runtime", "reference_id", "device"})
         workspace = Path(workspace).resolve()
         paths = {name: _workspace_file(workspace, config[name])
@@ -115,13 +116,21 @@ class HostConstructionBackend:
         except (OSError, ContractError) as error:
             raise ConstructionUnavailable("host intent model is missing or invalid") from error
 
+        if release is not None:
+            if paths.get("logic_checkpoint") or config.get("reference_id", release.manifest["reference_id"]) != release.manifest["reference_id"]:
+                raise ContractError("published construction conflicts with a different host model or reference")
+            assets_factory = lambda: release.assets
         if assets_factory is None:
             def assets_factory():
                 from .build_pipeline import BuildAssets
                 return BuildAssets(native_root)
 
+        device = str(release.standalone.trainer.device) if release is not None else config.get("device", "cuda:0")
+        if release is not None and config.get("device", device) != device:
+            raise ContractError("construction backend device differs from its loaded models")
         backend = cls(classifier, assets_factory=assets_factory, logic_checkpoint=paths.get("logic_checkpoint"),
-                      runtime=config.get('runtime'), reference_id=config.get("reference_id"), device=config.get("device", "cuda:0"))
+                      runtime=config.get('runtime'), reference_id=config.get("reference_id"), device=device)
+        backend.release = release
         backend._binding_path = paths["binding_data"]
         return backend
 
@@ -182,7 +191,12 @@ class HostConstructionBackend:
         codec = LogicCodec(tags)
         key = (task.sha256, digest(codec.to_dict()))
         if task.sha256 not in self._builders:
-            self._builders[task.sha256] = BuildTrainer(task, assets, BuildTrainingConfig(), device=self._device)
+            if self.release is None:
+                self._builders[task.sha256] = BuildTrainer(task, assets, BuildTrainingConfig(), device=self._device)
+            else:
+                if task.sha256 != self.release.standalone.task.sha256:
+                    raise ContractError("request task differs from the configured construction release")
+                self._builders[task.sha256] = self.release.standalone.trainer
         if key not in self._adapters:
             adapter = LogicModelAdapter.from_builder(self._builders[task.sha256], codec, required_tags=tags)
             if self._logic_checkpoint is not None:
@@ -198,7 +212,13 @@ class HostConstructionBackend:
         return assets, ConstructionController(adapter, binder, self._coordinator)
 
     def _execute(self, controller, session, base, scopes, **options):
-        if self._reference_id is not None:
+        if self.release is not None:
+            from .construction_progress import host_construction_quality
+            options.update(recognition_provider=self.release.recognition, recognition_mode=self.release.standalone.recognition_mode)
+            options["quality_factory"] = lambda: host_construction_quality(
+                session.task, catalog=controller.layer_adapter.catalog, reference_id=self.release.manifest["reference_id"],
+                scoring_profile=self.release.standalone.scoring_profile)
+        elif self._reference_id is not None:
             from .construction_progress import host_construction_quality
 
             options["quality_factory"] = lambda: host_construction_quality(
@@ -206,7 +226,13 @@ class HostConstructionBackend:
         result = controller.run(session, scopes=scopes, base=base, verifier=None, cb_authorized=False, **options)
         result.update(classification=session.classification.to_dict(), native_execution=False,
                       training_performed=False, coordinator_ledger_submission=False,
-                      service_scope="host_configured_construction_inference", inference_device=str(controller.graph_adapter.device))
+                      service_scope="host_configured_construction_inference", inference_device=str(self._device))
+        if self.release is not None:
+            candidate = result.get("construction_candidate") or {}
+            gate = result.get("construction_gate") or {}
+            if candidate.get("deck") and gate.get("status") == "passed":
+                result["construction_handoff"] = self.release.standalone.candidate_handoff(
+                    DeckParts.from_dict(candidate["deck"]), gate)
         return result
 
     def run(self, params):
@@ -246,6 +272,8 @@ class HostConstructionBackend:
 
     def _host_binding(self):
         binding = dict(directory=str(self._state_root), classifier=self.classifier.sha256, runtime=self._runtime)
+        if self.release is not None:
+            binding["published_release"] = digest(self.release.manifest)
         if self._reference_path is not None:
             binding["reference_id"] = self._reference_id
             binding["reference_source_sha256"] = sha256(self._reference_path.read_bytes()).hexdigest()
@@ -416,12 +444,16 @@ class HostConstructionBackend:
                     reason = result['stop_reason']
                     candidate = result.get('construction_candidate') or {}
                     gate = result.get('construction_gate') or {}
+                    handoff = {}
+                    if self.release is not None and gate.get("status") == "passed" and candidate.get("deck"):
+                        handoff["handoff"] = self.release.standalone.candidate_handoff(
+                            DeckParts.from_dict(candidate["deck"]), gate)
                     continuation = result.get('continuation') or {}
                     pending = continuation.get('pending_quality') or {}
                     status = 'paused' if reason == 'user_pause' else 'finished' if execution['finished'] else 'running'
                     if execution['deadline_seconds'] is not None:
                         state = dict(state, remaining_seconds=max(0., execution['deadline_seconds'] - execution['elapsed_seconds']))
-                    progress = dict(session_id=state['session_id'], task_sha256=session.task_sha256, goal_sha256=session.goal_sha256,
+                    progress = dict(**handoff, session_id=state['session_id'], task_sha256=session.task_sha256, goal_sha256=session.goal_sha256,
                         attempt=attempt, status=status, stop_reason=reason, execution=execution,
                         construction_passed=result['construction_passed'], completion_status=result['completion_status'],
                         iteration=continuation.get('iteration'), candidate=candidate.get('deck'),

@@ -44,7 +44,7 @@ def versioned_proof(value):
 
 class Coordinator:
     def __init__(self, path, policy, *, role="monitor", source="real_engine", assets=None, create=False,
-                 candidate_verifier=None, work_index=None, work_ranker=None):
+                 candidate_verifier=None, work_index=None, work_ranker=None, release=None):
         member(role, "coordinator role", tuple(PERMISSIONS))
         member(source, "coordinator evidence source", SOURCES)
         if not isinstance(policy, FeedbackPolicy):
@@ -56,6 +56,7 @@ class Coordinator:
         self.path, self.policy = requested.resolve(), policy
         self.role, self.source, self.assets = role, source, assets
         self.candidate_verifier = candidate_verifier  # Trusted host callback, never an RPC field.
+        self.release = release
         self.work_index = work_index
         self.work_ranker, self.work_ranker_sha256 = work_ranker, None
         if work_ranker is not None:
@@ -154,8 +155,14 @@ class Coordinator:
         return (bool(mandatory) and payload.get("rebuild_after_forecasts") == mandatory
                 and candidate["deck_sha"] not in failed_decks)
 
+    def _published_manifest(self):
+        if self.release is not None:
+            return self.release.manifest
+        path = Path(__file__).resolve().parents[2] / "configs/gemini-2207-release.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
     def _candidate(self, params):
-        d = fields(params, {"candidate_id", "parent_candidate_id", "task", "deck", "build_models"})
+        d = fields(params, {"candidate_id", "parent_candidate_id", "task", "deck", "build_models"}, {"duel_execution_id"})
         identifier(d["candidate_id"])
         if d["parent_candidate_id"] is not None:
             identifier(d["parent_candidate_id"])
@@ -163,10 +170,38 @@ class Coordinator:
         for value in d["build_models"].values():
             sha256(value)
         task, deck = BuildTask.from_dict(d["task"]), DeckParts.from_dict(d["deck"])
-        deck = DeckParts(*(tuple(sorted(getattr(deck, zone))) for zone in ("main", "extra", "side")))
+        readiness = None
+        if self.source == "real_engine":
+            manifest = self._published_manifest()
+            if (self.release is not None or task.sha256 == manifest["task_sha256"]
+                    or d["build_models"] == manifest["build_models"] or "duel_execution_id" in d):
+                if (d["build_models"] != manifest["build_models"] or task.sha256 != manifest["task_sha256"]
+                        or "duel_execution_id" not in d):
+                    raise ContractError("published task and models require a matching duel execution")
+                execution_id = identifier(d["duel_execution_id"])
+                with self._db() as db:
+                    table = db.execute("SELECT 1 FROM sqlite_master WHERE name='work_executions'").fetchone()
+                    row = db.execute("SELECT payload FROM work_executions WHERE execution_id=?",
+                                     (execution_id,)).fetchone() if table else None
+                receipt = json.loads(row[0]) if row else {}
+                review = (receipt.get("result") or {}).get("duel_readiness") or {}
+                if (receipt.get("status") != "completed" or receipt.get("task", {}).get("kind") != "route_check"
+                        or review.get("status") != "ready" or review.get("task_sha256") != task.sha256
+                        or review.get("deck_sha256") != digest(deck.to_dict())
+                        or review.get("environment_sha256") != digest(task.environment)
+                        or review.get("build_models") != d["build_models"] or not review.get("segments")
+                        or review.get("release_id") != manifest["release_id"]
+                        or review.get("handoff_sha256") != receipt["task"]["subject"]["input_sha256"]):
+                    raise ContractError("matching completed duel readiness required for this candidate")
+                readiness = {key: review[key] for key in ("candidate_version", "handoff_sha256", "release_id", "inference_sha256")}
+        if readiness is None:
+            deck = DeckParts(*(tuple(sorted(getattr(deck, zone))) for zone in ("main", "extra", "side")))
         goal_key = digest({"goal": task.goal, "requirements": task.requirements, "sizes": task.sizes})
         deck_hash, env_hash = digest(deck.to_dict()), digest(task.environment)
         submission = dict(d, deck=deck.to_dict())
+
+        if readiness is not None:
+            submission["duel_readiness"] = readiness
 
         def existing_receipt(row):
             saved = json.loads(row["payload"])
@@ -338,6 +373,11 @@ class Coordinator:
         member(d["purpose"], "job purpose", ("engineering_validation", "evaluation", "rebuild_validation"))
         f = self._row(db, "forecasts", d["forecast_id"])
         candidate = json.loads(self._row(db, "candidates", f["candidate_id"])["payload"])
+        if self.source == "real_engine":
+            manifest = self._published_manifest()
+            if (candidate["task_sha256"] == manifest["task_sha256"] or candidate["build_models"] == manifest["build_models"]):
+                if not candidate.get("duel_readiness"):
+                    raise ContractError("published candidate requires a current duel readiness receipt")
         required = self._required(db, f["candidate_id"])
         if required and d["purpose"] != "rebuild_validation":
             raise ContractError("mandatory reconstruction blocks further ordinary duel jobs")
@@ -349,6 +389,8 @@ class Coordinator:
         seat = rng.choices((0, 1), scope["initiative_weights"])[0]
         payload = dict(d, candidate_id=f["candidate_id"], source=self.source, scope_sha256=f["scope_key"], scope=scope,
                        deck=candidate["deck"], task_sha256=candidate["task_sha256"], opponent=opponent, actor_seat=seat)
+        if "duel_readiness" in candidate:
+            payload.update(duel_execution_id=candidate["duel_execution_id"], duel_readiness=candidate["duel_readiness"])
         encoded = canonical_json(payload)
         old = db.execute("SELECT payload,state FROM jobs WHERE id=?", (d["job_id"],)).fetchone()
         if old:

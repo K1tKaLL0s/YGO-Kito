@@ -159,7 +159,11 @@ class BuildTask:
                     raise ContractError("route intent card outside the task pool")
         if any(sum(r["minimum"] for r in self.requirements if r["zone"] == zone) > self.sizes[zone] for zone in ZONES):
             raise ContractError("required minimum counts exceed declared section size")
-        integer(len(self.annotations), "context annotation count", 0 if self.is_formal_construction else 1, 16)
+        # A v3 native projection inherits the formal parent's empty annotation vocabulary.
+        native_formal_cb = (self.schema_version == 3 and self.source == "user_provided"
+                            and self.task_id.startswith("formal-cb-") and goal["kind"] in DISCOVERY_GOALS)
+        integer(len(self.annotations), "context annotation count",
+                0 if self.is_formal_construction or native_formal_cb else 1, 16)
         for annotation in self.annotations:
             fields(annotation, {"tag", "layer", "source", "subject", "condition"})
             member(annotation["layer"], "annotation layer", ("fact", "engineering_goal", "engineering_proxy", "model_inference", "human"))

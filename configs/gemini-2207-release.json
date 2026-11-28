@@ -1,0 +1,18 @@
+{
+  "period": "2022-07",
+  "period_workspace": ".cache/axis-cognition-2207-v11p-ab-20261126/period",
+  "weights": ".cache/construction-colab-20261126/outputs/ygo-construction-v5/checkpoints/portable_final.pt",
+  "deck": ".cache/construction-colab-20261126/outputs/ygo-construction-v5/best_admitted.json",
+  "deck_sha256": "13fdfc11eb5ad15902611c494d0a5535e8c99be455aabdda5b55ee942c6ff84b",
+  "task_sha256": "e873e78eabdcd5d332a5d4148fab74e91e67058a3d643d2a0ad079fb8c7e29d7",
+  "build_models": {
+    "build_goal": "b9b3631b3233ce69346bf47e3e2a590badf96a203fb047d5e3a50571f4d23cee",
+    "build_optimizer": "9a13b3255cb4a014f05bd5ca26749e5b80aaa80bc2c69d9b09faaabf38374d36"
+  },
+  "reference_id": "main-01-source-v1",
+  "axis_release": ".cache/axis-cognition-releases/m1-plan-c-v1.3.2",
+  "release_id": "m1_plan_c_v1.3.2_20261125",
+  "effect_blocks": "_local_cpu_20261027/assets/effect-blocks/effect-blocks-v1.sqlite3",
+  "axis_metadata_sha256": "7dc7edc040a1745cf492ad60f8410072fd9e2624122f65c97b08a731f0a5bdad",
+  "effect_blocks_sha256": "c08d700b6ec781ed5ddd11d4547298acd4e1d53c366231a2e60f57bd08e9dd3e"
+}

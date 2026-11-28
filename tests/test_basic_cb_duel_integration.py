@@ -70,6 +70,21 @@ class BasicCbDuelIntegrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError,'original task/goal/deck'):
             plans_from_construction(task,bad,deck=deck)
 
+    def test_formal_empty_vocabulary_reaches_cb_proposals_and_native_projection(self):
+        from ygo_kito.basic_cb_inference import proposals
+
+        original, deck, assets, _, _ = self.inference_fixture(general_task=True)
+        raw = dict(original.to_dict(), task_id="formal-released-fixture", source="user_provided", annotations=[])
+        task = BuildTask.from_dict(raw)
+        derived = proposals(task, deck, assets)
+        self.assertTrue(derived)
+        for candidate in derived:
+            native = route_task(candidate)
+            self.assertEqual((candidate.annotations, native.annotations), ((), ()))
+            self.assertEqual(native.pool, task.pool)
+        with self.assertRaises(ContractError):
+            BuildTask.from_dict(dict(raw, source="engineering_fixture"))
+
     def test_missing_provider_is_not_run_while_bounded_search_remains_unknown(self):
         task,deck,assets,result,calls=self.inference_fixture(unknown=True)
         missing=_candidate_basic_cb(task,deck,assets,None)

@@ -78,7 +78,7 @@ def _replay_steps(windows):
     return {"steps": [{"request": json.loads(canonical_json(request.to_dict()))} for request, _ in windows.values()]}
 
 
-def review_game(episode, *, task=None, decision_id=None):
+def review_game(episode, *, task=None, decision_id=None, release=None):
     """Summarize a closed game using only its actual recorded seat and native evidence."""
     windows = _played_windows(episode)
     summary = episode["summary"]
@@ -96,6 +96,11 @@ def review_game(episode, *, task=None, decision_id=None):
          "turn": request.observation.turn, "alternative_action_ids": [a.action_id for a in request.actions if a.action_id != action][:12]}
         for identity, (request, action) in windows.items()
         if (request.decision_id == decision_id if decision_id is not None else len(request.actions) > 1)][:12]
+    if release is not None:
+        request = next((req for req, _ in windows.values() if req.decision_id == decision_id), None)
+        if request is None:
+            request = list(windows.values())[-1][0]
+        report["cognition"] = release.analyze_observation(request.observation)
     if trace is not None:
         report["opponent_negations"] = negation_evidence(trace["events"], seat)[:16]
         if task is not None:

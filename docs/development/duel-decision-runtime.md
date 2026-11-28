@@ -1,5 +1,11 @@
 # 决斗决策运行与验收
 
+## 发布版构筑与认知
+
+2207 使用 [Gemini 构筑与认知发布清单](../../configs/gemini-2207-release.json)。`duel-review-handoff HANDOFF --inference INFERENCE --root NATIVE` 加载 v5 双模型和 M1；`INFERENCE` 是统筹路线回执的 `result.inference`。不传推理文件可检查赛前缺失证据时的状态。就绪回执记录牌表、任务、版本、整个交接和公开推理的摘要，以及通过核验的计划 ID。10 月的 `2207-base-005` 有另一个牌表摘要，仅供其自身回归。
+
+冻结对局使用 `duel-play-handoff HANDOFF --ledger LEDGER --job-id JOB --duel-checkpoint WEIGHTS --duel-binding BINDING --opponent-deck DECK --policy-seed SEED --root NATIVE`。宿主从派工台账恢复席位和原生种子，从路线台账恢复同版 CB。M1 在行动方观察到对方公开卡集合变化时分析该视图，决斗策略继续消费已核实的条件计划与真实合法动作菜单。席位推理进程只接收席位 DTO。BO1 写回终局或已知计算截断。发布、派工与回执格式见[统筹交接](coordinator-model-group.md#gemini-2207-发布交接)。
+
 ## 在线决策
 
 宿主提供当前席位的 `DecisionRequest`，保留真实引擎、对手私有状态和审计记录。策略为完整合法菜单评分。支持终局头的模型在关键窗口把条件分支留下的席位观察批量送入同一胜／平／负头。分支观察保留公开历史，只反映投影能够表示的实体、资源和费用变化，不构造未来合法菜单。搜索按响应概率合并结果，再按赢局概率比较续线和停手。

@@ -50,7 +50,7 @@ MODULES=(
     "tests.test_model_progress", "tests.test_storage_envelope", "tests.test_data_storage",
     "tests.test_course_storage_envelope",
     "tests.test_effect_construction_integration",
-    "tests.test_basic_cb_duel_integration", "tests.test_cross_window_adapters",
+    "tests.test_published_construction", "tests.test_basic_cb_duel_integration", "tests.test_cross_window_adapters",
     "tests.test_duel_runtime_interfaces",
     "tests.test_coordinator_joint", "tests.test_coordinator_shared_adapters.ScopedLoraTests",
     "tests.test_coordinator_control.ScopedNetworkTests.test_fitted_ranker_drives_the_course_and_reloads_bound_execution_receipts",

@@ -2,6 +2,30 @@
 
 现行职责与运行边界见[统筹设计](../current/design.md#7-统筹模型)和[模型接口](../current/design.md#8-模型评价与服务接口)。历史 CPU 原型的范围、统计参数和实验结果见[M3c 报告](../reports/2026-10-23-coordinator-m3c.md)及[四角色 LoRA 工程验证](lora-and-cloud-handoff.md)。
 
+## Gemini 2207 发布交接
+
+2207 珠泪使用 [v5 双模型与 M1 发布清单](../../configs/gemini-2207-release.json)。基线为 Gemini 的构筑提交 `93569c5`，v5 权重来自 `1719c2d`，含目标模型和优化模型。认知使用 M1 Plan C v1.3.2，构筑调用 D4 筛卡，决斗调用席位可见信息的影子分析。资源路径相对外层 YGO-Kito 根目录。三个开发工作树读取同一批工件。宿主检验参数摘要、词表、时期资源、认知权重、校准和效果库。
+
+1. 在锁定的 GPU 环境，从开发仓库运行以下命令，生成供下游消费的 S5 回执。输出目录应事先建立。原任务摘要前缀为 `e873e78e`，原牌表为 `13fdfc11`。训练时得分 123.1535，修正召唤路线后原牌表为 114.3462，独立参考为 124.1442，准入线为参考的 80%。三张替换牌的对照见[构筑报告](../reports/2026-11-26-full-pool-audit-and-d4-fix.md)。
+2. 通过 `coordinator-call` 的 `goal.submit` 提交 `route_check`。其 `subject` 取回执中 Gate 的 `task_sha256`、`deck_sha256` 和对整个回执调用 `ygo_kito.build_contracts.digest` 得到的 `input_sha256`。预算指定 `route_checks: 1`。[实际请求样例](../../../.cache/model-integration-20261129/route-goal.json)
+3. 用 `coordinator-work-run` 执行该目标。宿主按回执选择发布版构筑模型，原生引擎返回条件路线。决斗检验路线所属的任务、牌表、候选版本、原生证明和可执行计划。`waiting_evidence` 保留真实搜索结果，后续派工等待有效路线。
+4. `handoff.submit` 使用原回执的 `task`、`deck`、`build_models` 和完成路线核查的 `duel_execution_id`。然后按现有接口登记预测和安排对局。`duel-play-handoff` 从同一台账读回已核实的 CB，消费已派发的 BO1，按预测中冻结的策略、对手、席位和种子执行，回写实际结果。需要显式提供冻结决斗检查点、其绑定文件与对手牌表，检查点的 `period` 必须匹配当前时期。
+5. 宿主运行 `coordinator-call` 的需求解释／复盘，以及 `coordinator-work-run --construction-config` 或 `agent-serve --construction-config` 的 v5 构筑任务时，传入 `--model-release configs/gemini-2207-release.json`、`--root` 及需要时的 `--artifact-root`。旧隔离构筑会话的任务摘要前缀为 `ccea5208`，其第 102 号检查点仅能恢复原会话。
+
+```bash
+repo=/mnt/n/YGO-Kito/_publish_20261030
+out=/mnt/n/YGO-Kito/.cache/model-integration-20261129
+native=/home/chaos/.local/share/ygo-kito/native
+cd "$repo"
+export PYTHONPATH="$repo/src:$repo/axis_cognition/src:$repo:${PYTHONPATH:-}"
+python -m ygo_kito construction-handoff --root "$native" > "$out/handoff.json"
+python -m ygo_kito coordinator-call "$out/route-goal.json" --ledger "$out/ledger.sqlite3" --role coordinator --create
+python -m ygo_kito coordinator-work-run --root "$native" --ledger "$out/ledger.sqlite3" \
+  --execution-id gemini-2207-v5-route --run-basic-cb "$out/handoff.json" --cb-seconds 120
+```
+
+每次重新签发的回执都应使用其实际摘要生成请求。决斗复核命令与独立推理文件格式见[决斗运行文档](duel-decision-runtime.md#发布版构筑与认知)。
+
 ## 控制与模型分工
 
 `Coordinator` 管理托付、冻结预测、任务租用、结果事务、谱系预警和路由。`CoordinatorNetwork` 提供现行预测、动作类别和预算建议。`CoordinatorTaskRanker` 使用同一网络分别给具体动作及额度组合评分。宿主使用当前范围和预算执行派工。

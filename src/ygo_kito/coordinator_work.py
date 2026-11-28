@@ -490,7 +490,7 @@ class WorkGoals:
                 envelope = self.host.work_index.artifact(subject["artifact_id"])
                 if envelope["family"] != "duel":
                     raise ContractError("replay review requires an indexed duel episode")
-                report = review_game(envelope["payload"], decision_id=subject.get("decision_id"))
+                report = review_game(envelope["payload"], decision_id=subject.get("decision_id"), release=self.host.release)
             except (ValueError, KeyError):
                 status = "waiting_evidence"
                 payload = dict(subject, reason="indexed_duel_evidence_unavailable")
@@ -512,6 +512,8 @@ class WorkGoals:
             from .construction_request_intent import interpret_construction_request
 
             payload = interpret_construction_request(subject["text"])
+            if self.host.release is not None:
+                payload["cognition"] = self.host.release.analyze_request(subject["text"], payload)
             if payload["unresolved"]:
                 status = "waiting_evidence"
         return _insert(db, goal, task, execution_id, status=status, units=units, job_id=job_id,

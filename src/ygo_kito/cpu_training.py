@@ -174,7 +174,7 @@ class CpuTrainer:
                        policy_seed=None, opponent="visible-effects-first-v1",opponent_adapter=None,engine_factory=None,
                        combo_plans=(), planning_facts=None, planning_responses=None, planning_budget=None,
                        effect_limit_bindings=(), training_attempt_cursor=None, response_likelihoods=None, timing_journal=None,
-                       fixed_response_probability=None, planning_mode=None):
+                       fixed_response_probability=None, planning_mode=None, cognition=None):
         if purpose not in ("train", "validation","final_eval") or opponent not in ("visible-effects-first-v1", "visible-effects-last-option-v1"):
             raise ContractError("unsupported sample purpose or fixed opponent")
         if opponent_adapter is not None:
@@ -259,6 +259,8 @@ class CpuTrainer:
                 driver,assigned=prompt_curriculum(curriculum,profile,engine._rows)
             request = engine.next_decision()
             force_direct = False
+            last_visible = cognition_report = None
+            cognition_windows = 0
             while request is not None:
                 elapsed = time.perf_counter() - started
                 if len(audit) >= cfg.native_decision_limit or elapsed > cfg.episode_seconds:
@@ -283,6 +285,12 @@ class CpuTrainer:
                         "profile": profile, "resources": engine.receipt,
                         "selection_key_audit_only": engine._selection_seed,
                         "events": engine.events, "native_continuation_available": False})
+                if cognition is not None and request.observation.observer == cfg.actor_seat:
+                    visible = cognition.public_opponent_cards(request.observation)
+                    if visible != last_visible:
+                        cognition_report = cognition.analyze_observation(request.observation)
+                        cognition_windows += bool(visible)
+                        last_visible = visible
                 automatic = timing.automatic_action(request) if timing is not None else None
                 timing_row = None
                 if automatic is not None:
@@ -364,6 +372,9 @@ class CpuTrainer:
                        "decision_policy": PLANNING_VERSION, "combo_plan_count": len(combo_plans),
                        "planning_projection": "conditional-approximate-not-core-verified",
                        "trajectory_sha256": hashlib.sha256(canonical_json(audit).encode()).hexdigest()}
+            if cognition is not None:
+                summary["cognition"] = {"visible_state_analyses": cognition_windows, "last_view": cognition_report,
+                                        "release_id": cognition.recognition.release_id}
             if record_decision_path:
                 summary.update(decision_path=mode, decision_timings=decisions)
             if inference is not None:
