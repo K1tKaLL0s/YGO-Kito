@@ -441,7 +441,10 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
     if len(candidates) < limit:
         candidates.extend(c for c in proposals(task, deck, assets, limit=limit) if c not in candidates)
         candidates = candidates[:limit]
-    from .cb_effect_points import route_comparison_key, route_effect_points, select_verified_route
+    from .cb_effect_points import (
+        RESOURCE_SCORE, average_resource_score, resource_bundle, route_comparison_key,
+        route_effect_points, select_verified_route,
+    )
     theme=scoring_theme or 'material_summon'
     points=route_effect_points(theme)
     scores=[0.]*len(candidates);ranking='bounded_public_effect_material_proposals'
@@ -463,7 +466,6 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
         if 'nodes_expanded' in exploration:return exploration['nodes_expanded']>0
         return bool(native.get('responses'))  # legacy receipts need actual decisions
     attempts=[];verified_routes=[];random_endpoints=[];verify=verifier or verify_goal
-    resource_preferred = None
     comparison_key = None
     families={}
     for i,candidate in enumerate(candidates[len(planned):], start=len(planned)):
@@ -505,8 +507,7 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
                                           deadline=deadline)
             random_endpoints.append(dict(estimate, task=candidate.to_dict(), task_sha256=candidate.sha256,
                                          deck_sha256=before[1], native_mainline_verified='batches' in estimate))
-            if not verified or not any(endpoint.get('after_continuation', {}).get('hits', 0)
-                                       for endpoint in estimate.get('endpoints', ())):
+            if not verified or 'resource_score' not in estimate:
                 continue
         if verified:
             blocks=route_blocks(candidate.goal['route_goal'])
@@ -520,11 +521,22 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
                    'origin':'inferred_after_construction_gate'}
             if blind:
                 row['random_supply_profile'] = estimate['profile']
-                resource_preferred = row
             elif i >= len(planned) and comparison_key is None:
                 comparison_key = route_comparison_key(candidate.goal['route_goal'])
+            if i < len(planned):
+                if blind:
+                    value = estimate['resource_score']['after_continuation']
+                else:
+                    known_outputs = scope['known_outputs']
+                    target = candidate.goal['route_goal']['card_id']
+                    kept_hand = sum(item['quantity'] for item in known_outputs if item['zone'] == 'hand')
+                    spare = any(item['zone'] == 'monster' and item['card_id'] != target for item in known_outputs)
+                    value = average_resource_score({resource_bundle(True, kept_hand, spare): 1})
+                row['block_score'] = row['score']
+                row.update(score=value['score'], score_breakdown=value['score_breakdown'],
+                           score_minimum=value['minimum'], score_method=RESOURCE_SCORE)
             verified_routes.append(row)
-    selected, selection_rule = select_verified_route(verified_routes, resource_preferred)
+    selected, selection_rule = select_verified_route(verified_routes)
     routes = [selected] if selected is not None else []
     alternatives = [row for row in verified_routes if row is not selected]
     if before!=(task.sha256,digest(deck.to_dict())):raise ContractError('Basic CB inference cannot modify construction or its goal')

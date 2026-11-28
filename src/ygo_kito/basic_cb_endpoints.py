@@ -11,6 +11,8 @@ from functools import partial
 import random
 import time
 
+from .cb_effect_points import average_resource_score, resource_bundle, resource_points
+
 PROFILE = '2207-tearlaments-merrli-kitkallos-mill-3-5-v1'
 SAMPLES = 8192
 SEND_TO_GRAVE_OPTION = 1191  # Native system string ID for the offered send option.
@@ -60,6 +62,7 @@ class Trial:
         self.extra, self.rows = extra, rows
         self.hand, self.field, self.grave = Counter(), Counter(), Counter()
         self.used, self.results = set(), set()
+        self.best_resources = (0, 0, 0)
         if revive == RED:
             self.window(self.mill(2), inspect=False, more=False)
         self.field[revive] = 1
@@ -109,7 +112,7 @@ class Trial:
         double_eight = len(pending) == 2 and {RULK, DRAGO} <= fusions and bool(king)
         return fusions, double_eight
 
-    def log_field(self, fusions=(), double_eight=False):
+    def log_field(self, fusions, double_eight, shuffle_ready):
         bodies = self.field.total()
         four = self.field[SCHEIREN] + self.field[REINO]
         free_grave_hand = self.grave.total() + self.hand.total() - 1
@@ -122,21 +125,39 @@ class Trial:
         three_bodies = (bodies >= 3 or (bodies >= 2 and another_body)
                         or (bodies >= 1 and (double_eight or (instant and (snow or generic_fusion))
                             or (snow and generic_fusion and free_grave_hand >= 9))))
+        field_goals = set()
         if bodies >= 2 or (bodies == 1 and another_body):
             if IP in self.extra:
-                self.results.add(IP)
+                field_goals.add(IP)
             if ELF in self.extra and (self.field[MERRLI] or (IP in self.extra and three_bodies)):
-                self.results.add(ELF)
+                field_goals.add(ELF)
         if IP in self.extra and UNICORN in self.extra and three_bodies:
-            self.results.add(UNICORN)
+            field_goals.add(UNICORN)
         if four >= 2 or (four and (snow or instant or MUD in fusions)) or (
                 snow and (instant or (MUD in fusions and free_grave_hand >= 9))):
-            self.results.update(self.extra.keys() & RANK_FOUR)
+            field_goals.update(self.extra.keys() & RANK_FOUR)
         # Keep a level-8 Fusion for the Synchro. The other bodies make Elf,
         # which revives Orange (level 2 Tuner). A second level-8 can be spent on Elf.
         if {ELF, BARONNE} <= self.extra.keys() and self.field[MERRLI] and self.grave[ORANGE]:
             if (RULK in fusions or DRAGO in fusions) and (bodies >= 2 or double_eight or instant):
-                self.results.add(BARONNE)
+                field_goals.add(BARONNE)
+        self.results.update(field_goals)
+
+        # Score a feasible bundle inside this window. A forecast that may use
+        # hand or board materials cannot also credit those same resources.
+        hand = self.hand.total()
+        pick = resource_bundle(False, hand, bodies)
+        if field_goals or shuffle_ready or fusions - {KIT}:
+            pick = max(pick, (1, 0, 0), key=resource_points)
+        grave_terminal = (shuffle_ready or (self.grave[KIT] and bool(fusions & {RULK, DRAGO}))
+                          or (self.grave[BEAST] and bool(fusions & {WINDA, MUD}))
+                          or (self.grave[KING] and GRAPHA in fusions))
+        field_terminal = ((bodies >= 2 and (IP in field_goals or (self.field[MERRLI] and ELF in field_goals)))
+                          or (four >= 2 and bool(field_goals & RANK_FOUR)))
+        if grave_terminal or field_terminal:
+            spare = bodies if grave_terminal else bodies > 2
+            pick = max(pick, resource_bundle(True, hand, spare), key=resource_points)
+        self.best_resources = max(self.best_resources, pick, key=resource_points)
 
     def window(self, hits, *, inspect=True, more=True):
         now = set(hits) - self.used
@@ -198,11 +219,11 @@ class Trial:
             self.grave[cost] += 1
             self.field[REINO] += 1
             after.append(cost)
-        if self.grave[KELDO] or self.grave[MUDORA]:
-            if self.grave.total() > 1:
-                self.results.add(SHUFFLE)
+        shuffle_ready = bool((self.grave[KELDO] or self.grave[MUDORA]) and self.grave.total() > 1)
+        if shuffle_ready:
+            self.results.add(SHUFFLE)
         if inspect:
-            self.log_field(fusions, double_eight)
+            self.log_field(fusions, double_eight, shuffle_ready)
         if more:
             for trigger in EXTRA_MILLS:
                 if trigger in now and len(self.deck) >= 5:
@@ -234,6 +255,7 @@ class Trial:
 def sample_endpoints(stock, extra, revive, rows, *, trials, seed, deadline=None):
     rng = random.Random(seed)
     initial, extended = Counter(), Counter()
+    initial_resources, extended_resources = Counter(), Counter()
     count = 0
     for index in range(trials):
         if deadline is not None and index % 32 == 0 and time.monotonic() >= deadline:
@@ -241,11 +263,13 @@ def sample_endpoints(stock, extra, revive, rows, *, trials, seed, deadline=None)
         sim = Trial(stock, extra, revive, rng, rows)
         new = sim.window(sim.mill(8))
         initial.update(sim.results)
+        initial_resources[sim.best_resources] += 1
         sim.next_windows(new)
         sim.scheiren()
         extended.update(sim.results)
+        extended_resources[sim.best_resources] += 1
         count += 1
-    return initial, extended, count
+    return initial, extended, count, initial_resources, extended_resources
 
 def profile_candidates(task, deck, assets):
     """Bind the known 2207 line from today's candidate, not a saved deck or witness."""
@@ -375,7 +399,8 @@ def estimate_endpoints(deck, rows, native, *, deadline, samples=SAMPLES):
         return dict(profile=PROFILE, status='unestimated', reason='expected_native_supply_not_confirmed')
     stock, extra = list(deck.main), Counter(deck.extra)
     stock.remove(MERRLI)
-    first, extended, count = sample_endpoints(stock, extra, MERRLI, rows, trials=samples, seed=7, deadline=deadline)
+    first, extended, count, first_resources, extended_resources = sample_endpoints(
+        stock, extra, MERRLI, rows, trials=samples, seed=7, deadline=deadline)
     if not count:
         return dict(profile=PROFILE, status='unestimated', reason='inference_budget_exhausted', batches=batches)
 
@@ -400,4 +425,6 @@ def estimate_endpoints(deck, rows, native, *, deadline, samples=SAMPLES):
     return dict(profile=PROFILE, status='estimated' if count == samples else 'sample_budget_limited',
                 method='own_inventory_sampling', samples=count, deck_cards_before_mill=len(stock),
                 batches=batches, opening=[REINO], opponents_considered=False, full_random_routes_enumerated=False,
+                resource_score=dict(first_window=average_resource_score(first_resources),
+                                    after_continuation=average_resource_score(extended_resources)),
                 endpoints=endpoints)

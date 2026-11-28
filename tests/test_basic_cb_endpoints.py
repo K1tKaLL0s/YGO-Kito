@@ -1,12 +1,13 @@
 from copy import deepcopy
 from collections import Counter
 from types import SimpleNamespace
+import random
 import unittest
 
 from ygo_kito.basic_cb_endpoints import (
-    KIT, MERRLI, REINO, RULK, SCHEIREN, confirmed_supply, estimate_endpoints,
+    KAL, KIT, MERRLI, REINO, RULK, SCHEIREN, Trial, confirmed_supply, estimate_endpoints,
 )
-from ygo_kito.cb_effect_points import select_verified_route
+from ygo_kito.cb_effect_points import RESOURCE_SCORE, average_resource_score, select_verified_route
 
 
 def supply_receipt():
@@ -38,6 +39,29 @@ def supply_receipt():
 
 
 class BasicCBEndpointTest(unittest.TestCase):
+    def test_a_terminal_cannot_count_possible_hand_material_as_retained(self):
+        sim = Trial([], Counter((KIT, KAL, RULK)), MERRLI, random.Random(7), {})
+        sim.hand[REINO] = 2
+        sim.log_field({KAL}, False, False)
+        self.assertEqual(sim.best_resources, (0, 2, 1))
+        sim.log_field({RULK}, False, False)
+        self.assertEqual(sim.best_resources, (1, 2, 1))
+
+    def test_expected_score_uses_all_outcomes_and_changes_the_common_fork_choice(self):
+        mixed = average_resource_score({(1, 0, 0): 1, (0, 0, 1): 1})
+        start = dict(player=0, turn=1, requires_opening_hand=[REINO])
+        def row(kind, card_id, score, minimum):
+            return dict(score_method=RESOURCE_SCORE, score=score, score_minimum=minimum,
+                        task=dict(goal=dict(route_goal=dict(kind=kind, card_id=card_id, starting_conditions=start))))
+        fixed = row('fusion_summon', RULK, 1., 1.)
+        blind = row('effect_resolution', MERRLI, mixed['score'], mixed['minimum'])
+        self.assertEqual((mixed['score'], mixed['below_one_terminal']), (.625, .5))
+        self.assertEqual(select_verified_route([blind, fixed]), (fixed, 'common_fork_resource_score'))
+        blind['score'] = 1.
+        self.assertIs(select_verified_route([blind, fixed])[0], fixed)
+        blind['score'] = 1.1
+        self.assertIs(select_verified_route([blind, fixed])[0], blind)
+
     def test_higher_verified_score_changes_selection_within_the_same_objective(self):
         def row(score, target=RULK, opening=(REINO,)):
             return dict(score=score, task=dict(goal=dict(route_goal=dict(kind='fusion_summon',
