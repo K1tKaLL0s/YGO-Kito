@@ -14,6 +14,7 @@ import time
 from ygo_kito.build_contracts import DeckParts, digest
 from ygo_kito.coord_contracts import FeedbackPolicy
 from ygo_kito.coordinator import Coordinator
+from ygo_kito.coordinator_work import WorkGoals
 from ygo_kito.coordinator_model import (public_scope_features, public_scope_input, scope_input,
     FEATURE_VERSION, MECHANISM_FEATURE_VERSION)
 from ygo_kito.model_group import call, route_with_model
@@ -120,9 +121,13 @@ class CourseForecast:
         pending = self.value["pending_evaluation"]
         if pending is not None:
             job = call(self.host, "job.read", {"job_id": pending["job_id"], "with_result": True})
-            if job["state"] != "completed" or job["result"] is None:
+            if job["state"] == "pending" and pending.get("work_comparison"):
+                self.value["pending_evaluation"] = None
+                self.save()
+            elif job["state"] != "completed" or job["result"] is None:
                 raise ContractError("uncertain monitoring job preserved; inspect rather than replay")
-            self._consume_monitor_result(job["result"])
+            else:
+                self._consume_monitor_result(job["result"])
         else:
             self.save()
 
@@ -257,6 +262,12 @@ class CourseForecast:
                 return window["features"]
         scope, opponents = self._scope()
         features = self._public_features(task, deck, scope, opponents)
+        self.value["active_candidate"] = candidate_id
+        self.value["active_forecast"] = self._register_window(candidate_id, task, scope, features, self.course.stage())
+        self.save()
+        return features
+
+    def _register_window(self, candidate_id, task, scope, features, stage):
         scope_identity={"candidate":candidate_id,"scope":scope}
         if not self.policy._legacy_layout():scope_identity['policy_epoch']=self.policy.policy_epoch
         scope_key = digest(scope_identity)
@@ -268,15 +279,12 @@ class CourseForecast:
                 "candidate_id": candidate_id, "probability": prediction["probability"], "origin_role": "coordinator",
                 "model_sha256": prediction["model_sha256"], "calibration": "pending", "scope": scope})
             self.value["forecasts"][scope_key] = {"id": forecast["forecast_id"], "features": features,
-                "stage": self.course.stage(),
+                "stage": stage,
                 "snapshot": self._capture_window(forecast["forecast_id"]),
                 "admission_subject": {"task": task.to_dict(), "deck": self.course.deck.to_dict(),
                     "basic_cb": deepcopy((getattr(self.course,'construction',None) or {}).get('best',{}).get('basic_cb'))},
                 "registered_before_games": True, "training_matches_credited": 0}
-        self.value["active_candidate"] = candidate_id
-        self.value["active_forecast"] = self.value["forecasts"][scope_key]["id"]
-        self.save()
-        return features
+        return self.value["forecasts"][scope_key]["id"]
 
     def status(self):
         return self.host.forecast_status(self.value["active_forecast"])
@@ -367,9 +375,21 @@ class CourseForecast:
             allowed=['build_optimizer','stop']
         elif self.monitoring_due() and evaluation['status']=='admitted':
             allowed=['evaluate_duel','stop']
+        forecast_id = self.value["active_forecast"]
+        work_job = None
+        if max_units and "evaluate_duel" in allowed and isinstance(self.host, Coordinator):
+            windows = {row["id"]: row for row in self.value["forecasts"].values()}
+            work_job = WorkGoals(self.host).pending_evaluation(self.value["active_candidate"], windows)
+            if work_job is not None:
+                forecast_id = work_job["forecast_id"]
+                features = windows[forecast_id]["features"]
+                allowed, max_units = ["evaluate_duel"], 1
         decision, inference = route_with_model(self.host, self.course.models.coordinator,
-            self.value["active_candidate"], self.value["active_forecast"], max_units,
-            features=features, allowed_routes=allowed, max_units=max_units, task_ranker=self.task_ranker)
+            self.value["active_candidate"], forecast_id, max_units,
+            features=features, allowed_routes=allowed, max_units=max_units, task_ranker=self.task_ranker,
+            fixed_training=self._eligible_training_binding)
+        if work_job is not None and decision["action"] == "evaluate_duel":
+            decision["work_evaluation_job"] = work_job["job_id"]
         decision['training_feedback_review']=feedback
         decision['admission_signals']=deepcopy(signals);decision['eligibility']=eligibility
         decision['training_admission']=gate;decision['validation_admission']=evaluation
@@ -408,21 +428,48 @@ class CourseForecast:
             row["policy_review_goal_id"] = goal_id
         return report
 
-    def finish_cycle(self, plan, result, *, elapsed_seconds):
+    def finish_cycle(self, plan, result, *, elapsed_seconds, wait_seconds=None):
         return self.host.finish_cycle(plan["cycle_decision_seq"], executed_units=result["executed_units"],
-            elapsed_seconds=elapsed_seconds, paused=result["paused"], reason=result.get("reason"))
+            elapsed_seconds=elapsed_seconds, paused=result["paused"], reason=result.get("reason"), wait_seconds=wait_seconds)
 
-    def before_training(self):
+    def _training_binding(self):
+        course_id = self.course.config["course_id"]
+        match_id = (self.course.pending["state"].match_id if self.course.pending else
+                    course_id + "-train-" + str(sum(r["purpose"] == "train" for r in self.course.records) + 1))
+        return {"course_id": course_id, "match_id": match_id, "candidate_id": self.value["active_candidate"],
+                "forecast_id": self.value["active_forecast"], "task_sha256": self.course._task().sha256,
+                "deck_sha256": digest(canonical_deck(self.course.deck).to_dict()),
+                "ordered_deck_sha256": digest(self.course.deck.to_dict()),
+                "duel_model_sha256": self.course.models.versions()["duel"]}
+
+    def _eligible_training_binding(self):
+        pending = self.value["pending_training"]
+        if self.course.stage() == "bots-bo1" and (pending is None or pending.get("fixed_training_work") is not None):
+            return self._training_binding()
+        return None
+
+    def before_training(self, fixed_work=None):
         self.require_formal_duel('train')
         if self.monitoring_due():raise CoursePolicyBlocked('Frozen observation is due before the next training sample')
         self.before()
         scope, opponents = self._scope()
         features = self._public_features(self.course._task(), canonical_deck(self.course.deck), scope, opponents)
+        binding = self._training_binding()
+        if fixed_work is not None and fixed_work["binding"] != binding:
+            raise ContractError("fixed-deck training needs its dispatched match, deck and policy")
         if self.status()["mandatory_rebuild"]:
             raise ContractError("mandatory reconstruction blocks ordinary training")
         if self.value["pending_training"] is not None:
+            pending = self.value["pending_training"]
+            old_work = pending.get("fixed_training_work")
+            if old_work != fixed_work:
+                raise ContractError("cannot replace the work assigned to an open course observation")
             if self.course.pending is not None and self.course.pending["state"].match_id == self.value["pending_training"]["match_id"]:
                 return  # Resume the already sealed course transaction exactly once.
+            if (fixed_work is not None and pending["scope"] == scope
+                    and not any(r["match_id"] == binding["match_id"] for r in self.course.records)
+                    and not any((self.course.root / name).exists() for name in ("in-flight.json", "feedback-in-flight.json"))):
+                return  # The prior authorized invocation stopped before starting this reserved match.
             # An explicit source-only migration may preserve an observation
             # sealed before adapter construction failed, before any game ran.
             pending=self.value['pending_training']
@@ -444,15 +491,15 @@ class CourseForecast:
                         not any((self.course.root/name).exists() for name in ('in-flight.json','feedback-in-flight.json'))):
                     return  # Preserve the original sample/context; do not seal a new baseline.
             raise ContractError("unclosed training observation preserved")
-        match_id = (self.course.pending["state"].match_id if self.course.pending else
-            self.course.config["course_id"] + "-train-" + str(sum(r["purpose"] == "train" for r in self.course.records) + 1))
         context = call(self.host, "route.context", {"candidate_id": self.value["active_candidate"],
             "forecast_id": self.value["active_forecast"], "remaining_tasks": 1})["context"]
-        self.value["pending_training"] = {"match_id": match_id, "features": features, "context": context,
-            "scope": scope, "duel_model_sha256": self.course.models.versions()["duel"],
-            "forecast_id":self.value['active_forecast'],
-            "candidate_id":self.value['active_candidate'],"task_sha256":self.course._task().sha256,
-            "deck_sha256":digest(canonical_deck(self.course.deck).to_dict())}
+        self.value["pending_training"] = {"features": features, "context": context, "scope": scope,
+            **{key: binding[key] for key in ("match_id", "duel_model_sha256", "forecast_id", "candidate_id",
+                                           "task_sha256", "deck_sha256")}}
+        if fixed_work is not None:
+            self.value["pending_training"]["fixed_training_work"] = fixed_work
+            self.value["pending_training"]["comparison_before_forecast_id"] = self._register_window(
+                binding["candidate_id"], self.course._task(), scope, features, self.course.stage())
         self.save()
 
     def require_formal_duel(self,purpose='train'):
@@ -489,6 +536,9 @@ class CourseForecast:
         record = next((r for r in self.course.records if r["match_id"] == pending["match_id"]), None)
         if record is None:
             return
+        fixed_work = pending.get("fixed_training_work")
+        work_status, work_result = "needs_inspection", {"match_id": record["match_id"],
+            "reason": "training_match_failed_or_uncertain"}
         if not record["complete"]:
             censored=next((r for r in record.get('receipts',[]) if
                 r.get('kind')=='course-small-game-host-receipt' and r.get('status')=='compute_truncated'),None)
@@ -505,6 +555,9 @@ class CourseForecast:
                     'resource_boundary':deepcopy(censored.get('resource_boundary')),
                     'partial_game':deepcopy(censored.get('partial_game')),
                     'outcome_label':None,'construction_quality_label':False,'used_for_training_labels':False})
+                work_status, work_result = "waiting_evidence", {"match_id": record["match_id"],
+                    "reason": "compute_truncated", "model_update_completed": False,
+                    "resource_boundary": censored.get("resource_boundary")}
             else:
                 self.value.setdefault("failed_training_observations", []).append(pending)
         else:
@@ -517,6 +570,25 @@ class CourseForecast:
             if receipt["sample_policy_sha256"] != pending["duel_model_sha256"]:
                 raise ContractError("training label actor differs from the pre-game scope")
             artifact = self.course.data_index.artifact(artifact_id, for_training=True)
+            if fixed_work is not None:
+                binding = fixed_work["binding"]
+                new_version = self.course.models.versions()["duel"]
+                if (digest(self.course.deck.to_dict()) != binding["ordered_deck_sha256"]
+                        or self.course._task().sha256 != binding["task_sha256"] or new_version == binding["duel_model_sha256"]):
+                    raise ContractError("committed training has no matching fixed-deck weight change")
+                work_status, work_result = "trained_waiting_comparison", {
+                    "match_id": record["match_id"], "artifact_id": artifact_id, "artifact_sha256": artifact["payload_sha256"],
+                    "model_update_completed": True, "duel_model_after_sha256": new_version,
+                    "actor_policy_before_sha256": pending["scope"]["actor_policy_sha256"],
+                    "actor_policy_after_sha256": self._actor_identity(), "update": receipt["update"], "comparison": None}
+                post_scope = dict(pending["scope"], actor_policy_sha256=work_result["actor_policy_after_sha256"])
+                opponents = {row["opponent_id"]: canonical_deck(self.course.bots[row["opponent_id"]]["deck"])
+                             for row in post_scope["opponents"]}
+                task = self.course._task()
+                post_features = self._public_features(task, canonical_deck(self.course.deck), post_scope, opponents)
+                work_result["comparison_before_forecast_id"] = pending["comparison_before_forecast_id"]
+                work_result["comparison_after_forecast_id"] = self._register_window(
+                    binding["candidate_id"], task, post_scope, post_features, record["stage"])
             if artifact_id not in self.value["trained_artifacts"]:
                 row = {"context": pending["context"], "scope_features": pending["features"], "route_label": None,
                     "forecast_target": float(record["winner"] == "actor"), "provenance": {
@@ -539,8 +611,13 @@ class CourseForecast:
                     obligations.append({'training_match_id':record['match_id'],'forecast_id':forecast_id,
                         'candidate_id':pending.get('candidate_id'),'task_sha256':pending.get('task_sha256'),
                         'deck_sha256':pending.get('deck_sha256'),'outcome_quality_label':None})
+        if fixed_work is not None:
+            self.save()  # Retain registered snapshots if the ledger commit must be retried.
+            WorkGoals(self.host).finish_fixed_training(fixed_work["execution_id"], fixed_work["binding"],
+                                                       work_status, work_result)
         self.value["pending_training"] = None
         self.save()
+        return work_status if fixed_work is not None else None
 
     def construction_completed(self, *, review=None):
         self.before()  # A construction call cannot acknowledge/erase an alert.
@@ -563,7 +640,9 @@ class CourseForecast:
             self.value.setdefault("resolutions", []).append(result["result"])
             self.save()
 
-    def evaluate(self, max_matches, *, budget=None, decision_seq=None):
+    def evaluate(self, max_matches, *, budget=None, decision_seq=None, work_job=None):
+        if work_job is not None:
+            return self._evaluate_queued_job(work_job, budget, decision_seq)
         completed = 0
         for _ in range(max_matches):
             if self.stop is not None and self.stop.exists():
@@ -614,10 +693,38 @@ class CourseForecast:
                 break
         return completed
 
+    def _evaluate_queued_job(self, job_id, budget, decision_seq):
+        if self.stop is not None and self.stop.exists():
+            return 0
+        self.require_formal_duel('validation')
+        if self.value["pending_evaluation"] is not None:
+            raise ContractError("uncertain monitoring job cannot be replayed")
+        job = call(self.host, "job.read", {"job_id": job_id})
+        models = self._window_models(job["forecast_id"])
+        if budget is not None:
+            budget.check("before_work_comparison", required=models.duel.config.episode_seconds)
+        if not 0 <= job["seed"] < len(self.course.config["evaluation_pairs"]["validation"]):
+            raise ContractError("work evaluation seed must select an existing held-out BO1 scene")
+        job = call(self.host, "job.schedule", {key: job[key] for key in ("job_id", "forecast_id", "seed", "purpose")}
+                   | {"cycle_decision_seq": decision_seq})
+        self.value["pending_evaluation"] = {"job_id": job_id, "work_comparison": True}
+        self.save()
+        worker = Coordinator(self.host.path, self.policy, role="duel_worker", source=self.host.source, assets=self.host.assets)
+        leased = call(worker, "job.claim", {"job_id": job_id, "worker_id": "course-monitor"})
+        self._evaluation_budget = budget
+        result = self._run_monitor_job(leased, scene=leased["seed"])
+        row = {"result_id": job_id + "-result", "job_id": job_id, "worker_id": "course-monitor",
+               "forecast_id": job["forecast_id"], "candidate_id": job["candidate_id"], "scope_sha256": job["scope_sha256"],
+               "source": self.host.source, "unit": job["scope"]["unit"], **result}
+        call(worker, "results.append", {"results": [row]})
+        self._consume_monitor_result(row)
+        return 1
+
     def _consume_monitor_result(self, row):
-        if self.value["pending_evaluation"] != {"job_id": row["job_id"]}:
+        pending = self.value["pending_evaluation"]
+        if pending is None or pending["job_id"] != row["job_id"]:
             raise ContractError("collected evaluation differs from the pending job")
-        if self.policy.terminal_matches_only:
+        if self.policy.terminal_matches_only and not pending.get("work_comparison"):
             self.value["monitor_job_cursor"] = self.value.get("monitor_job_cursor", 0) + 1
             if row["core_terminal_received"] and row["outcome"] in ("win", "loss", "draw") and row["diagnosis"] == "none":
                 receipts = self.value.setdefault("monitor_obligation_receipts", [])
@@ -631,7 +738,7 @@ class CourseForecast:
         self.value["pending_evaluation"] = None
         self.save()
 
-    def _run_monitor_job(self, job):
+    def _run_monitor_job(self, job, *, scene=None):
         """Existing frozen adapter; no training credit and no prediction labels."""
         from ygo_kito.course_game_adapter import CourseGameAdapter, CourseBotRuntime
         from ygo_kito.match_runner import MatchState, MatchParticipant, ModelSideboardPolicy, keep_side, FirstOrderPolicy
@@ -663,6 +770,9 @@ class CourseForecast:
             binding,
             "actor" if job["actor_seat"] == 0 else "opponent", adapter_revision=self.course.assets.adapter_revision)
         receipts, started = [], time.monotonic()
+        schedule = tuple(map(tuple, self.course.config["evaluation_pairs"]["validation"]))
+        opponent_seed = (_monitor_opponent_seed(job) if scene is None else
+                         int(digest([job["candidate_id"], job["opponent"], job["actor_seat"], schedule[scene]])[:16], 16) % (2**63 - 1))
         with self._frozen_models(models):
             while True:
                 if match.status == "awaiting_sideboards":
@@ -679,12 +789,12 @@ class CourseForecast:
                 runtime = {"bot_runtime": bot["runtime"]} if isinstance(bot["runtime"], CourseBotRuntime) else {"model_runtime": bot["runtime"]}
                 if "model_runtime" in runtime and bot["runtime"].policy_mode == "sample":
                     import torch
-                    runtime["opponent_policy_rng"] = torch.Generator(device="cpu").manual_seed(_monitor_opponent_seed(job))
+                    runtime["opponent_policy_rng"] = torch.Generator(device="cpu").manual_seed(opponent_seed)
+                cursor = self.value["monitor_cursor"] if scene is None else scene
                 adapter = CourseGameAdapter(assets=self.course.assets, match_state=match, actor_participant_id="actor",
                     trainer=models.duel, adapter_session=models.sessions.get("duel"), **runtime,
                     data_index=self.course.data_index, experiment_id=self.course.config["course_id"], purpose="validation",
-                    policy_rng=models.policy_rng, evaluation_pairs=tuple(map(tuple, self.course.config["evaluation_pairs"]["validation"])),
-                    evaluation_cursor=self.value["monitor_cursor"],
+                    policy_rng=models.policy_rng, evaluation_pairs=schedule, evaluation_cursor=cursor,
                     observed_bot_source_review=self.course.models.binding.get('observed_bot_source_review'),
                     admission_task=task,admission_basic_cb=basic_cb,
                     comparison_policy=self.comparison_policy)
@@ -692,7 +802,8 @@ class CourseForecast:
                 result = adapter(spec)
                 match.record_game(spec, result)
                 receipts.append(deepcopy(adapter.last_receipt))
-                self.value["monitor_cursor"] += 1  # Failed attempts cannot reuse seeds.
+                if scene is None:
+                    self.value["monitor_cursor"] += 1  # Failed attempts cannot reuse ordinary monitor seeds.
                 self.save()
                 if job["scope"]["unit"] == "BO1":
                     break
@@ -718,6 +829,8 @@ class CourseForecast:
                    if r["status"] == "completed" and "tactical_review" in r]
         if reviews:
             result["game_reviews"] = reviews
+        if scene is not None and outcome in ("win", "loss", "draw") and diagnosis == "none":
+            result["scenario_sha256"] = digest([schedule[scene], opponent_seed, [r["profile_sha256"] for r in receipts]])
         if self.policy.terminal_matches_only:
             result['core_terminal_received']=bool(receipts and outcome in ('win','loss','draw') and diagnosis=='none')
             if censored is not None:

@@ -51,7 +51,7 @@ def call(host, method, params=None, ident="pipeline-request"):
 
 
 def route_with_model(host, model, candidate_id, forecast_id, remaining, *,
-                     features=None, allowed_routes=None, max_units=None, task_ranker=None):
+                     features=None, allowed_routes=None, max_units=None, task_ranker=None, fixed_training=None):
     scope = {"candidate_id": candidate_id, "forecast_id": forecast_id, "remaining_tasks": remaining}
     if features is None:
         context = call(host, "route.context", scope)["context"]
@@ -97,7 +97,8 @@ def route_with_model(host, model, candidate_id, forecast_id, remaining, *,
 
     allowed = list(CYCLE_ROUTES if allowed_routes is None else allowed_routes)
     cap = remaining if max_units is None else min(remaining, max_units)
-    result = host.plan_cycle(dict(scope, advisory=None, allowed_routes=allowed, max_units=cap), select)
+    result = host.plan_cycle(dict(scope, advisory=None, allowed_routes=allowed, max_units=cap), select,
+                             fixed_training=fixed_training)
     return result, advice
 
 

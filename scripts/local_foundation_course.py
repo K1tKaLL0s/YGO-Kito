@@ -49,7 +49,7 @@ def execute_cycle(course, forecasts, construction, base, target, stop, status, m
     started = time.monotonic()
     result = _execute_planned_cycle(course, forecasts, construction, base, target, stop, status, plan, unit_boundary)
     if "cycle_decision_seq" in plan:
-        forecasts.finish_cycle(plan, result, elapsed_seconds=time.monotonic() - started)
+        forecasts.finish_cycle(plan, result, elapsed_seconds=time.monotonic() - started, wait_seconds=started - planned_at)
     return result
 
 
@@ -93,7 +93,11 @@ def _execute_planned_cycle(course, forecasts, construction, base, target, stop, 
                 return {'action':action,'executed_units':executed,'paused':True,'reason':'insufficient_training_game_reserve'}
             try:
                 forecasts.require_formal_duel('train')
-                forecasts.before_training()
+                fixed_work = plan.get('fixed_training_work')
+                if fixed_work is None:
+                    forecasts.before_training()
+                else:
+                    forecasts.before_training(fixed_work)
                 course.run(1)
             except TrainingAdmissionDeferred as error:
                 if not any((course.root/name).exists() for name in ('in-flight.json','feedback-in-flight.json')):
@@ -102,11 +106,15 @@ def _execute_planned_cycle(course, forecasts, construction, base, target, stop, 
                 raise
             publish_course_status(status,'saved_training_game_boundary',course,
                 action=action,executed_units=executed,allocated_units=allocated)
-            forecasts.train_closed_outcomes()
+            work_status = forecasts.train_closed_outcomes()
+            if fixed_work is not None and work_status is None:
+                return {'action':action,'executed_units':0,'paused':True,'reason':'fixed_training_match_not_closed'}
         elif action == 'evaluate_duel':
             evaluation_options = {"budget": budget}
             if "cycle_decision_seq" in plan:
                 evaluation_options["decision_seq"] = plan["cycle_decision_seq"]
+            if "work_evaluation_job" in plan:
+                evaluation_options["work_job"] = plan["work_evaluation_job"]
             try: actual=forecasts.evaluate(1, **evaluation_options)
             except TrainingAdmissionDeferred as error:
                 if not any((course.root/name).exists() for name in ('in-flight.json','feedback-in-flight.json')):

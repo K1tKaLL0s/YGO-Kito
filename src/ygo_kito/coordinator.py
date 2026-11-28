@@ -27,7 +27,7 @@ PERMISSIONS = {"monitor": READ,
                "build_goal": READ | {"handoff.submit", "forecast.register"},
                "build_optimizer": READ | {"handoff.submit", "forecast.register"},
                "coordinator": READ | {"handoff.submit", "forecast.register", "job.schedule", "route", "rebuild.resolve",
-                                      "usage.role.register", "goal.submit", "work.dispatch", "ranking.dataset"},
+                                      "usage.role.register", "goal.submit", "work.dispatch", "work.training.compare", "ranking.dataset"},
                "duel_worker": {"job.read", "job.claim", "results.append"}}
 
 
@@ -392,7 +392,7 @@ class Coordinator:
         rows = array(params["results"], "results")
         integer(len(rows), "result batch size", 1, 1000)
         affected = set()
-        optional = {"game_reviews"}
+        optional = {"game_reviews", "scenario_sha256"}
         if self.policy.terminal_matches_only:
             optional |= {"core_terminal_received", "termination_kind", "sample_completed",
                          "model_update_started", "model_update_completed"}
@@ -405,6 +405,8 @@ class Coordinator:
                 member(d["outcome"], "duel outcome", OUTCOMES + (('compute_truncated',) if self.policy.terminal_matches_only else ()))
                 member(d["diagnosis"], "duel diagnosis", ("none", "unknown", "operation_error", "system_error", "construction_unstable"))
                 sha256(d["audit_sha256"])
+                if "scenario_sha256" in d:
+                    sha256(d["scenario_sha256"])
                 if self.policy.terminal_matches_only:
                     if type(d.get('core_terminal_received')) is not bool:
                         raise ContractError('new policy results require an explicit native terminal boundary')
@@ -540,27 +542,29 @@ class Coordinator:
                               (d["candidate_id"], d["candidate_id"]))
             return [json.loads(row[0]) for row in rows]
 
-    def plan_cycle(self, params, selector):
+    def plan_cycle(self, params, selector, *, fixed_training=None):
         """Select with the trusted in-process model under the ledger's current guards."""
         if self.role != "coordinator":
             raise ContractError("only the coordinator host can select a cycle")
-        return self._route(params, selector=selector)
+        return self._route(params, selector=selector, fixed_training=fixed_training)
 
-    def _route(self, params, *, selector=None):
+    def _route(self, params, *, selector=None, fixed_training=None):
         d = fields(params, {"candidate_id", "forecast_id", "remaining_tasks", "advisory"}, {"allowed_routes", "max_units"})
         with self._db() as db, db:
             db.execute("BEGIN IMMEDIATE")
-            event = self._route_decision(db, d, selector)
+            event = self._route_decision(db, d, selector, fixed_training=fixed_training)
             seq = self._event(db, event)
             return dict(event, cycle_decision_seq=seq) if selector is not None else event
 
-    def _route_decision(self, db, d, selector):
+    def _route_decision(self, db, d, selector, *, fixed_training=None):
+        from .coordinator_work import fixed_training_candidate, reserve_fixed_training
+
         context, candidate, status = self._route_state(db, d)
         required, warning = context["rebuild_required"], context["warning"]
         rebuild_eligible = bool(required and self._rebuild_validation_eligible(db, d["candidate_id"]))
         action, reason = rule_route(context)
         mode, units = "rule_authoritative", min(1, d["remaining_tasks"])
-        advisory, cycle = d["advisory"], None
+        advisory, cycle, training_candidate = d["advisory"], None, None
         learned = selector is not None or (isinstance(advisory, dict) and advisory.get("mode") == "learned_control")
         if learned:
             cap = integer(d.get("max_units", d["remaining_tasks"]), "host allocation cap", 0, d["remaining_tasks"])
@@ -573,6 +577,15 @@ class Coordinator:
             limits = {route: min(cap, max(0, evaluation_left)) if route == "evaluate_duel" else cap
                       for route in allowed if route != "stop" and selectable}
             limits = {route: limit for route, limit in limits.items() if limit > 0}
+            if fixed_training is not None and "train_duel" in limits:
+                training_candidate = fixed_training_candidate(db, fixed_training)
+                if training_candidate is not None:
+                    binding = training_candidate[2]
+                    for key, expected in (("candidate_id", d["candidate_id"]), ("forecast_id", d["forecast_id"]),
+                                          ("task_sha256", candidate["task_sha256"]), ("deck_sha256", candidate["deck_sha256"])):
+                        if binding[key] != expected:
+                            raise ContractError("fixed training differs from the current course scope")
+                    allowed, cap, limits = ["train_duel"], 1, {"train_duel": 1}
         if selector is not None:
             advisory, cycle = selector(context, allowed, cap, limits)
         if advisory is not None:
@@ -616,6 +629,9 @@ class Coordinator:
                  "source": self.source, "mode": mode, "budget_units": 0 if action == "stop" else units, "context": context,
                  "action": action, "reason": reason, "advisory": advisory, "rebuild_required": required,
                  "rebuild_validation_eligible": rebuild_eligible}
+        if training_candidate is not None and action == "train_duel":
+            assigned = reserve_fixed_training(db, training_candidate)
+            event["fixed_training_work"] = {key: assigned[key] for key in ("execution_id", "goal_id", "revision", "binding")}
         if cycle is not None:
             event["cycle"] = dict(cycle, task_sha256=candidate["task_sha256"], deck_sha256=candidate["deck_sha256"],
                                   scope_sha256=status["scope_sha256"] if status else None,
@@ -632,7 +648,7 @@ class Coordinator:
             raise ContractError("cycle decision not found")
         return decision
 
-    def finish_cycle(self, decision_seq, *, executed_units, elapsed_seconds, paused, reason=None):
+    def finish_cycle(self, decision_seq, *, executed_units, elapsed_seconds, paused, reason=None, wait_seconds=None):
         if self.role != "coordinator":
             raise ContractError("only the coordinator host can record a cycle receipt")
         if (type(elapsed_seconds) not in (int, float) or not math.isfinite(elapsed_seconds)
@@ -640,6 +656,8 @@ class Coordinator:
             raise ContractError("invalid measured cycle receipt")
         if reason is not None:
             text(reason, "cycle pause reason")
+        if wait_seconds is not None and (type(wait_seconds) not in (int, float) or not math.isfinite(wait_seconds) or wait_seconds < 0):
+            raise ContractError("invalid measured cycle wait")
         with self._db() as db, db:
             db.execute("BEGIN IMMEDIATE")
             decision = self._cycle_decision(db, decision_seq)
@@ -656,6 +674,8 @@ class Coordinator:
             payload = {"event": "cycle_receipt", "decision_seq": decision_seq, "source": self.source,
                        "executed_units": executed_units, "elapsed_seconds": float(elapsed_seconds),
                        "paused": paused, "reason": reason, "evaluation_result_ids": result_ids}
+            if wait_seconds is not None:
+                payload["wait_seconds"] = float(wait_seconds)
             encoded = canonical_json(payload)
             db.execute("CREATE TABLE IF NOT EXISTS cycle_receipts("
                        "decision_seq INTEGER PRIMARY KEY REFERENCES decisions(seq), payload TEXT NOT NULL)")
@@ -663,8 +683,12 @@ class Coordinator:
             if existing is None:
                 db.execute("INSERT INTO cycle_receipts VALUES(?,?)", (decision_seq, encoded))
                 self._event(db, payload)
-            elif existing["payload"] != encoded:
-                raise ContractError("cycle receipt conflict")
+            else:
+                saved = json.loads(existing["payload"])
+                comparable = saved if wait_seconds is not None else {key: value for key, value in saved.items() if key != "wait_seconds"}
+                if comparable != payload:
+                    raise ContractError("cycle receipt conflict")
+                return saved
         return payload
 
     def _ranking_dataset(self, params):
@@ -677,19 +701,26 @@ class Coordinator:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='cycle_receipts'").fetchone():
                 raise ContractError("cycle execution receipts are unavailable")
             for value in rows:
-                pair = fields(value, {"comparison_id", "preferred_seq", "other_seq", "budget_seconds", "evidence_sha256"})
+                pair = fields(value, {"comparison_id", "preferred_seq", "other_seq", "budget_seconds", "evidence_sha256"},
+                              {"resolved_problems"})
                 ident = identifier(pair["comparison_id"])
                 sha256(pair["evidence_sha256"])
                 budget = pair["budget_seconds"]
                 if type(budget) not in (int, float) or not math.isfinite(budget) or budget <= 0 or ident in comparisons:
                     raise ContractError("comparisons require a unique ID and a finite positive budget")
                 left, right = (self._cycle_decision(db, pair[key]) for key in ("preferred_seq", "other_seq"))
-                binding_keys = ("task_sha256", "deck_sha256", "scope_sha256", "feature_version", "scope_features")
+                binding_keys = ("task_sha256", "deck_sha256", "scope_sha256", "feature_version", "scope_features",
+                                "allowed_routes", "max_units", "limits")
                 if left["context"] != right["context"] or any(left["cycle"][key] != right["cycle"][key] for key in binding_keys):
                     raise ContractError("comparable work must share the frozen goal and decision inputs")
                 preferred, other = (row["cycle"]["selected"] for row in (left, right))
                 if (preferred["unit"], preferred["units"]) == (other["unit"], other["units"]):
                     raise ContractError("comparison requires distinct work proposals")
+                for decision in (left, right):
+                    eligible = [{key: entry[key] for key in ("route", "units", "unit")}
+                                for entry in decision["cycle"]["candidates"]]
+                    if preferred not in eligible or other not in eligible:
+                        raise ContractError("both work proposals must be eligible in each frozen decision")
                 receipts = []
                 for key, decision in zip(("preferred_seq", "other_seq"), (left, right), strict=True):
                     found = db.execute("SELECT payload FROM cycle_receipts WHERE decision_seq=?", (pair[key],)).fetchone()
@@ -699,12 +730,21 @@ class Coordinator:
                             or not 0 < receipt["elapsed_seconds"] <= budget):
                         raise ContractError("both proposals require completed execution receipts under the shared budget")
                     receipts.append(receipt)
+                evidence = {"comparison_id": ident, "preferred_result_id": "cycle-" + str(pair["preferred_seq"]),
+                            "other_result_id": "cycle-" + str(pair["other_seq"]), "budget_seconds": budget,
+                            "preferred_seconds": receipts[0]["elapsed_seconds"], "other_seconds": receipts[1]["elapsed_seconds"],
+                            "evidence_sha256": pair["evidence_sha256"],
+                            "cohort_sha256": self._row(db, "candidates", left["candidate_id"])["goal_key"]}
+                if "resolved_problems" in pair:
+                    resolved = fields(pair["resolved_problems"], {"preferred", "other"})
+                    if any("wait_seconds" not in receipt for receipt in receipts):
+                        raise ContractError("holdout evaluation needs a measured wait for both proposals")
+                    evidence["observations"] = {
+                        arm: {"resolved_problems": integer(resolved[arm], "number of resolved problems", 0, 10000),
+                              "wait_seconds": receipt["wait_seconds"]}
+                        for arm, receipt in zip(("preferred", "other"), receipts, strict=True)}
                 pairs.append({"context": left["context"], "scope_features": left["cycle"]["scope_features"],
-                              "preferred": preferred, "other": other,
-                              "evidence": {"comparison_id": ident, "preferred_result_id": "cycle-" + str(pair["preferred_seq"]),
-                                           "other_result_id": "cycle-" + str(pair["other_seq"]), "budget_seconds": budget,
-                                           "preferred_seconds": receipts[0]["elapsed_seconds"],
-                                           "other_seconds": receipts[1]["elapsed_seconds"], "evidence_sha256": pair["evidence_sha256"]}})
+                              "preferred": preferred, "other": other, "evidence": evidence})
                 comparisons.add(ident)
         return {"schema_version": 1, "source": self.source, "pairs": pairs}
 
@@ -746,9 +786,10 @@ class Coordinator:
                 result = self._usage_roles(params)
             elif method == "ranking.dataset":
                 result = self._ranking_dataset(params)
-            elif method in ("goal.submit", "goal.read", "work.dispatch"):
+            elif method in ("goal.submit", "goal.read", "work.dispatch", "work.training.compare"):
                 work = WorkGoals(self)
-                result = {"goal.submit": work.submit, "goal.read": work.read, "work.dispatch": work.dispatch}[method](params)
+                result = {"goal.submit": work.submit, "goal.read": work.read, "work.dispatch": work.dispatch,
+                          "work.training.compare": work.compare_training}[method](params)
             elif method == "result.read":
                 fields(params, {"result_id"})
                 with self._db() as db:

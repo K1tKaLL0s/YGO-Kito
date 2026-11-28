@@ -14,7 +14,7 @@ from .coordinator_model import (MECHANISM_SCOPE_WIDTH, SCOPE_IDENTITY_WIDTH, SCO
                                 context_tensor, scope_input)
 from .device import resolve_device
 from .duel_model import parameter_digest
-from .validation import ContractError, array, fields, integer, member
+from .validation import ContractError, array, fields, integer, member, strings
 
 FEATURE_VERSION = "coordinator-cycle-task-v1"
 INPUT_WIDTH = 14 + SCOPE_WIDTH - SCOPE_IDENTITY_WIDTH + 1 + MECHANISM_SCOPE_WIDTH + len(CYCLE_UNITS) + 2
@@ -41,18 +41,61 @@ def _task_features(context, scope, task):
 
 def _comparison(value):
     fields(value, {"comparison_id", "preferred_result_id", "other_result_id",
-                   "budget_seconds", "preferred_seconds", "other_seconds"}, {"evidence_sha256"})
+                   "budget_seconds", "preferred_seconds", "other_seconds"},
+           {"evidence_sha256", "cohort_sha256", "observations"})
     for key in ("comparison_id", "preferred_result_id", "other_result_id"):
         identifier(value[key])
     if value["preferred_result_id"] == value["other_result_id"]:
         raise ContractError("pair requires two distinct executed results")
     if "evidence_sha256" in value:
         sha256(value["evidence_sha256"])
+    if "cohort_sha256" in value:
+        sha256(value["cohort_sha256"])
     budget, preferred, other = (value[key] for key in ("budget_seconds", "preferred_seconds", "other_seconds"))
     if any(type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0
            for seconds in (budget, preferred, other)) or max(preferred, other) > budget:
         raise ContractError("paired results must have observed costs within the same time budget")
     return value["comparison_id"]
+
+
+def compare_heldout(training, heldout, *, fixed_order, steps):
+    if set(strings(fixed_order, "fixed schedule route")) != CYCLE_UNITS.keys():
+        raise ContractError("fixed schedule must give a predetermined order of all positive-budget routes")
+    if training["source"] != heldout["source"]:
+        raise ContractError("training and holdout must use the same evidence source")
+    train_cohorts = {p["evidence"]["cohort_sha256"] for p in training["pairs"]}
+    test_cohorts = {p["evidence"]["cohort_sha256"] for p in heldout["pairs"]}
+    if not test_cohorts or train_cohorts & test_cohorts:
+        raise ContractError("holdout must exclude every training hard-goal cohort")
+    ranker = CoordinatorTaskRanker.fit(training, steps=steps)
+    totals = {name: {"correct_choices": 0, "resolved_problems": 0, "elapsed_seconds": 0., "wait_seconds": 0.}
+              for name in ("ranker", "fixed")}
+    choices = []
+    for pair in heldout["pairs"]:
+        evidence = pair["evidence"]
+        if "observations" not in evidence:
+            raise ContractError("holdout outcomes require adjudicated resolved problems and measured waits")
+        arms = ("preferred", "other")
+        tasks = [pair[arm] for arm in arms]
+        fixed = min(range(2), key=lambda i: (fixed_order.index(tasks[i]["route"]), tasks[i]["units"]))
+        scores = ranker.score(pair["context"], pair["scope_features"], tasks)
+        ranked = fixed if scores[0] == scores[1] else int(scores[1] > scores[0])
+        for method, index in (("ranker", ranked), ("fixed", fixed)):
+            arm = arms[index]
+            observed = evidence["observations"][arm]
+            totals[method]["correct_choices"] += int(arm == "preferred")
+            totals[method]["resolved_problems"] += observed["resolved_problems"]
+            totals[method]["elapsed_seconds"] += evidence[arm + "_seconds"]
+            totals[method]["wait_seconds"] += observed["wait_seconds"]
+        choices.append({"comparison_id": evidence["comparison_id"], "ranker": arms[ranked], "fixed": arms[fixed]})
+    for total in totals.values():
+        total["selection_quality"] = total["correct_choices"] / len(choices)
+        total["problems_per_hour"] = 3600 * total["resolved_problems"] / (total["elapsed_seconds"] + total["wait_seconds"])
+        total["mean_wait_seconds"] = total["wait_seconds"] / len(choices)
+    report = {"source": ranker.source, "training_pairs": len(training["pairs"]), "holdout_pairs": len(choices),
+              "training_cohorts": len(train_cohorts), "holdout_cohorts": len(test_cohorts), "fixed_order": fixed_order,
+              "trained_model_sha256": parameter_digest(ranker.model), "totals": totals, "choices": choices}
+    return ranker, report
 
 
 class CoordinatorTaskRanker:

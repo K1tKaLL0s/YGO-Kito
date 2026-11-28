@@ -97,7 +97,7 @@ class HostConstructionBackend:
         self._closed = False
 
     @classmethod
-    def from_config(cls, workspace, native_root, value):
+    def from_config(cls, workspace, native_root, value, *, assets_factory=None):
         config = fields(value, {"intent_model", "binding_data"}, {"logic_checkpoint", "runtime"})
         workspace = Path(workspace).resolve()
         paths = {name: _workspace_file(workspace, config[name]) for name in config.keys() - {'runtime'}}
@@ -106,9 +106,10 @@ class HostConstructionBackend:
         except (OSError, ContractError) as error:
             raise ConstructionUnavailable("host intent model is missing or invalid") from error
 
-        def assets_factory():
-            from .build_pipeline import BuildAssets
-            return BuildAssets(native_root)
+        if assets_factory is None:
+            def assets_factory():
+                from .build_pipeline import BuildAssets
+                return BuildAssets(native_root)
 
         backend = cls(classifier, assets_factory=assets_factory, logic_checkpoint=paths.get("logic_checkpoint"),
                       runtime=config.get('runtime'))
@@ -404,6 +405,7 @@ class HostConstructionBackend:
                         iteration=continuation.get('iteration'), candidate=candidate.get('deck'),
                         candidate_evaluation_id=(candidate.get('quality_evaluation') or {}).get('evaluation_id'),
                         gate_status=gate.get('status'), gate_reasons=gate.get('reasons', []),
+                        construction_gate=gate or None, model_binding_sha256=state['model_binding'],
                         pending_candidates=len(pending.get('pending_indices', ())),
                         comparisons=(pending.get('comparison_progress') or {}).get('next_pair'))
                     commit(progress, reason, session._snapshot(), session._accepted_fill)

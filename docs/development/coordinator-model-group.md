@@ -18,9 +18,11 @@
 
 将 `ranker.state()` 保存为课程目标目录下的 `coordinator-task-ranker.weights` 后，宿主在启动时校验特征版本、证据来源和权重身份。无该权重时沿用课程现有控制模型，候选分数留空。排序用公开语义和统计特征，任务及版本身份用于台账关联。
 
-课程退出该周期时写入 `cycle_receipt`，记录对应派工序号、耗用的执行单位和实测秒数。评估工作校验派工序号、冻结窗口和剩余额度，回执关联已收回的评估结果 ID。相同的执行回执可重送，冲突拒绝。恢复时收取已在台账完成的待收结果，按原窗口推进监测游标。未被领取的同一任务可重新绑定派工，已领取的结果归属以启动时的记录为准。中断周期缺失的用时保留未知。
+课程退出该周期时写入 `cycle_receipt`，记录对应派工序号、执行单位和实测秒数，并保存从派工开始至执行开始的等待秒数。评估工作校验派工序号、冻结窗口和剩余额度，回执关联实际结果 ID。相同的执行回执可重送，冲突拒绝。恢复时按原范围收取已提交的结果。未被领取的同一任务可重新绑定派工，已领取的结果归属以启动时的记录为准。中断周期缺失的用时保留未知。
 
 可信宿主使用 `ranking.dataset` 提交 `comparisons`。每项提供 `comparison_id`、`preferred_seq`、`other_seq`、`budget_seconds` 和审阅证据 `evidence_sha256`。台账校验任务、冻结牌表及评估范围、事前特征和双方完整执行回执，再导出 `CoordinatorTaskRanker.fit` 可读的成对样本。
+
+宿主命令 `coordinator-rank-evaluate INPUT --ledger PATH --feedback-policy PATH` 接受 `training`、`holdout`、`fixed_order` 和 `steps`。前两项采用上述比较清单格式。留出项补交 `resolved_problems`，按 `preferred`、`other` 提供审阅证据中的问题解决数。等待秒数取两侧实际周期回执。训练和留出按硬目标分组，换牌后的同一个硬目标不得跨组。固定调度按事先声明的路由顺序及最小单位决定；两种调度均在同一对已实测方案中选择。输出正确选择比例、每小时解决问题数、平均等待时间及逐对选择。运行报告使用临时拟合权重，课程权重仍由宿主显式绑定。
 
 ## 工作目标与任务执行
 
@@ -31,8 +33,17 @@
 | `construction_interpret` | `text` | `request_interpretations` 计一次需求解释，返回现有解释器的结构化结果 |
 | `evaluate_duel` | `forecast_id`、`seed`、`purpose` | `evaluation_attempts` 按实际冻结评估尝试计量，沿用 `job.claim` 与 `results.append`，相同窗口的已有种子结果可引用 |
 | `replay_review` | `result_id` 或依赖 `from_task`，可选 `game_number`。也可传索引 `artifact_id`，可选 `decision_id` | `replay_reviews` 按复盘任务计量，返回小局结果引用或指定席位决策的复盘 |
+| `construction_build` | `request`、完整 `task`、`required_tags`，可选 `base`、`scopes` | `construction_sessions`，返回完整构筑会话的候选、Gate 与状态 |
+| `route_check` | `task_sha256`、`deck_sha256`、`input_sha256` | `route_checks`，绑定保留牌序的完整牌表与送检工件，返回现有基础 CB 核查结论 |
+| `fixed_deck_training` | `candidate_id`、`forecast_id`、`course_id` | `training_matches`，一次授权课程 BO1，返回样本与更新后的决斗权重，进入 `trained_waiting_comparison` |
 
 `work.dispatch` 使用稳定的 `execution_id`，可用 `kinds` 限定本次执行能力。同级可运行目标轮转，评估租用期间可以执行独立复盘和需求解释。`goal.read` 默认查最新版本，可指定旧版本。迟到结果更新原执行，正式赛果仍按原冻结窗口登记。复盘任务可通过 `result.read` 读取有回执的小局，使用 `--work-data-index` 的宿主也可从已存在的 DataIndex 只读复盘指定工件。
+
+构筑宿主运行 `coordinator-work-run --ledger PATH --execution-id ID --construction-config PATH --state-root PATH`。它复用构筑服务现有会话。同一执行 ID 返回该会话结果。宿主中断且会话可继续时，以相同参数加 `--resume-construction` 恢复检查点。在线模式的额度在同一会话内累计。静态 Gate 通过后可将候选和 Gate 作为后续路线核查输入。
+
+路线宿主使用同一命令的 `--route-evidence PATH`，读取已有 `task`、`deck`、`inference`，按锁定资源复核。正式授权适用于另一个宿主选项 `--run-basic-cb PATH`，输入 `task`、`deck`、`construction_gate` 和 `seconds`。核查文件的规范 JSON 摘要和牌表原始顺序须等于任务登记。历史时期通过 `--period-config` 指定 `period_id`、`environment` 及可选 `adapter_revision`，用 `--resource-workspace` 解析时期配置中的资源引用。
+
+训练工作由已准入且具备预算的 BO1 课程认领，仍需满足监测义务、复核要求、监督器、暂停和检查点条件。实际小局回执与权重摘要都匹配才登记训练完成。前后冻结窗口 ID 随训练回执保存。为两个窗口分别提交和派出 `evaluate_duel`，使用相同的 `seed` 作为课程验证场景的索引。正式课程依其准入条件执行冻结对照，台账逐项保存终局和场景摘要。宿主调用 `work.training.compare`，提交 `execution_id` 和含 `before_result_id`、`after_result_id` 的 `pairs`，使用同牌、同对手、同席位和同场景的结果关闭该阶段。胜负和复盘引用可用于后续审阅。
 
 ## 逐局复盘与用卡反馈
 
@@ -52,7 +63,7 @@
 | --- | --- |
 | monitor | status、history、candidate.read、forecast.read、job.read、result.read、route.context、goal.read、usage.roles |
 | build_goal / build_optimizer | 上述只读方法，以及handoff.submit、forecast.register |
-| coordinator | 上述只读方法，以及 handoff.submit、forecast.register、job.schedule、route、rebuild.resolve、goal.submit、work.dispatch、usage.role.register、ranking.dataset |
+| coordinator | 上述只读方法，以及 handoff.submit、forecast.register、job.schedule、route、rebuild.resolve、goal.submit、work.dispatch、work.training.compare、usage.role.register、ranking.dataset |
 | duel_worker | job.read、job.claim、results.append |
 
 角色与证据source由可信宿主设置，请求不能修改。默认不初始化缺失台账，monitor不能创建；首次创建须显式`--create`。台账绑定`real_engine`或`synthetic_contract_test`与固定反馈配置，二者不可混写。拒绝符号链接、其他SQLite应用、未知字段、跨版本/跨任务结果及角色越权。数据库事务保护整批结果；同结果完全一致时幂等，冲突拒绝并回滚。

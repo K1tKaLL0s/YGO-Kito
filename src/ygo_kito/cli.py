@@ -171,6 +171,24 @@ def parser():
     control.add_argument("--feedback-policy", type=Path, default=Path("configs/coordinator-feedback-engineering.json"))
     control.add_argument("--work-data-index", type=Path, help="host-owned existing DataIndex root for episode reviews")
     control.add_argument("--create", action="store_true")
+    work = sub.add_parser("coordinator-work-run", help="run a queued construction or route check as the configured host")
+    work.add_argument("--ledger", type=Path, required=True)
+    work.add_argument("--execution-id", required=True)
+    work.add_argument("--feedback-policy", type=Path, default=Path("configs/coordinator-feedback-engineering.json"))
+    work.add_argument("--root", type=Path, default=Path(".cache"))
+    work.add_argument("--resource-workspace", type=Path)
+    work.add_argument("--period-config", type=Path)
+    work.add_argument("--state-root", type=Path, help="state directory for resumable construction")
+    work.add_argument("--resume-construction", action="store_true")
+    work_mode = work.add_mutually_exclusive_group(required=True)
+    work_mode.add_argument("--construction-config", type=Path)
+    work_mode.add_argument("--route-evidence", type=Path, help="recheck a saved conditional CB inference")
+    work_mode.add_argument("--run-basic-cb", type=Path, help="explicit host input containing the task, deck, Gate and seconds")
+    rank = sub.add_parser("coordinator-rank-evaluate", help="fit task comparisons and score disjoint executed holdout comparisons")
+    rank.add_argument("input", type=Path)
+    rank.add_argument("--ledger", type=Path, required=True)
+    rank.add_argument("--feedback-policy", type=Path, default=Path("configs/coordinator-feedback-engineering.json"))
+    rank.add_argument("--source", choices=("real_engine", "synthetic_contract_test"), default="real_engine")
     review = sub.add_parser("coordinator-replay-compare", help="compare two completed native replays at their first legal fork")
     review.add_argument("--data-index", type=Path, required=True)
     review.add_argument("--task", type=Path, required=True)
@@ -545,6 +563,58 @@ def main(argv=None) -> int:
                 output = host.dispatch(payload)
                 print(canonical_json(output))
                 return 0 if output["ok"] else 2
+            case "coordinator-work-run":
+                from .build_contracts import digest
+                from .build_pipeline import BuildAssets
+                from .coord_contracts import FeedbackPolicy
+                from .coordinator import Coordinator
+                from .coordinator_work_runner import check_route, construct
+                from .validation import fields
+
+                workspace = Path(__file__).resolve().parents[2]
+                resource_workspace = (args.resource_workspace or workspace).resolve()
+                period = (fields(read_json(args.period_config), {"period_id", "environment"}, {"adapter_revision"})
+                          if args.period_config else None)
+
+                def assets_factory():
+                    if period is None:
+                        return BuildAssets(args.root)
+                    from .period_runtime import PeriodBuildAssets
+                    return PeriodBuildAssets(args.root, period["period_id"], period["environment"], resource_workspace,
+                                             adapter_revision=period.get("adapter_revision", 5))
+
+                resources = digest([str(args.root.resolve()), str(resource_workspace), period])
+                host = Coordinator(args.ledger, FeedbackPolicy.from_dict(read_json(args.feedback_policy)), role="coordinator")
+                if args.construction_config:
+                    from .construction_service import HostConstructionBackend
+
+                    if args.state_root is None:
+                        raise ContractError("construction work requires an explicit host state directory")
+                    config = read_json(args.construction_config)
+                    backend = HostConstructionBackend.from_config(workspace, args.root, config, assets_factory=assets_factory)
+                    binding = {"state_root": str(args.state_root.resolve()), "config_sha256": digest(config), "resources": resources}
+                    backend.attach_state_root(args.state_root)
+                    try:
+                        output = construct(host, args.execution_id, backend, binding, resume=args.resume_construction)
+                    finally:
+                        backend.close()
+                else:
+                    if args.resume_construction or args.state_root is not None:
+                        raise ContractError("construction state options require a construction executor")
+                    output = check_route(host, args.execution_id, read_json(args.route_evidence or args.run_basic_cb),
+                                         assets_factory, resource_binding=resources, run_native=args.run_basic_cb is not None)
+            case "coordinator-rank-evaluate":
+                from .coord_contracts import FeedbackPolicy
+                from .coordinator import Coordinator
+                from .coordinator_task_ranker import compare_heldout
+                from .validation import fields
+
+                data = fields(read_json(args.input), {"training", "holdout", "fixed_order", "steps"})
+                host = Coordinator(args.ledger, FeedbackPolicy.from_dict(read_json(args.feedback_policy)),
+                                   role="coordinator", source=args.source)
+                training = host._ranking_dataset({"comparisons": data["training"]})
+                heldout = host._ranking_dataset({"comparisons": data["holdout"]})
+                _, output = compare_heldout(training, heldout, fixed_order=data["fixed_order"], steps=data["steps"])
             case "coordinator-replay-compare":
                 from .build_contracts import BuildTask
                 from .coordinator_review import compare_replay_branches

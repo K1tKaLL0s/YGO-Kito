@@ -1,7 +1,7 @@
 """Coordinator workflows exercised with bound synthetic results and seat observations."""
 
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 import subprocess
@@ -9,6 +9,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 from tests.test_coordinator_control import DECK, ROOT, TASK, scope
 from tests.test_duel_planning import card, event, window
@@ -19,6 +20,8 @@ from ygo_kito.contracts import Versions
 from ygo_kito.coord_contracts import FeedbackPolicy
 from ygo_kito.coordinator import Coordinator
 from ygo_kito.coordinator_review import compare_replay_branches, review_game
+from ygo_kito.coordinator_task_ranker import compare_heldout
+from ygo_kito.coordinator_work_runner import check_route, construct
 from ygo_kito.duel_usage import REASON_COST, REASON_MATERIAL, construction_card_use, game_card_use
 from ygo_kito.model_group import call, route_with_model
 from ygo_kito.normal_duel import request_digest
@@ -57,7 +60,7 @@ def episode(choice=0, summoned=None):
 
 class CoordinatorWorkTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(dir=ROOT.parent)
+        temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.ledger = self.root / "work.sqlite3"
@@ -195,6 +198,185 @@ class CoordinatorWorkTests(unittest.TestCase):
         self.assertEqual(dataset["pairs"][0]["evidence"]["other_seconds"], 4.)
         with self.assertRaises(ContractError):
             call(self.host, "ranking.dataset", {"comparisons": [dict(pair, budget_seconds=7.)]})
+
+    def test_heldout_uses_measured_arms_and_rejects_reused_cohorts(self):
+        raw = TASK.to_dict()
+        code = next(code for code in DECK.main if code != TASK.goal["card_id"])
+        raw["goal"] = {"kind": "normal_summon", "card_id": code,
+                       "starting_conditions": {"player": 0, "turn": 1, "requires_opening_hand": [code]}}
+        raw["requirements"].append({"zone": "main", "card_id": code, "minimum": 1, "maximum": 3})
+        call(self.host, "handoff.submit", {"candidate_id": "other-build", "parent_candidate_id": None,
+             "task": BuildTask.from_dict(raw).to_dict(), "deck": DECK.to_dict(),
+             "build_models": {"build_goal": "1" * 64, "build_optimizer": "2" * 64}})
+        call(self.host, "forecast.register", {"forecast_id": "other-window", "candidate_id": "other-build", "probability": .8,
+             "origin_role": "coordinator", "model_sha256": "a" * 64, "calibration": "pending", "scope": scope()})
+
+        def comparison(candidate, forecast):
+            sequences = []
+            for units in (2, 1):
+                model = SimpleNamespace(control=lambda *_args, **_kwargs: {
+                    "route": "build_optimizer", "budget_units": units, "model_sha256": "a" * 64,
+                    "calibration": "pending", "mode": "learned_control", "features_sha256": "b" * 64})
+                plan, _ = route_with_model(self.host, model, candidate, forecast, 2,
+                                          features=[0.] * 64, allowed_routes=["build_optimizer"])
+                seq = plan["cycle_decision_seq"]
+                self.host.finish_cycle(seq, executed_units=units, elapsed_seconds=2. * units, paused=False, wait_seconds=float(units))
+                sequences.append(seq)
+            specification = {"comparison_id": forecast, "preferred_seq": sequences[0], "other_seq": sequences[1],
+                             "budget_seconds": 4., "evidence_sha256": "c" * 64, "resolved_problems": {"preferred": 2, "other": 0}}
+            return specification, call(self.host, "ranking.dataset", {"comparisons": [specification]})
+
+        train_spec, training = comparison("build", "window")
+        test_spec, heldout = comparison("other-build", "other-window")
+        order = ["build_goal", "build_optimizer", "train_duel", "evaluate_duel"]
+        _, report = compare_heldout(training, heldout, fixed_order=order, steps=12)
+        self.assertEqual(report["totals"]["ranker"]["problems_per_hour"], 1200.)
+        self.assertEqual(report["totals"]["fixed"]["mean_wait_seconds"], 1.)
+        self.assertEqual(report["totals"]["fixed"]["selection_quality"], 0.)
+        with self.assertRaises(ContractError):
+            compare_heldout(training, training, fixed_order=order, steps=12)
+        manifest, policy = self.root / "comparisons.json", self.root / "policy.json"
+        manifest.write_text(json.dumps({"training": [train_spec], "holdout": [test_spec], "fixed_order": order,
+                                        "steps": 12}), encoding="utf-8")
+        policy.write_text(json.dumps(self.policy.to_dict()), encoding="utf-8")
+        cli = subprocess.run([sys.executable, "-B", "-m", "ygo_kito", "coordinator-rank-evaluate", str(manifest),
+                              "--ledger", str(self.ledger), "--source", self.source, "--feedback-policy", str(policy)],
+                             cwd=ROOT, check=True, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(json.loads(cli.stdout), report)
+
+    def test_host_route_checks_the_exact_ordered_deck_and_never_reuses_a_subject(self):
+        source = {"task": TASK.to_dict(), "deck": DECK.to_dict(), "inference": {"status": "bounded_inference_unknown"}}
+        route = task("route", "route_check", {"task_sha256": TASK.sha256,
+          "deck_sha256": digest(DECK.to_dict()), "input_sha256": digest(source)})
+        call(self.host, "goal.submit", goal("conditional", [route], budget={"route_checks": 1}))
+        self.assertEqual(call(self.host, "work.dispatch", {"execution_id": "unconfigured"}), {"status": "idle"})
+        assets = Mock()
+        loader = Mock(return_value=assets)
+        reordered = DeckParts(tuple(reversed(DECK.main)), DECK.extra, DECK.side)
+        wrong = dict(source, deck=reordered.to_dict())
+        self.assertEqual(check_route(self.host, "check", wrong, loader, resource_binding="root"), {"status": "idle"})
+        loader.assert_not_called()
+        with patch("ygo_kito.basic_cb_inference.infer_basic_cb") as live:
+            receipt = check_route(self.host, "check", source, loader, resource_binding="root")
+            self.assertEqual(receipt["status"], "waiting_evidence")
+            self.assertEqual(check_route(self.host, "check", source, loader, resource_binding="root"), receipt)
+            live.assert_not_called()
+        assets.validate.assert_called_once_with(TASK, DECK)
+        with self.assertRaises(ContractError):
+            check_route(self.host, "check", wrong, loader, resource_binding="root")
+
+    def test_construction_work_resumes_the_backend_session(self):
+        from ygo_kito.construction_logic import LogicTag
+
+        subject = {"request": "堆墓", "task": TASK.to_dict(), "required_tags": [asdict(LogicTag("effect", "送墓"))]}
+        call(self.host, "goal.submit", goal("construct", [task("build", "construction_build", subject)],
+                                          budget={"construction_sessions": 1}))
+        backend = Mock()
+        paused = {"session_id": "owned-session", "revision": 1, "task_sha256": TASK.sha256,
+                  "active": False, "status": "paused", "stop_reason": "host_interrupted"}
+        backend.start.return_value = paused
+        old = construct(self.host, "construct-run", backend, {"state_root": "same"})
+        self.assertEqual(old["construction_progress"], paused)
+        backend.continue_session.return_value = dict(paused, active=True, status="running")
+        backend.progress.return_value = dict(paused, revision=2, status="finished", construction_passed=True,
+                                             candidate=DECK.to_dict())
+        restored_host = Coordinator(self.ledger, self.policy, role="coordinator", source=self.source)
+        receipt = construct(restored_host, "construct-run", backend, {"state_root": "same"}, resume=True)
+        self.assertEqual((receipt["status"], receipt["result"]["session_id"]), ("completed", "owned-session"))
+        self.assertEqual(construct(restored_host, "construct-run", backend, {"state_root": "same"}), receipt)
+        backend.continue_session.assert_called_once()
+        backend.progress.assert_called_once_with({"session_id": "owned-session"})
+        with self.assertRaises(ContractError):
+            construct(restored_host, "construct-run", backend, {"state_root": "different"})
+
+    def test_fixed_training_keeps_scope_across_reopen_and_completes_only_on_a_matched_pair(self):
+        call(self.host, "goal.submit", goal("fixed", [task("train", "fixed_deck_training",
+            {"candidate_id": "build", "forecast_id": "window", "course_id": "course"})], budget={"training_matches": 1}))
+        binding = {"candidate_id": "build", "forecast_id": "window", "course_id": "course",
+                   "match_id": "course-train-1", "task_sha256": TASK.sha256, "deck_sha256": digest(DECK.to_dict()),
+                   "ordered_deck_sha256": digest(DECK.to_dict()), "duel_model_sha256": "3" * 64}
+
+        def plan(host, allowed, selected, weights=binding):
+            model = SimpleNamespace(control=lambda *_args, **kw: {
+                "route": kw["allowed_routes"][0] if selected is None else selected, "budget_units": kw["max_units"],
+                "model_sha256": "a" * 64, "calibration": "pending", "mode": "learned_control", "features_sha256": "b" * 64})
+            return route_with_model(host, model, "build", "window", 3, features=[0.] * 64,
+                                    allowed_routes=allowed, fixed_training=lambda: weights)[0]
+
+        blocked = plan(self.host, ["build_optimizer", "stop"], "build_optimizer")
+        self.assertNotIn("fixed_training_work", blocked)
+        planned = plan(self.host, ["train_duel", "build_optimizer", "stop"], None)
+        assigned = planned["fixed_training_work"]
+        self.assertEqual((planned["action"], planned["budget_units"]), ("train_duel", 1))
+        resumed = Coordinator(self.ledger, self.policy, role="coordinator", source=self.source)
+        self.assertEqual(plan(resumed, ["train_duel"], None)["fixed_training_work"], assigned)
+        with self.assertRaises(ContractError):
+            plan(resumed, ["train_duel"], None, dict(binding, match_id="different"))
+
+        controller = object.__new__(CourseForecast)
+        controller.host, controller.policy, controller.save = resumed, self.policy, Mock()
+        controller.value = {"pending_training": dict(binding, scope=scope(), fixed_training_work=assigned,
+            comparison_before_forecast_id="window"), "active_forecast": "window", "trained_artifacts": ["actual-episode"]}
+        controller.course = SimpleNamespace(deck=DECK, _task=lambda: TASK, bots={"fixture-opponent": {"deck": DECK}},
+            models=SimpleNamespace(versions=lambda: {"duel": "7" * 64}),
+            data_index=SimpleNamespace(artifact=lambda *_args, **_kwargs: {"payload_sha256": "8" * 64}),
+            records=[{"match_id": binding["match_id"], "stage": "bots-bo1", "purpose": "train", "format": "bo1",
+                      "complete": True, "receipts": [{"kind": "course-small-game-host-receipt", "status": "completed",
+                      "model_update_completed": True, "sample_policy_sha256": "3" * 64,
+                      "data": {"artifact_id": "actual-episode"}, "update": {"changed_parameter_elements": 2}}]}])
+        controller._actor_identity = lambda: "4" * 64
+        controller._public_features = lambda *_args: [0.] * 64
+        controller._register_window = Mock(return_value="trained-window")
+        self.assertEqual(controller.train_closed_outcomes(), "trained_waiting_comparison")
+        self.assertIsNone(controller.value["pending_training"])
+        self.assertEqual(call(resumed, "goal.read", {"goal_id": "fixed"})["executions"][0]["result"]["artifact_id"],
+                         "actual-episode")
+        call(resumed, "forecast.register", {"forecast_id": "trained-window", "candidate_id": "build", "probability": .8,
+             "origin_role": "coordinator", "model_sha256": "a" * 64, "calibration": "pending", "scope": scope("4")})
+        worker = Coordinator(self.ledger, self.policy, role="duel_worker", source=self.source)
+        for fid, result_id, seed, result in (("window", "prior-loss", 9, "loss"),
+              ("trained-window", "mismatched", 10, "win"), ("trained-window", "new-win", 9, "win")):
+            call(resumed, "job.schedule", {"job_id": result_id + "-job", "forecast_id": fid, "seed": seed, "purpose": "evaluation"})
+            assigned_job = call(worker, "job.claim", {"job_id": result_id + "-job", "worker_id": "fixture"})
+            result = {"result_id": result_id, "job_id": assigned_job["job_id"], "worker_id": "fixture",
+                "forecast_id": fid, "candidate_id": "build", "scope_sha256": assigned_job["scope_sha256"],
+                "source": self.source, "unit": "BO1", "outcome": result, "diagnosis": "none", "core_terminal_received": True,
+                "audit_sha256": "c" * 64, "scenario_sha256": "e" * 64}
+            call(worker, "results.append", {"results": [result]})
+        compare = {"execution_id": assigned["execution_id"], "pairs": [{"before_result_id": "prior-loss", "after_result_id": "mismatched"}]}
+        with self.assertRaises(ContractError):
+            call(resumed, "work.training.compare", compare)
+        compare["pairs"][0]["after_result_id"] = "new-win"
+        result = call(resumed, "work.training.compare", compare)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["result"]["comparison"]["wins_after"], 1)
+        self.assertEqual(call(resumed, "work.training.compare", compare), result)
+
+    def test_authorized_course_evaluator_collects_the_queued_job_and_records_its_actual_cycle(self):
+        evaluate = task("evaluate", "evaluate_duel", {"forecast_id": "window", "seed": 0, "purpose": "evaluation"})
+        call(self.host, "goal.submit", goal("one-evaluation", [evaluate]))
+        started = call(self.host, "work.dispatch", {"execution_id": "eval-dispatch"})
+        model = SimpleNamespace(control=lambda *_args, **_kwargs: {
+            "route": "evaluate_duel", "budget_units": 1, "model_sha256": "a" * 64,
+            "calibration": "pending", "mode": "learned_control", "features_sha256": "b" * 64})
+        plan, _ = route_with_model(self.host, model, "build", "window", 1, features=[0.] * 64, allowed_routes=["evaluate_duel"])
+        controller = object.__new__(CourseForecast)
+        controller.host, controller.policy, controller.save, controller.stop = self.host, self.policy, Mock(), None
+        controller.value = {"pending_evaluation": None, "monitor_cursor": 23}
+        controller.course = SimpleNamespace(config={"evaluation_pairs": {"validation": [[3, 4]]}})
+        controller._window_models = Mock()
+        controller.require_formal_duel = Mock()
+        controller._run_monitor_job = Mock(return_value={"outcome": "loss", "diagnosis": "none",
+            "core_terminal_received": True, "audit_sha256": "d" * 64, "scenario_sha256": "c" * 64})
+        seq = plan["cycle_decision_seq"]
+        self.assertEqual(controller.evaluate(1, decision_seq=seq, work_job=started["job_id"]), 1)
+        controller.require_formal_duel.assert_called_once_with("validation")
+        self.assertEqual(controller._run_monitor_job.call_args.kwargs["scene"], 0)
+        self.assertEqual(controller.value["monitor_cursor"], 23)
+        self.assertIsNone(controller.value["pending_evaluation"])
+        result = call(self.host, "goal.read", {"goal_id": "one-evaluation"})["executions"][0]["result"]
+        cycle = self.host.finish_cycle(seq, executed_units=1, elapsed_seconds=.1, paused=False)
+        self.assertEqual(cycle["evaluation_result_ids"], [result["result_id"]])
 
 
 class CoordinatorReviewTests(unittest.TestCase):
