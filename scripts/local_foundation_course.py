@@ -126,6 +126,8 @@ def _execute_planned_cycle(course, forecasts, construction, base, target, stop, 
                 'forecast_id':forecasts.value['active_forecast'],'status':current,
                 'actual_training_feedback':plan.get('training_feedback_review'),
                 'training_admission':plan.get('training_admission'),'admission_signals':plan.get('admission_signals')}
+            if plan.get("card_use_review") is not None:
+                discrepancy["card_use_review"] = plan["card_use_review"]
             cycle_id = str(len(forecasts.value['decisions']))+'-'+str(executed)
             # The shared collaboration helper owns candidate adoption/role
             # admission. See the small companion integration patch for cycle_id.

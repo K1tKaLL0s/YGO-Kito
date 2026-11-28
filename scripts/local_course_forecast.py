@@ -373,11 +373,40 @@ class CourseForecast:
         decision['training_feedback_review']=feedback
         decision['admission_signals']=deepcopy(signals);decision['eligibility']=eligibility
         decision['training_admission']=gate;decision['validation_admission']=evaluation
+        if decision["action"] == "build_optimizer" and (signals.get("optimization_requested") or current["own_pending_review"]):
+            decision["card_use_review"] = self._review_card_use()
         saved_decision = {key: value for key, value in decision.items() if key != "cycle"}
         self.value["decisions"].append({"decision": saved_decision, "inference": inference,
             "training_feedback_review":deepcopy(feedback)})
         self.save()
         return decision
+
+    def _review_card_use(self):
+        from ygo_kito.coordinator_review import review_card_use
+
+        candidate = self.value["active_candidate"]
+        stage = self.course.stage()
+        games = (receipt for record in self.course.records
+                 if record.get("stage") == stage and record.get("purpose") == "train"
+                 for receipt in record["receipts"])
+        roles = call(self.host, "usage.roles", {"candidate_id": candidate})
+        report = review_card_use(self.course._task(), self.course.deck, candidate, games, roles)
+        for row in report["dispositions"]:
+            if row["disposition"] != "policy_review":
+                continue
+            evidence = next((item for item in row["observation"]["examples"]
+                             if item.get("artifact_id") and item.get("offered_in")), None)
+            if evidence is None:
+                continue
+            subject = {"artifact_id": evidence["artifact_id"], "decision_id": evidence["offered_in"]}
+            goal_id = "card-policy-" + digest([candidate, row["role_review_id"], subject])[:36]
+            call(self.host, "goal.submit", {"goal_id": goal_id, "revision": 1, "priority": 0,
+                "request": f"Review observed opportunities for card {row['card_id']} in construction {candidate}.",
+                "success_condition": "Recover the played action and legal alternatives at an observed opportunity.",
+                "budget": {"replay_reviews": 1},
+                "tasks": [{"task_id": "review", "kind": "replay_review", "subject": subject, "after": []}]})
+            row["policy_review_goal_id"] = goal_id
+        return report
 
     def finish_cycle(self, plan, result, *, elapsed_seconds):
         return self.host.finish_cycle(plan["cycle_decision_seq"], executed_units=result["executed_units"],
@@ -685,6 +714,10 @@ class CourseForecast:
         audit = {"job": job, "receipts": receipts, "match": view, "formal_training_credit": 0, "forecast_supervision": False}
         (self.target / (job["job_id"] + ".json")).write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
         result={"outcome": outcome, "diagnosis": diagnosis, "audit_sha256": digest(audit)}
+        reviews = [{"game_number": r["game_number"], "review": r["tactical_review"]} for r in receipts
+                   if r["status"] == "completed" and "tactical_review" in r]
+        if reviews:
+            result["game_reviews"] = reviews
         if self.policy.terminal_matches_only:
             result['core_terminal_received']=bool(receipts and outcome in ('win','loss','draw') and diagnosis=='none')
             if censored is not None:

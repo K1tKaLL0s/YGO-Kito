@@ -2,18 +2,19 @@
 
 No model update, engine run, reference deck, ATK ranking or field-count reward.
 """
-import argparse
+import base64
 from copy import deepcopy
-from datetime import datetime,timezone
-import hashlib,json,sqlite3,sys
-from pathlib import Path
+import hashlib
+import json
+import zlib
+
+from .validation import ContractError, fields
 
 VERSION='actual-declared-goal-auxiliary-v1.1'
 SOURCE='actual_public_engine_paired_auxiliary_v1_1'
 METRICS=('terminal_goal_attained','declared_effect_requirements_satisfied','first_actor_turn_goal_attained')
 canon=lambda v:json.dumps(v,ensure_ascii=False,sort_keys=True,allow_nan=False,separators=(',',':'))
 digest=lambda v:hashlib.sha256(canon(v).encode()).hexdigest()
-read=lambda p:json.loads(Path(p).read_text(encoding='utf-8'))
 
 
 def auxiliary_capability(task):
@@ -185,8 +186,6 @@ def benefits(task,events,actor):
     return found,bool(required)
 
 
-import base64,zlib
-from .validation import ContractError,fields
 
 SOURCE_V2='actual_public_engine_paired_auxiliary_v2'
 SOURCES=(SOURCE,SOURCE_V2)

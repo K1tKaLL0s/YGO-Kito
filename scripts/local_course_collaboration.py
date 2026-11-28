@@ -173,9 +173,14 @@ def cycle(course,base,target,stop,status,*,initial=False,force_rebuild=False,fee
             public_score=public_scorer(task=task,deck=course.deck)
             if public_score is not None:
                 routing_feedback+=({'source':'duel','message':'Completed candidate construction feedback: '+json.dumps(public_score,sort_keys=True)},)
-        if feedback:routing_feedback+=({'source':'duel','message':'Actual immutable forecast discrepancy: '+json.dumps(feedback,sort_keys=True)},)
+        usage_review = (feedback or {}).get("card_use_review")
+        if feedback:
+            discrepancy = {key: value for key, value in feedback.items() if key != "card_use_review"}
+            routing_feedback+=({'source':'duel','message':'Actual immutable forecast discrepancy: '+json.dumps(discrepancy,sort_keys=True)},)
+        optimization_feedback = usage_review["optimization_feedback"] if usage_review is not None and not force_rebuild else ()
         result=models.kernel.run_selected(course.selection,base=None if force_rebuild else course.deck,
             feedback=routing_feedback,verifier=verifier,basic_cb_recorder=record_basic_cb,
+            optimization_feedback=optimization_feedback,
             budget=budget,basic_cb_verifier=verifier,basic_cb_enabled=True,pause_requested=stop.exists)
         if force_rebuild:result['forced_reconstruction_executed_from_empty']=True
         write(path,result)

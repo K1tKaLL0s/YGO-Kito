@@ -16,15 +16,18 @@ from .build_contracts import BuildTask, DeckParts, digest
 from .build_pipeline import verify_goal
 from .coord_contracts import (CYCLE_ROUTES, CYCLE_UNITS, FeedbackPolicy, OUTCOMES, ROUTES, SOURCES,
                               evaluation_scope, probability, rule_route, sha256)
+from .coordinator_work import WorkGoals, finish_evaluation
 from .proof_visibility import without_private_selection_key
 from .validation import ContractError, array, canonical_json, fields, integer, member, strings, text
 
 APPLICATION_ID = 0x59474F43
-READ = {"status", "history", "candidate.read", "forecast.read", "job.read", "route.context"}
+READ = {"status", "history", "candidate.read", "forecast.read", "job.read", "result.read",
+        "route.context", "usage.roles", "goal.read"}
 PERMISSIONS = {"monitor": READ,
                "build_goal": READ | {"handoff.submit", "forecast.register"},
                "build_optimizer": READ | {"handoff.submit", "forecast.register"},
-               "coordinator": READ | {"handoff.submit", "forecast.register", "job.schedule", "route", "rebuild.resolve"},
+               "coordinator": READ | {"handoff.submit", "forecast.register", "job.schedule", "route", "rebuild.resolve",
+                                      "usage.role.register", "goal.submit", "work.dispatch", "ranking.dataset"},
                "duel_worker": {"job.read", "job.claim", "results.append"}}
 
 
@@ -40,7 +43,8 @@ def versioned_proof(value):
 
 
 class Coordinator:
-    def __init__(self, path, policy, *, role="monitor", source="real_engine", assets=None, create=False, candidate_verifier=None):
+    def __init__(self, path, policy, *, role="monitor", source="real_engine", assets=None, create=False,
+                 candidate_verifier=None, work_index=None):
         member(role, "coordinator role", tuple(PERMISSIONS))
         member(source, "coordinator evidence source", SOURCES)
         if not isinstance(policy, FeedbackPolicy):
@@ -52,6 +56,7 @@ class Coordinator:
         self.path, self.policy = requested.resolve(), policy
         self.role, self.source, self.assets = role, source, assets
         self.candidate_verifier = candidate_verifier  # Trusted host callback, never an RPC field.
+        self.work_index = work_index
         if not self.path.exists():
             if not create or role == "monitor":
                 raise ContractError("coordinator ledger unavailable; no synthetic state created")
@@ -314,58 +319,61 @@ class Coordinator:
         return payload
 
     def _schedule(self, params):
+        with self._db() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return self._schedule_job(db, params)
+
+    def _schedule_job(self, db, params):
         d = fields(params, {"job_id", "forecast_id", "seed", "purpose"}, {"cycle_decision_seq"})
         identifier(d["job_id"])
         integer(d["seed"], "controller seed", 0, 2**32 - 8)
         member(d["purpose"], "job purpose", ("engineering_validation", "evaluation", "rebuild_validation"))
-        with self._db() as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            f = self._row(db, "forecasts", d["forecast_id"])
-            candidate = json.loads(self._row(db, "candidates", f["candidate_id"])["payload"])
-            required = self._required(db, f["candidate_id"])
-            if required and d["purpose"] != "rebuild_validation":
-                raise ContractError("mandatory reconstruction blocks further ordinary duel jobs")
-            if required and not self._rebuild_validation_eligible(db, f["candidate_id"]):
-                raise ContractError("mandatory reconstruction requires a changed child accepted after the current mandatory alerts")
-            scope = json.loads(f["payload"])["scope"]
-            rng = random.Random(d["seed"])
-            opponent = rng.choices(scope["opponents"], [o["weight"] for o in scope["opponents"]])[0]
-            seat = rng.choices((0, 1), scope["initiative_weights"])[0]
-            payload = dict(d, candidate_id=f["candidate_id"], source=self.source, scope_sha256=f["scope_key"], scope=scope,
-                           deck=candidate["deck"], task_sha256=candidate["task_sha256"], opponent=opponent, actor_seat=seat)
-            encoded = canonical_json(payload)
-            old = db.execute("SELECT payload,state FROM jobs WHERE id=?", (d["job_id"],)).fetchone()
+        f = self._row(db, "forecasts", d["forecast_id"])
+        candidate = json.loads(self._row(db, "candidates", f["candidate_id"])["payload"])
+        required = self._required(db, f["candidate_id"])
+        if required and d["purpose"] != "rebuild_validation":
+            raise ContractError("mandatory reconstruction blocks further ordinary duel jobs")
+        if required and not self._rebuild_validation_eligible(db, f["candidate_id"]):
+            raise ContractError("mandatory reconstruction requires a changed child accepted after the current mandatory alerts")
+        scope = json.loads(f["payload"])["scope"]
+        rng = random.Random(d["seed"])
+        opponent = rng.choices(scope["opponents"], [o["weight"] for o in scope["opponents"]])[0]
+        seat = rng.choices((0, 1), scope["initiative_weights"])[0]
+        payload = dict(d, candidate_id=f["candidate_id"], source=self.source, scope_sha256=f["scope_key"], scope=scope,
+                       deck=candidate["deck"], task_sha256=candidate["task_sha256"], opponent=opponent, actor_seat=seat)
+        encoded = canonical_json(payload)
+        old = db.execute("SELECT payload,state FROM jobs WHERE id=?", (d["job_id"],)).fetchone()
+        if old:
+            previous = json.loads(old["payload"])
+            if old["payload"] == encoded:
+                return previous
+            if (old["state"] != "pending" or "cycle_decision_seq" not in d or
+                    dict(previous, cycle_decision_seq=d["cycle_decision_seq"]) != payload):
+                raise ContractError("job ID conflict")
+        if "cycle_decision_seq" in d:
+            seq = d["cycle_decision_seq"]
+            plan = self._cycle_decision(db, seq)
+            if (plan["action"] != "evaluate_duel" or plan["forecast_id"] != d["forecast_id"]
+                    or d["purpose"] == "engineering_validation"):
+                raise ContractError("evaluation job differs from its cycle decision")
+            if (db.execute("SELECT 1 FROM sqlite_master WHERE name='cycle_receipts'").fetchone()
+                    and db.execute("SELECT 1 FROM cycle_receipts WHERE decision_seq=?", (seq,)).fetchone()):
+                raise ContractError("cycle already has an execution receipt")
+            used = db.execute(
+                "SELECT COUNT(*) FROM jobs WHERE forecast_id=? AND json_extract(payload,'$.cycle_decision_seq')=?",
+                (d["forecast_id"], seq)).fetchone()[0]
+            if used >= plan["budget_units"]:
+                raise ContractError("cycle evaluation allocation exhausted")
             if old:
-                previous = json.loads(old["payload"])
-                if old["payload"] == encoded:
-                    return previous
-                if (old["state"] != "pending" or "cycle_decision_seq" not in d or
-                        dict(previous, cycle_decision_seq=d["cycle_decision_seq"]) != payload):
-                    raise ContractError("job ID conflict")
-            if "cycle_decision_seq" in d:
-                seq = d["cycle_decision_seq"]
-                plan = self._cycle_decision(db, seq)
-                if (plan["action"] != "evaluate_duel" or plan["forecast_id"] != d["forecast_id"]
-                        or d["purpose"] == "engineering_validation"):
-                    raise ContractError("evaluation job differs from its cycle decision")
-                if (db.execute("SELECT 1 FROM sqlite_master WHERE name='cycle_receipts'").fetchone()
-                        and db.execute("SELECT 1 FROM cycle_receipts WHERE decision_seq=?", (seq,)).fetchone()):
-                    raise ContractError("cycle already has an execution receipt")
-                used = db.execute(
-                    "SELECT COUNT(*) FROM jobs WHERE forecast_id=? AND json_extract(payload,'$.cycle_decision_seq')=?",
-                    (d["forecast_id"], seq)).fetchone()[0]
-                if used >= plan["budget_units"]:
-                    raise ContractError("cycle evaluation allocation exhausted")
-                if old:
-                    db.execute("UPDATE jobs SET payload=? WHERE id=?", (encoded, d["job_id"]))
-                    self._event(db, {"event": "unclaimed_duel_job_rebound", "job_id": d["job_id"], "source": self.source,
-                                     "previous_cycle_decision_seq": previous.get("cycle_decision_seq"),
-                                     "cycle_decision_seq": seq})
-                    return payload
-            if db.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('pending','leased')").fetchone()[0] >= 1:
-                raise ContractError("one outstanding job budget reached; collect or inspect it before scheduling")
-            db.execute("INSERT INTO jobs VALUES(?,?,?,'pending',NULL)", (d["job_id"], d["forecast_id"], encoded))
-            self._event(db, {"event": "duel_job_allocated", "job_id": d["job_id"], "forecast_id": d["forecast_id"], "source": self.source})
+                db.execute("UPDATE jobs SET payload=? WHERE id=?", (encoded, d["job_id"]))
+                self._event(db, {"event": "unclaimed_duel_job_rebound", "job_id": d["job_id"], "source": self.source,
+                                 "previous_cycle_decision_seq": previous.get("cycle_decision_seq"),
+                                 "cycle_decision_seq": seq})
+                return payload
+        if db.execute("SELECT COUNT(*) FROM jobs WHERE state IN ('pending','leased')").fetchone()[0] >= 1:
+            raise ContractError("one outstanding job budget reached; collect or inspect it before scheduling")
+        db.execute("INSERT INTO jobs VALUES(?,?,?,'pending',NULL)", (d["job_id"], d["forecast_id"], encoded))
+        self._event(db, {"event": "duel_job_allocated", "job_id": d["job_id"], "forecast_id": d["forecast_id"], "source": self.source})
         return payload
 
     def _claim(self, params):
@@ -384,13 +392,15 @@ class Coordinator:
         rows = array(params["results"], "results")
         integer(len(rows), "result batch size", 1, 1000)
         affected = set()
+        optional = {"game_reviews"}
+        if self.policy.terminal_matches_only:
+            optional |= {"core_terminal_received", "termination_kind", "sample_completed",
+                         "model_update_started", "model_update_completed"}
         with self._db() as db, db:
             db.execute("BEGIN IMMEDIATE")
             for result in rows:
                 d = fields(result, {"result_id", "job_id", "worker_id", "forecast_id", "candidate_id", "scope_sha256",
-                                    "source", "unit", "outcome", "audit_sha256", "diagnosis"},
-                    {'core_terminal_received','termination_kind','sample_completed','model_update_started','model_update_completed'}
-                    if self.policy.terminal_matches_only else set())
+                                    "source", "unit", "outcome", "audit_sha256", "diagnosis"}, optional)
                 identifier(d["result_id"])
                 member(d["outcome"], "duel outcome", OUTCOMES + (('compute_truncated',) if self.policy.terminal_matches_only else ()))
                 member(d["diagnosis"], "duel diagnosis", ("none", "unknown", "operation_error", "system_error", "construction_unstable"))
@@ -416,6 +426,20 @@ class Coordinator:
                 if (job["state"] != "leased" or job["worker"] != d["worker_id"] or d["source"] != self.source or
                         any(d[k] != info[k] for k in ("forecast_id", "candidate_id", "scope_sha256")) or d["unit"] != info["scope"]["unit"]):
                     raise ContractError("result differs from leased source/version/seat/unit scope")
+                if "game_reviews" in d:
+                    numbers = set()
+                    for item in array(d["game_reviews"], "attached small-game reviews"):
+                        parts = fields(item, {"game_number", "review"})
+                        number = integer(parts["game_number"], "reviewed small game", 1, 1 if d["unit"] == "BO1" else 3)
+                        review = fields(parts["review"], {"kind", "trajectory_sha256", "policy_sha256", "actor_seat",
+                            "outcome", "task_sha256", "decision_count", "original_reachability", "recommendation",
+                            "decisions_for_review"}, {"declared_outcome", "opponent_negations"})
+                        if (number in numbers or review["kind"] != "seat-game-review-v1"
+                                or review["task_sha256"] != info["task_sha256"]):
+                            raise ContractError("game review differs from the leased task or repeats a small game")
+                        sha256(review["trajectory_sha256"])
+                        sha256(review["policy_sha256"])
+                        numbers.add(number)
                 f = self._row(db, "forecasts", d["forecast_id"])
                 counted=(not self.policy.terminal_matches_only or
                     (d['core_terminal_received'] is True and d['outcome'] in ('win','loss','draw') and d['diagnosis']=='none'))
@@ -427,6 +451,7 @@ class Coordinator:
                 db.execute("INSERT INTO results VALUES(?,?,?,?)", (d["result_id"], d["job_id"], d["forecast_id"], encoded))
                 db.execute("UPDATE jobs SET state='completed' WHERE id=?", (d["job_id"],))
                 db.execute("UPDATE forecasts SET n=?,wins=?,score_sum=?,counts=? WHERE id=?", (n, wins, total, canonical_json(counts), d["forecast_id"]))
+                finish_evaluation(db, d)
                 check = self.policy.assess(n, total, json.loads(f["payload"])["probability"], f["ordinal"]) if counted else None
                 if check is not None:
                     db.execute("INSERT INTO checks VALUES(?,?,?)", (d["forecast_id"], n, canonical_json(check)))
@@ -476,6 +501,44 @@ class Coordinator:
             db.execute("BEGIN")
             context, _, _ = self._route_state(db, d)
             return {"context": context}
+
+    def _usage_role_register(self, params):
+        d = fields(params, {"review_id", "candidate_id", "card_id", "disposition", "function", "evidence_sha256"})
+        identifier(d["review_id"])
+        integer(d["card_id"], "reviewed card", 1, 2**32 - 1)
+        member(d["disposition"], "card-use disposition", ("rare_counter", "policy_review", "optimizer_review"))
+        if len(text(d["function"], "deployed card function")) > 320:
+            raise ContractError("deployed card function exceeds its bound")
+        sha256(d["evidence_sha256"])
+        with self._db() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            candidate = json.loads(self._row(db, "candidates", d["candidate_id"])["payload"])
+            if not any(d["card_id"] in zone for zone in candidate["deck"].values()):
+                raise ContractError("reviewed card is absent from the versioned construction")
+            payload = dict(d, task_sha256=candidate["task_sha256"], deck_sha256=candidate["deck_sha256"])
+            encoded = canonical_json(payload)
+            db.execute("CREATE TABLE IF NOT EXISTS usage_roles("
+                       "seq INTEGER PRIMARY KEY, review_id TEXT UNIQUE NOT NULL, "
+                       "candidate_id TEXT NOT NULL REFERENCES candidates(id), card_id INTEGER NOT NULL, payload TEXT NOT NULL)")
+            old = db.execute("SELECT payload FROM usage_roles WHERE review_id=?", (d["review_id"],)).fetchone()
+            if old is not None:
+                if old[0] != encoded:
+                    raise ContractError("usage review identity already bound")
+            else:
+                db.execute("INSERT INTO usage_roles(review_id,candidate_id,card_id,payload) VALUES(?,?,?,?)",
+                           (d["review_id"], d["candidate_id"], d["card_id"], encoded))
+        return payload
+
+    def _usage_roles(self, params):
+        d = fields(params, {"candidate_id"})
+        with self._db() as db:
+            self._row(db, "candidates", d["candidate_id"])
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='usage_roles'").fetchone() is None:
+                return []
+            rows = db.execute("SELECT payload FROM usage_roles WHERE candidate_id=? AND seq IN "
+                              "(SELECT MAX(seq) FROM usage_roles WHERE candidate_id=? GROUP BY card_id) ORDER BY card_id",
+                              (d["candidate_id"], d["candidate_id"]))
+            return [json.loads(row[0]) for row in rows]
 
     def plan_cycle(self, params, selector):
         """Select with the trusted in-process model under the ledger's current guards."""
@@ -604,6 +667,47 @@ class Coordinator:
                 raise ContractError("cycle receipt conflict")
         return payload
 
+    def _ranking_dataset(self, params):
+        d = fields(params, {"comparisons"})
+        rows = array(d["comparisons"], "adjudicated cycle comparisons")
+        integer(len(rows), "adjudicated cycle pair count", 1, 4096)
+        pairs, comparisons = [], set()
+        with self._db() as db, db:
+            db.execute("BEGIN")
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='cycle_receipts'").fetchone():
+                raise ContractError("cycle execution receipts are unavailable")
+            for value in rows:
+                pair = fields(value, {"comparison_id", "preferred_seq", "other_seq", "budget_seconds", "evidence_sha256"})
+                ident = identifier(pair["comparison_id"])
+                sha256(pair["evidence_sha256"])
+                budget = pair["budget_seconds"]
+                if type(budget) not in (int, float) or not math.isfinite(budget) or budget <= 0 or ident in comparisons:
+                    raise ContractError("comparisons require a unique ID and a finite positive budget")
+                left, right = (self._cycle_decision(db, pair[key]) for key in ("preferred_seq", "other_seq"))
+                binding_keys = ("task_sha256", "deck_sha256", "scope_sha256", "feature_version", "scope_features")
+                if left["context"] != right["context"] or any(left["cycle"][key] != right["cycle"][key] for key in binding_keys):
+                    raise ContractError("comparable work must share the frozen goal and decision inputs")
+                preferred, other = (row["cycle"]["selected"] for row in (left, right))
+                if (preferred["unit"], preferred["units"]) == (other["unit"], other["units"]):
+                    raise ContractError("comparison requires distinct work proposals")
+                receipts = []
+                for key, decision in zip(("preferred_seq", "other_seq"), (left, right), strict=True):
+                    found = db.execute("SELECT payload FROM cycle_receipts WHERE decision_seq=?", (pair[key],)).fetchone()
+                    receipt = json.loads(found[0]) if found else {}
+                    if (decision["budget_units"] < 1 or receipt.get("paused", True)
+                            or receipt.get("executed_units") != decision["budget_units"]
+                            or not 0 < receipt["elapsed_seconds"] <= budget):
+                        raise ContractError("both proposals require completed execution receipts under the shared budget")
+                    receipts.append(receipt)
+                pairs.append({"context": left["context"], "scope_features": left["cycle"]["scope_features"],
+                              "preferred": preferred, "other": other,
+                              "evidence": {"comparison_id": ident, "preferred_result_id": "cycle-" + str(pair["preferred_seq"]),
+                                           "other_result_id": "cycle-" + str(pair["other_seq"]), "budget_seconds": budget,
+                                           "preferred_seconds": receipts[0]["elapsed_seconds"],
+                                           "other_seconds": receipts[1]["elapsed_seconds"], "evidence_sha256": pair["evidence_sha256"]}})
+                comparisons.add(ident)
+        return {"schema_version": 1, "source": self.source, "pairs": pairs}
+
     def history(self):
         with self._db() as db:
             return [dict(seq=r[0], **json.loads(r[1])) for r in db.execute("SELECT seq,payload FROM decisions ORDER BY seq")]
@@ -612,7 +716,7 @@ class Coordinator:
         with self._db() as db:
             rows = {table: [dict(row) for row in db.execute(f"SELECT * FROM {table} ORDER BY 1,2")]
                     for table in ("meta", "candidates", "forecasts", "jobs", "results", "checks", "alerts", "decisions")}
-            for table in ("resolutions", "cycle_receipts"):
+            for table in ("resolutions", "cycle_receipts", "usage_roles", "work_goals", "work_executions"):
                 if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
                     rows[table] = [dict(row) for row in db.execute(f"SELECT * FROM {table} ORDER BY 1,2")]
         return digest(rows)
@@ -636,6 +740,19 @@ class Coordinator:
                 result = self.forecast_status(params["forecast_id"])
             elif method == "route.context":
                 result = self._route_context(params)
+            elif method == "usage.role.register":
+                result = self._usage_role_register(params)
+            elif method == "usage.roles":
+                result = self._usage_roles(params)
+            elif method == "ranking.dataset":
+                result = self._ranking_dataset(params)
+            elif method in ("goal.submit", "goal.read", "work.dispatch"):
+                work = WorkGoals(self)
+                result = {"goal.submit": work.submit, "goal.read": work.read, "work.dispatch": work.dispatch}[method](params)
+            elif method == "result.read":
+                fields(params, {"result_id"})
+                with self._db() as db:
+                    result = json.loads(self._row(db, "results", params["result_id"])["payload"])
             elif method in ("candidate.read", "job.read"):
                 key, table = ("candidate_id", "candidates") if method == "candidate.read" else ("job_id", "jobs")
                 fields(params, {key}, {"with_result"} if table == "jobs" else set())

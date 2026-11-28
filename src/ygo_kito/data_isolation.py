@@ -66,11 +66,13 @@ class ConstructionAdmission:
 
 
 class DataIndex:
-    def __init__(self,root,*,storage_limits=None):
+    def __init__(self,root,*,storage_limits=None,read_only=False):
         requested=validate_storage_limits(storage_limits)
         original=Path(root)
         if requested is not None and original.is_symlink():raise ContractError('bounded data index root symlinks unsupported')
-        self.root=original.resolve();self.root.mkdir(parents=True,exist_ok=True)
+        self.root=original.resolve()
+        self.read_only=read_only
+        if not read_only:self.root.mkdir(parents=True,exist_ok=True)
         self.path=self.root/'data-index.sqlite3'
         if self.path.is_symlink():raise ContractError('data index symlinks unsupported')
         self.storage_policy_path=self.root/'data-storage-limits.json'
@@ -85,6 +87,13 @@ class DataIndex:
         if self._storage_limits is not None and original.is_symlink():
             raise ContractError('bounded data index root symlinks unsupported')
         self._new_storage_policy=stored is None and requested is not None
+        if read_only:
+            if self._new_storage_policy or not self.path.is_file():
+                raise ContractError('read-only data index requires an existing store and policy')
+            with self._connection() as db:
+                if db.execute('PRAGMA application_id').fetchone()[0]!=APPLICATION_ID:
+                    raise ContractError('file is not a data isolation index')
+            return
         with self._connection() as db:
             if self._new_storage_policy:self._persist_policy()
             db.execute('BEGIN IMMEDIATE')
@@ -156,12 +165,12 @@ class DataIndex:
     def _connection(self):
         self._check_policy()
         if self.path.is_symlink():raise ContractError('data index symlinks unsupported')
-        db=sqlite3.connect(self.path)
+        db=sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True) if self.read_only else sqlite3.connect(self.path)
         try:
             app=db.execute('PRAGMA application_id').fetchone()[0]
             if db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() and app!=APPLICATION_ID:
                 raise ContractError('file is not a data isolation index')
-            self._configure_storage(db)
+            if not self.read_only:self._configure_storage(db)
             with db:yield db
         except sqlite3.Error as error:
             code=getattr(error,'sqlite_errorcode',None)

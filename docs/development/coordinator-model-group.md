@@ -20,6 +20,26 @@
 
 课程退出该周期时写入 `cycle_receipt`，记录对应派工序号、耗用的执行单位和实测秒数。评估工作校验派工序号、冻结窗口和剩余额度，回执关联已收回的评估结果 ID。相同的执行回执可重送，冲突拒绝。恢复时收取已在台账完成的待收结果，按原窗口推进监测游标。未被领取的同一任务可重新绑定派工，已领取的结果归属以启动时的记录为准。中断周期缺失的用时保留未知。
 
+可信宿主使用 `ranking.dataset` 提交 `comparisons`。每项提供 `comparison_id`、`preferred_seq`、`other_seq`、`budget_seconds` 和审阅证据 `evidence_sha256`。台账校验任务、冻结牌表及评估范围、事前特征和双方完整执行回执，再导出 `CoordinatorTaskRanker.fit` 可读的成对样本。
+
+## 工作目标与任务执行
+
+`goal.submit` 接受 `goal_id`、从 1 开始的 `revision`、`request`、`success_condition`、`priority`、`budget` 和 `tasks`。可保存 `constraints`、`preferences`、`questions` 及 `answers`。目标有待答事项时停在当前版本，提交明确答复后的新版本可继续。任务提供 `task_id`、`kind`、`subject` 和依赖 `after`。执行范围由结构化 `subject` 及其绑定的已有工件确定，目标文字用于审阅。依赖引用同版本中更早声明的任务。
+
+| 任务种类 | `subject` | 预算单位与结果 |
+| --- | --- | --- |
+| `construction_interpret` | `text` | `request_interpretations` 计一次需求解释，返回现有解释器的结构化结果 |
+| `evaluate_duel` | `forecast_id`、`seed`、`purpose` | `evaluation_attempts` 按实际冻结评估尝试计量，沿用 `job.claim` 与 `results.append`，相同窗口的已有种子结果可引用 |
+| `replay_review` | `result_id` 或依赖 `from_task`，可选 `game_number`。也可传索引 `artifact_id`，可选 `decision_id` | `replay_reviews` 按复盘任务计量，返回小局结果引用或指定席位决策的复盘 |
+
+`work.dispatch` 使用稳定的 `execution_id`，可用 `kinds` 限定本次执行能力。同级可运行目标轮转，评估租用期间可以执行独立复盘和需求解释。`goal.read` 默认查最新版本，可指定旧版本。迟到结果更新原执行，正式赛果仍按原冻结窗口登记。复盘任务可通过 `result.read` 读取有回执的小局，使用 `--work-data-index` 的宿主也可从已存在的 DataIndex 只读复盘指定工件。
+
+## 逐局复盘与用卡反馈
+
+正常小局回执可保存席位复盘，包含实际动作、合法备选及可对齐的原生结算证据。正式赛果照常登记。`coordinator-replay-compare` 可比较来自同一冻结初态和策略的两项索引工件与原生录像，校验索引中的录像摘要，并匹配两次执行首先采用不同合法动作的同一窗口。通过 `--compromise-task` 提供替代终点的任务定义，通过 `--budget-stop` 保留进一步核查受限的原因。原终点的可达性、已实证的替代终点与当前建议分别输出。
+
+课程达到既有构筑优化触发条件时，汇总该阶段同任务与同牌表版本的用卡数据。当前工程阈值要求一张卡至少列入 20 局、至少有 5 局确认过用途或合法使用机会、使用率至多 5%。通过 `usage.role.register` 登记该牌表中已审阅的职责，参数包括 `review_id`、`candidate_id`、`card_id`、`disposition`、`function` 及 `evidence_sha256`。已核实对策用途、操作问题、卡位问题分别采用 `rare_counter`、`policy_review`、`optimizer_review`。任务必需卡受保护。操作问题用实际机会的工件和窗口生成回放任务，卡位问题通过已有 `optimization_feedback` 进入构筑。缺少用途证据时保留观察。
+
 ## 固定角色与结构化协议
 
 命令 `coordinator-call INPUT --ledger PATH --role ROLE`接收严格JSON：
@@ -30,9 +50,9 @@
 
 | 宿主固定角色 | 可调用方法 |
 | --- | --- |
-| monitor | status、history、candidate.read、forecast.read、job.read、route.context |
+| monitor | status、history、candidate.read、forecast.read、job.read、result.read、route.context、goal.read、usage.roles |
 | build_goal / build_optimizer | 上述只读方法，以及handoff.submit、forecast.register |
-| coordinator | 上述只读方法，以及 handoff.submit、forecast.register、job.schedule、route、rebuild.resolve |
+| coordinator | 上述只读方法，以及 handoff.submit、forecast.register、job.schedule、route、rebuild.resolve、goal.submit、work.dispatch、usage.role.register、ranking.dataset |
 | duel_worker | job.read、job.claim、results.append |
 
 角色与证据source由可信宿主设置，请求不能修改。默认不初始化缺失台账，monitor不能创建；首次创建须显式`--create`。台账绑定`real_engine`或`synthetic_contract_test`与固定反馈配置，二者不可混写。拒绝符号链接、其他SQLite应用、未知字段、跨版本/跨任务结果及角色越权。数据库事务保护整批结果；同结果完全一致时幂等，冲突拒绝并回滚。

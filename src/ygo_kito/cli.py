@@ -169,7 +169,17 @@ def parser():
     control.add_argument("--source", choices=("real_engine", "synthetic_contract_test"), default="real_engine")
     control.add_argument("--root", type=Path, default=Path(".cache"))
     control.add_argument("--feedback-policy", type=Path, default=Path("configs/coordinator-feedback-engineering.json"))
+    control.add_argument("--work-data-index", type=Path, help="host-owned existing DataIndex root for episode reviews")
     control.add_argument("--create", action="store_true")
+    review = sub.add_parser("coordinator-replay-compare", help="compare two completed native replays at their first legal fork")
+    review.add_argument("--data-index", type=Path, required=True)
+    review.add_argument("--task", type=Path, required=True)
+    review.add_argument("--played-artifact", required=True)
+    review.add_argument("--played-trace", type=Path, required=True)
+    review.add_argument("--alternative-artifact", required=True)
+    review.add_argument("--alternative-trace", type=Path, required=True)
+    review.add_argument("--compromise-task", type=Path)
+    review.add_argument("--budget-stop")
     preflight = sub.add_parser("training-preflight", help="local CPU health and pending training gates; no credentials or paid launch")
     preflight.add_argument("--root", type=Path, default=Path(".cache"))
     preflight.add_argument("--plan", type=Path, default=Path("configs/training-plan-v1.json"))
@@ -520,16 +530,37 @@ def main(argv=None) -> int:
                 from .coord_contracts import FeedbackPolicy
                 from .coordinator import Coordinator
                 payload = read_json(args.input)
-                assets = None
+                assets = work_index = None
                 if (args.role in ("coordinator", "build_goal", "build_optimizer") and args.source == "real_engine"
                         and isinstance(payload, dict) and payload.get("method") == "handoff.submit"):
                     from .build_pipeline import BuildAssets
                     assets = BuildAssets(args.root)
+                if (args.work_data_index is not None and args.role == "coordinator"
+                        and isinstance(payload, dict) and payload.get("method") == "work.dispatch"):
+                    from .data_isolation import DataIndex
+
+                    work_index = DataIndex(args.work_data_index, read_only=True)
                 host = Coordinator(args.ledger, FeedbackPolicy.from_dict(read_json(args.feedback_policy)), role=args.role,
-                                   source=args.source, assets=assets, create=args.create)
+                                   source=args.source, assets=assets, create=args.create, work_index=work_index)
                 output = host.dispatch(payload)
                 print(canonical_json(output))
                 return 0 if output["ok"] else 2
+            case "coordinator-replay-compare":
+                from .build_contracts import BuildTask
+                from .coordinator_review import compare_replay_branches
+                from .data_isolation import DataIndex
+
+                index = DataIndex(args.data_index, read_only=True)
+                episodes = []
+                for artifact_id, trace in ((args.played_artifact, args.played_trace),
+                                           (args.alternative_artifact, args.alternative_trace)):
+                    envelope = index.artifact(artifact_id)
+                    if envelope["family"] != "duel":
+                        raise ContractError("native replay comparison requires indexed duel episodes")
+                    episodes.append(dict(envelope["payload"], _private_audit=read_json(trace)))
+                task = BuildTask.from_dict(read_json(args.task))
+                compromise = BuildTask.from_dict(read_json(args.compromise_task)) if args.compromise_task else None
+                output = compare_replay_branches(task, *episodes, compromise_task=compromise, budget_stop=args.budget_stop)
             case "agent-serve" | "agent-call":
                 from .agent_bridge import AgentBridge, serve_bridge
                 backend = None

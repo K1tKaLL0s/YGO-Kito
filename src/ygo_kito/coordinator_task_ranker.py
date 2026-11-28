@@ -41,11 +41,13 @@ def _task_features(context, scope, task):
 
 def _comparison(value):
     fields(value, {"comparison_id", "preferred_result_id", "other_result_id",
-                   "budget_seconds", "preferred_seconds", "other_seconds"})
+                   "budget_seconds", "preferred_seconds", "other_seconds"}, {"evidence_sha256"})
     for key in ("comparison_id", "preferred_result_id", "other_result_id"):
         identifier(value[key])
     if value["preferred_result_id"] == value["other_result_id"]:
         raise ContractError("pair requires two distinct executed results")
+    if "evidence_sha256" in value:
+        sha256(value["evidence_sha256"])
     budget, preferred, other = (value[key] for key in ("budget_seconds", "preferred_seconds", "other_seconds"))
     if any(type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0
            for seconds in (budget, preferred, other)) or max(preferred, other) > budget:

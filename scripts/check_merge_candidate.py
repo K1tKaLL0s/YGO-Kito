@@ -56,6 +56,7 @@ MODULES=(
     "tests.test_coordinator_control.ScopedNetworkTests.test_fitted_ranker_drives_the_course_and_reloads_bound_execution_receipts",
     "tests.test_coordinator_control.LedgerFixture.test_context_probe_is_read_only_and_mandatory_rebuild_bypasses_scoring",
     "tests.test_coordinator_control.LedgerFixture.test_pending_job_can_be_rebound_before_lease_and_only_new_cycle_collects_it",
+    "tests.test_coordinator_work",
     "tests.test_design_supervisor", "tests.test_live_supervisor_guard",
     "tests.test_basic_cb_probe_budget",
     "tests.test_cb_chain_regressions",

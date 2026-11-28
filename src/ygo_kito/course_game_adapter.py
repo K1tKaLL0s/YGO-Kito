@@ -530,6 +530,16 @@ class CourseGameAdapter:
             record.update(actor_core_seat=seat, seat_order=list(spec.seat_order), profile_sha256=digest(profile),
                 opponent_binding=copy.deepcopy(opponent.binding), trajectory_sha256=summary["trajectory_sha256"],
                 sample_policy_sha256=episode["policy_sha256"], sample_policy_version=episode["policy_version"])
+            if "card_use" in summary and self._admission_task is not None:
+                record["card_use"] = dict(summary["card_use"], task_sha256=self._admission_task.sha256,
+                                          construction_sha256=digest(self._originals[self.actor_id].to_dict()))
+            if "_private_audit" in episode:
+                from .coordinator_review import review_game
+
+                try:
+                    record["tactical_review"] = review_game(episode, task=self._admission_task)
+                except (ValueError, KeyError):
+                    record["tactical_review_status"] = "evidence_unmatched"
             record["data"] = self._index(spec, episode)
             if self.purpose == "train":
                 record["model_update_started"] = True

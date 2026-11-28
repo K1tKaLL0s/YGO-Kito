@@ -21,7 +21,9 @@ from torch.distributions import Categorical
 
 from .agent_monitor import RunMonitor, RunReporter
 from .agent_registry import identifier
+from .build_contracts import DeckParts, digest
 from .contracts import ActionSelection
+from .duel_usage import game_card_use
 from .duel_model import DuelActorCritic, DuelModelConfig, FEATURE_VERSION, PlayerEncoder, parameter_digest
 from .effect_duel import choose_effect_duel_action, public_card_facts
 from .native import NativeError, NativeNormalEngine
@@ -267,6 +269,10 @@ class CpuTrainer:
                        "decision_policy": PLANNING_VERSION, "combo_plan_count": len(combo_plans),
                        "planning_projection": "conditional-approximate-not-core-verified",
                        "trajectory_sha256": hashlib.sha256(canonical_json(audit).encode()).hexdigest()}
+            if getattr(engine, "modern_actions", False):
+                seat = cfg.actor_seat
+                deck = DeckParts(tuple(profile["decks"][seat]), tuple(profile.get("extras", [[], []])[seat]))
+                summary["card_use"] = game_card_use(deck, engine._observation(seat), steps)
             if training_attempt_cursor is not None: summary["sampling_attempt_cursor"] = sample_cursor
             if curriculum is not None:
                 summary['curriculum']={'kind':'engineering-scripted-prefix-and-baseline-continuation',
@@ -282,6 +288,7 @@ class CpuTrainer:
                                'resources':engine.receipt,'responses':audit,'events':engine.events,'outcome':engine.outcome,
                                'final_observations':[json.loads(canonical_json(asdict(engine._observation(p)))) for p in (0,1)],
                                'result':{'turns':engine.turn,'life_points':engine.life_points},'opponent_binding':summary['opponent_binding']}
+                summary["native_trace_sha256"] = digest(private_audit)
         if purpose == "train":
             self.episode_cursor += 1
         episode={"source": "live-core-actor-seat", "policy_version": version, "policy_sha256": policy_hash,

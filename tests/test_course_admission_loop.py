@@ -42,6 +42,7 @@ class AdmissionLoopContracts(unittest.TestCase):
         controller.status=Mock(return_value={'matches':0,'mandatory_rebuild':mandatory,
             'pending_review':review,'own_pending_review':review,'rebuild_validation_eligible':False})
         controller.pending_training_feedback=Mock(return_value={'match_ids':['actual-loss']})
+        controller._review_card_use=Mock(return_value={"optimization_feedback":[]})
         controller.monitoring_due=Mock(return_value=due);controller.save=Mock()
         return controller
 
