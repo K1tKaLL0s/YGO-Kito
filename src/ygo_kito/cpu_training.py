@@ -6,6 +6,7 @@ Checkpoint recovery is verified at complete-episode boundaries, never mid-duel.
 """
 
 from dataclasses import asdict, dataclass, field
+from contextlib import nullcontext
 import hashlib
 import json
 import math
@@ -29,6 +30,7 @@ from .native_assets import verify_resources
 from .normal_duel import request_digest
 from .hierarchical_policy import score_requests, sample_index, validate_receipt
 from .duel_planning import DuelPlanner, VERSION as PLANNING_VERSION, replay_planning_bias
+from .duel_timing import SeatTimingJournal
 from .device import (resolve_device, execution_metadata, checkpoint_device, optimizer_to,
                      capture_device_rng, restore_device_rng, checkpoint_execution)
 from .validation import ContractError, canonical_json, fields, integer
@@ -146,7 +148,8 @@ class CpuTrainer:
     def sample_episode(self, root, profile, *, purpose="train", seed=None,
                        policy_seed=None, opponent="visible-effects-first-v1",opponent_adapter=None,engine_factory=None,
                        combo_plans=(), planning_facts=None, planning_responses=None, planning_budget=None,
-                       effect_limit_bindings=(), training_attempt_cursor=None):
+                       effect_limit_bindings=(), training_attempt_cursor=None, response_likelihoods=None, timing_journal=None,
+                       fixed_response_probability=None):
         if purpose not in ("train", "validation","final_eval") or opponent not in ("visible-effects-first-v1", "visible-effects-last-option-v1"):
             raise ContractError("unsupported sample purpose or fixed opponent")
         if opponent_adapter is not None:
@@ -191,7 +194,14 @@ class CpuTrainer:
             if isinstance(opponent_adapter, WindBotOpponent):
                 from functools import partial
                 factory = partial(opponent_adapter.managed_engine_factory, factory)
-        with factory(root, scenario="effect-duel", deck_profile=profile, seed=seed,selection_key=selection_key) as engine:
+        timing = timing_journal
+        if timing is not None and (not isinstance(timing, SeatTimingJournal) or timing.seat != cfg.actor_seat
+                                   or not timing.capture or timing.windows):
+            raise ContractError("fresh locked-client timing journal for the actor seat required")
+        if timing is None and response_likelihoods is not None:
+            timing = SeatTimingJournal(cfg.actor_seat)
+        with (factory(root, scenario="effect-duel", deck_profile=profile, seed=seed,selection_key=selection_key) as engine,
+              timing.attach(engine) if timing is not None else nullcontext()):
             facts = public_card_facts(root)
             # The planner receives ONLY the actor's unordered inventory and
             # sanitized own CB intents. Never pass profile/engine/seed/rows
@@ -199,7 +209,8 @@ class CpuTrainer:
             planner = DuelPlanner(own_deck=tuple(profile['decks'][cfg.actor_seat])+
                 tuple(profile.get('extras',[[],[]])[cfg.actor_seat]), plans=combo_plans,
                 facts=facts if planning_facts is None else planning_facts,
-                responses=planning_responses, budget=planning_budget,effect_limit_bindings=effect_limit_bindings)
+                responses=planning_responses, budget=planning_budget,effect_limit_bindings=effect_limit_bindings,
+                response_likelihoods=response_likelihoods, fixed_response_probability=fixed_response_probability)
             driver,assigned=(None,())
             if curriculum is not None:
                 from .private_cases import prompt_curriculum
@@ -229,11 +240,15 @@ class CpuTrainer:
                         "profile": profile, "resources": engine.receipt,
                         "selection_key_audit_only": engine._selection_seed,
                         "events": engine.events, "native_continuation_available": False})
-                if request.observation.observer == cfg.actor_seat and (driver is None or request.prompt.message in assigned):
+                automatic = timing.automatic_action(request) if timing is not None else None
+                if automatic is not None:
+                    action = automatic
+                elif request.observation.observer == cfg.actor_seat and (driver is None or request.prompt.message in assigned):
                     tick = time.perf_counter()
                     with torch.no_grad():
                         logits, values = score_requests(self.model,self.encoder,[request])
-                        planned, planning = planner.evaluate(request,logits[0])
+                        observed = timing.observed(request) if response_likelihoods is not None else ()
+                        planned, planning = planner.evaluate(request,logits[0],response_windows=observed)
                         logits = planned.unsqueeze(0)
                         distribution = Categorical(logits=logits)
                         index, hierarchy = sample_index(logits[0],generator=sampler_rng,max_actions=cfg.model.max_actions)
@@ -250,7 +265,7 @@ class CpuTrainer:
                         action = request.actions[-1]
                 audit.append({"player": request.observation.observer, "request_sha256": request_digest(request), "action_id": action.action_id})
                 engine.submit(ActionSelection(request.context.run_id, request.duel_id, request.decision_id, action.action_id))
-                if request.observation.observer == cfg.actor_seat:
+                if request.observation.observer == cfg.actor_seat and automatic is None:
                     planner.accepted(request,action)
                 request = engine.next_decision()
             if engine.outcome is None or engine.events[-1]["kind"] != 5 or not steps:

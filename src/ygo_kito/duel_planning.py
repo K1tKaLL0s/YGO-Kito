@@ -16,6 +16,8 @@ import time
 from .build_contracts import BuildTask, DeckParts, digest
 from .contracts import DecisionRequest
 from .duel_effect_limits import EffectLimitTracker, RULES
+from .duel_response import OPERATIONS, ResponseBelief, ResponseLikelihoods, context_for
+from .duel_timing import VIRTUAL_CLIENT
 from .rule_references import library_reference
 from .normal_duel import request_digest
 from .native_protocol import public_operation
@@ -247,7 +249,8 @@ class _Projection:
 
 
 class DuelPlanner:
-    def __init__(self, *, own_deck=(), plans=(), facts=None, responses=None, budget=None,effect_limit_bindings=(),effect_records=None):
+    def __init__(self, *, own_deck=(), plans=(), facts=None, responses=None, budget=None,effect_limit_bindings=(),effect_records=None,
+                 response_likelihoods=None, fixed_response_probability=None):
         self.inventory = Counter(own_deck)  # own unordered contents only
         self.plans = tuple(plans)
         if (len(self.plans) > 8 or any(not isinstance(p, ComboPlan) for p in self.plans) or
@@ -256,6 +259,15 @@ class DuelPlanner:
         self.facts = {c: {k: row[k] for k in ("type", "level", "attack", "defense") if k in row}
                       for c, row in (facts or {}).items()}
         self.responses, self.budget = dict(responses or {}), budget or PlanningBudget()
+        if response_likelihoods is not None and not isinstance(response_likelihoods, ResponseLikelihoods):
+            raise ContractError("planning requires fitted response likelihoods")
+        self.response_likelihoods = response_likelihoods
+        if (fixed_response_probability is not None and
+                (type(fixed_response_probability) not in (int, float) or not 0 <= fixed_response_probability <= 1)):
+            raise ContractError("fixed response probability must lie within [0,1]")
+        self.fixed_response_probability = fixed_response_probability
+        self.response_belief = None
+        self._response_identity = None
         # Consume individual parsed effects, independently of the coarse model
         # vector. Explicit descriptions bind multi-effect cards; never infer an
         # effect number from its native string-table position.
@@ -709,7 +721,7 @@ class DuelPlanner:
         return [n for n,p in enumerate(self.plans)
                 if self._step_matches(p,state.cursors[n],operation,codes,effect_description)]
 
-    def evaluate(self, request, neural_logits):
+    def evaluate(self, request, neural_logits, *, response_windows=()):
         import torch
         if not isinstance(request, DecisionRequest): raise ContractError("validated player request required")
         if request.context.seed is not None: raise ContractError("controller duel seeds cannot enter planning")
@@ -718,6 +730,17 @@ class DuelPlanner:
         self._root_limit = self.budget.nodes
         self._observe(request)
         obs, m = request.observation, self.memory
+        if self.response_likelihoods is not None:
+            identity = (request.context.run_id, request.duel_id, obs.observer)
+            if identity != self._response_identity:
+                self._response_identity = identity
+                self.response_belief = ResponseBelief(self.response_likelihoods, obs.observer)
+            for window in response_windows:
+                if window.context.platform != VIRTUAL_CLIENT or window.turn > obs.turn:
+                    raise ContractError("response evidence is outside the active client or public turn")
+                self.response_belief.observe(window)
+        elif response_windows:
+            raise ContractError("response windows require the observing seat's likelihood model")
         visible = {c.ref: c for c in obs.cards}
         ids = {r:c.card_id for r,c in visible.items() if c.card_id is not None}
         ids.update({c.ref:c.card_id for c in request.search_choices})
@@ -728,7 +751,13 @@ class DuelPlanner:
         for code,n in (self.inventory-counts).items(): cards.extend([(code,"deck",self.facts.get(code,{}).get("attack",0))]*n)
         state = _State(tuple(cards), self._cursors(request),normal_used=m.normal_used,phase=obs.phase,
                        summon_locks=tuple(sorted(m.summon_locks)),life_points=obs.life_points[obs.observer])
-        belief = self._belief(request); risk = belief["response_probability"]
+        belief = self._belief(request); fixed_risk = belief["response_probability"]
+        if self.fixed_response_probability is not None:
+            fixed_risk = self.fixed_response_probability
+            belief.update(response_probability=fixed_risk, probability_status="declared_fixed_probability")
+        if self.response_belief is not None:
+            belief.update(probability_status="window_conditioned_bayesian", fixed_response_probability=fixed_risk,
+                          response_probability=None, window_estimates={})
         values = neural_logits.detach().cpu().tolist()
         def rank(i):
             a = request.actions[i]; codes = tuple(ids[r] for r in a.card_refs if r in ids)
@@ -755,6 +784,12 @@ class DuelPlanner:
             self._nodes += 1
             a = request.actions[i]; codes = tuple(ids[r] for r in a.card_refs if r in ids)
             operation = self._operation(request,a)
+            risk = fixed_risk
+            if self.response_belief is not None and operation in OPERATIONS:
+                if operation not in belief["window_estimates"]:
+                    ctx = context_for(request, VIRTUAL_CLIENT, operation)
+                    belief["window_estimates"][operation] = self.response_belief.probability(ctx, obs.turn)
+                risk = belief["window_estimates"][operation]["probability"]
             description=None if a.details is None else a.details.description
             projection = self._project(state,operation,codes,root=True,effect_description=description) if codes and operation in ("summon","special_summon","activate","search") else None
             matching = self._matches(operation, codes, state,effect_description=description)
