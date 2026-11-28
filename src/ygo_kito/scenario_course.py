@@ -789,8 +789,14 @@ class ScenarioCourse:
             "kind": kind, "automatic_retry": False})
         started = time.monotonic()
         try:
+            attached_usage = None
             if kind == "construction":
-                result = self.feedback.apply_construction(feedback_id, artifact_id, task or self._task(), roles=roles if roles is not None else ("build_goal","build_optimizer"))
+                effective_roles = roles if roles is not None else ("build_goal", "build_optimizer")
+                if "build_optimizer" in effective_roles:
+                    from .duel_usage import construction_card_use
+                    attached_usage = construction_card_use((receipt for match in self.records for receipt in match["receipts"]),
+                                                           digest(self.deck.to_dict()))
+                result = self.feedback.apply_construction(feedback_id, artifact_id, task or self._task(), roles=effective_roles)
             elif kind == "coordinator":
                 result = self.feedback.apply_coordinator(feedback_id, artifact_id, examples)
             elif kind == "task_preference":
@@ -798,8 +804,12 @@ class ScenarioCourse:
             elif kind == "graph_preference":
                 result = self.feedback.apply_graph_preference(feedback_id, artifact_id, self.selection, preferred_index)
             else: raise ContractError("unknown indexed course feedback kind")
-            self.events.append({"kind": "indexed_feedback_applied", "feedback_id": feedback_id,
-                "artifact_id": artifact_id, "quality_inferred_from_single_duel": False})
+            event = {"kind": "indexed_feedback_applied", "feedback_id": feedback_id,
+                     "artifact_id": artifact_id, "quality_inferred_from_single_duel": False}
+            if attached_usage is not None:
+                result = dict(result, duel_card_use=attached_usage)
+                event["duel_card_use"] = attached_usage
+            self.events.append(event)
             self.active_seconds += time.monotonic()-started
             self.save(); marker.unlink()
             return result

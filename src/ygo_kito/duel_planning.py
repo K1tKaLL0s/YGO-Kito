@@ -721,15 +721,8 @@ class DuelPlanner:
         return [n for n,p in enumerate(self.plans)
                 if self._step_matches(p,state.cursors[n],operation,codes,effect_description)]
 
-    def evaluate(self, request, neural_logits, *, response_windows=()):
-        import torch
-        if not isinstance(request, DecisionRequest): raise ContractError("validated player request required")
-        if request.context.seed is not None: raise ContractError("controller duel seeds cannot enter planning")
-        if neural_logits.ndim != 1 or len(neural_logits) != len(request.actions): raise ContractError("complete root logits required")
-        self._nodes = 0; self._deadline = time.perf_counter()+self.budget.seconds
-        self._root_limit = self.budget.nodes
-        self._observe(request)
-        obs, m = request.observation, self.memory
+    def observe_responses(self, request, response_windows):
+        obs = request.observation
         if self.response_likelihoods is not None:
             identity = (request.context.run_id, request.duel_id, obs.observer)
             if identity != self._response_identity:
@@ -741,6 +734,21 @@ class DuelPlanner:
                 self.response_belief.observe(window)
         elif response_windows:
             raise ContractError("response windows require the observing seat's likelihood model")
+
+    def evaluate(self, request, neural_logits, *, response_windows=(), terminal_value=None, deadline=None):
+        import torch
+        if not isinstance(request, DecisionRequest): raise ContractError("validated player request required")
+        if request.context.seed is not None: raise ContractError("controller duel seeds cannot enter planning")
+        if neural_logits.ndim != 1 or len(neural_logits) != len(request.actions): raise ContractError("complete root logits required")
+        if terminal_value is not None and (type(terminal_value) not in (int, float) or not -1 <= terminal_value <= 1):
+            raise ContractError("terminal outcome expectation must lie within [-1,1]")
+        self._nodes = 0; self._deadline = time.perf_counter()+self.budget.seconds
+        if deadline is not None:
+            self._deadline = min(self._deadline, deadline)
+        self._root_limit = self.budget.nodes
+        self._observe(request)
+        self.observe_responses(request, response_windows)
+        obs, m = request.observation, self.memory
         visible = {c.ref: c for c in obs.cards}
         ids = {r:c.card_id for r,c in visible.items() if c.card_id is not None}
         ids.update({c.ref:c.card_id for c in request.search_choices})
@@ -813,6 +821,10 @@ class DuelPlanner:
                 if failed is not None:
                     bad,recovery = self._continuation(failed,self.budget.depth-1,0.)
             value = (1-p)*good+p*bad-baseline
+            if terminal_value is not None:
+                cutoff = math.atanh(max(-.999999, min(.999999, terminal_value)))
+                value = ((1-p)*math.tanh(cutoff+(good-baseline)/2) + p*math.tanh(cutoff+(bad-baseline)/2)
+                         -terminal_value)
             combat = []
             if operation == "attack" and a.card_refs:
                 attacker = visible.get(a.card_refs[0]); target = visible.get(a.card_refs[1]) if len(a.card_refs)>1 else None
@@ -868,6 +880,8 @@ class DuelPlanner:
             "starting_conditions":{p.plan_id:{"required":list(p.opening),
                 "currently_in_hand": all(Counter(c for c,z,_ in cards if z == "hand")[c]>=n for c,n in Counter(p.opening).items())}
                 for p in self.plans}}
+        if terminal_value is not None:
+            receipt["terminal_value"] = terminal_value
         self.last_receipt = receipt
         return neural_logits + neural_logits.new_tensor(bias), receipt
 

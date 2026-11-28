@@ -131,24 +131,35 @@ def ppo_inputs(episode, sampler, session):
     chosen = [steps[i] for i in indices.tolist()]
     adv = advantages[indices]
     adv = normalize_advantages(adv)
-    return {"requests": tuple(s["request"] for s in chosen), "encoder":sampler.encoder,
+    result = {"requests": tuple(s["request"] for s in chosen), "encoder":sampler.encoder,
             "actions": torch.tensor([s["action_index"] for s in chosen]),
             "old_log_probs": torch.tensor([s["old_log_prob"] for s in chosen]),
             "planning_bias": replay_planning_bias(torch.zeros(len(chosen),max(len(s["request"].actions) for s in chosen)),chosen),
             "advantages": adv, "returns": returns[indices], "samples": len(chosen)}
+    if getattr(session.model, "terminal_outcome_head", None) is not None:
+        from .duel_model import terminal_class
+        result["terminal_targets"] = torch.full((len(chosen),), terminal_class(episode["summary"]["terminal_reward"]), dtype=torch.long)
+    return result
 
 
 def ppo_loss(session, values, config):
     values = move_batch(values, model_device(session.model))
     session.model.train()
+    terminal = "terminal_targets" in values
+    scoring = {"terminal_outcomes": True} if terminal else {}
     if 'requests' in values:
-        logits,predicted=score_requests(session.model,values['encoder'],values['requests'])
-    else:logits,predicted=session.model(values['batch'])  # legacy already-encoded small batches
+        batch_result = score_requests(session.model,values['encoder'],values['requests'], **scoring)
+    else:
+        batch_result = session.model(values['batch'], **scoring)
+    logits, predicted = batch_result[:2]
     if "planning_bias" in values: logits = logits+values["planning_bias"]
     distribution = Categorical(logits=logits)
     ratio = (distribution.log_prob(values["actions"]) - values["old_log_probs"]).exp()
     policy = -torch.minimum(ratio * values["advantages"], ratio.clamp(1 - config.clip_ratio, 1 + config.clip_ratio) * values["advantages"]).mean()
-    return policy + config.value_weight * ((predicted - values["returns"]) ** 2).mean() - config.entropy_weight * distribution.entropy().mean()
+    loss = policy + config.value_weight * ((predicted - values["returns"]) ** 2).mean() - config.entropy_weight * distribution.entropy().mean()
+    if terminal:
+        loss = loss + config.value_weight * torch.nn.functional.cross_entropy(batch_result[2], values["terminal_targets"])
+    return loss
 
 
 def output(model, batch):

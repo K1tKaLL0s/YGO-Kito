@@ -34,13 +34,13 @@ class PublicRulePolicy:
 class PublicSnapshotPolicy:
     def __init__(self,seat,versions,state):
         import torch
-        from .duel_model import DuelActorCritic,DuelModelConfig,PlayerEncoder,parameter_digest
+        from .duel_model import DuelActorCritic,DuelModelConfig,PlayerEncoder,has_terminal_outcomes,parameter_digest
         self.seat,self.versions=seat,versions
         config=DuelModelConfig(**state['config']['model'])
         self.encoder=PlayerEncoder(state['card_ids'],config)
         # Loading an opponent must not advance the actor/training RNG stream.
         with torch.random.fork_rng(devices=[]):
-            self.model=DuelActorCritic(config,len(state['card_ids'])).to('cpu')
+            self.model=DuelActorCritic(config,len(state['card_ids']),terminal_outcomes=has_terminal_outcomes(state['model'])).to('cpu')
         self.model.load_state_dict(state['model'],strict=True);self.model.eval();self.model.requires_grad_(False)
         self.model_sha256=parameter_digest(self.model)
         if self.model_sha256!=state['model_sha256'] or self.encoder.vocab_sha256!=state['vocab_sha256']:

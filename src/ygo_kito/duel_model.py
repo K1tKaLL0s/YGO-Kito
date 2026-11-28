@@ -217,7 +217,7 @@ class PlayerEncoder:
 
 
 class DuelActorCritic(nn.Module):
-    def __init__(self, config, vocabulary_size):
+    def __init__(self, config, vocabulary_size, *, terminal_outcomes=False):
         super().__init__()
         self.config = config
         w = config.width
@@ -232,8 +232,9 @@ class DuelActorCritic(nn.Module):
         self.action_numbers = nn.Linear(8, w)
         self.policy_head = nn.Sequential(nn.Linear(w * 2, w), nn.Tanh(), nn.Linear(w, 1))
         self.value_head = nn.Sequential(nn.Linear(w, w), nn.Tanh(), nn.Linear(w, 1))
+        self.terminal_outcome_head = nn.Linear(w, 3) if terminal_outcomes else None
 
-    def forward(self, batch):
+    def forward(self, batch, *, terminal_outcomes=False):
         batch = move_batch(batch, model_device(self))
         if not batch["action_mask"].any(dim=1).all():
             raise ContractError("CPU policy requires at least one legal action per row")
@@ -251,7 +252,22 @@ class DuelActorCritic(nn.Module):
             a = a + embedding(actions[..., column])
         logits = self.policy_head(torch.cat((state[:, None].expand(-1, a.shape[1], -1), a), dim=-1)).squeeze(-1)
         logits = logits.masked_fill(~batch["action_mask"], torch.finfo(logits.dtype).min)
-        return logits, self.value_head(state).squeeze(-1)
+        values = self.value_head(state).squeeze(-1)
+        if terminal_outcomes:
+            if self.terminal_outcome_head is None:
+                raise ContractError("the selected duel model has no terminal outcome head")
+            return logits, values, self.terminal_outcome_head(state)
+        return logits, values
+
+
+def has_terminal_outcomes(weights):
+    return any(name.startswith("terminal_outcome_head.") for name in weights)
+
+
+def terminal_class(reward):
+    if type(reward) not in (int, float) or reward not in (-1., 0., 1.):
+        raise ContractError("a clean terminal loss, draw or win is required")
+    return int(reward)+1
 
 
 def parameter_digest(model):

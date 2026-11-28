@@ -23,7 +23,7 @@ from .contracts import ActionSelection, Versions, validate_selection
 from .cpu_training import CpuTrainer
 from .deck_profile import validate_deck_parts, validate_profile
 from .device import model_device
-from .duel_model import DuelActorCritic, DuelModelConfig, FEATURE_VERSION, PlayerEncoder, parameter_digest
+from .duel_model import DuelActorCritic, DuelModelConfig, FEATURE_VERSION, PlayerEncoder, has_terminal_outcomes, parameter_digest
 from .implementation_identity import assert_source_tree, source_tree_snapshot
 from .lora import AdapterSession
 from .native_assets import verify_resources
@@ -74,7 +74,8 @@ def _path(workspace, value):
 
 def _network(config, cards, weights):
     # Initializing a validation/inference object must not consume learner RNG.
-    with torch.random.fork_rng(devices=[]): model = DuelActorCritic(config, len(cards)).to("cpu")
+    with torch.random.fork_rng(devices=[]):
+        model = DuelActorCritic(config, len(cards), terminal_outcomes=has_terminal_outcomes(weights)).to("cpu")
     template = model.state_dict()
     if not isinstance(weights, dict) or set(weights) != set(template):
         raise ContractError("snapshot model parameter names differ")

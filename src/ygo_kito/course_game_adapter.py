@@ -542,6 +542,8 @@ class CourseGameAdapter:
             record.update(actor_core_seat=seat, seat_order=list(spec.seat_order), profile_sha256=digest(profile),
                 opponent_binding=copy.deepcopy(opponent.binding), trajectory_sha256=summary["trajectory_sha256"],
                 sample_policy_sha256=episode["policy_sha256"], sample_policy_version=episode["policy_version"])
+            if "card_use" in summary:
+                record["card_use"] = dict(summary["card_use"], construction_sha256=digest(self._originals[self.actor_id].to_dict()))
             record["data"] = self._index(spec, episode)
             if self.purpose == "train":
                 record["model_update_started"] = True
