@@ -16,7 +16,8 @@ from .bot_build_audit import file_sha
 from .bot_deployment import BotSourceRegistry, PINS
 from .build_contracts import DeckParts, digest
 from .contracts import ActionSelection, Versions
-from .match_runner import GameSpec, MatchParticipant
+from .match_runner import (GameResult, GameSpec, MatchParticipant, MatchRules, MatchRunner, MatchState,
+                           keep_side, sideboard_candidates)
 from .normal_duel import request_digest
 from .opponent_pool import LOCAL_DRIVERS, PublicRulePolicy, replay_private
 from .owned_runtime import run_owned_process
@@ -157,6 +158,72 @@ def _game(config, opponent, seed, seat, assets, adapter):
                    "native_decisions": len(responses), "bot_actions": dict(bot_actions), "game_seconds": time.monotonic()-started}
 
 
+def _verified_private_game(assets, directory, trace, row):
+    _write(directory / "private-replay.json", trace)
+    started = time.monotonic()
+    replay = replay_private(assets.root, trace, engine_factory=assets.engine_factory)
+    if replay["replay_verified"] is not True or replay["callback_errors"]:
+        raise ContractError("native replay did not reproduce the terminal evidence")
+    row.update(replay_verified=True, replay_seconds=time.monotonic() - started, trace_sha256=digest(trace))
+    _write(directory / "result.json", row)
+
+
+def run_host_bo3(config, output):
+    """Run the pinned executor on each effective deck chosen by the host match."""
+    _load(config)
+    if len(config["opponents"]) != 1:
+        raise ContractError("host BO3 requires one explicit locked Ice executor")
+    opponent, = config["opponents"]
+    bot_id = opponent["opponent_id"]
+    initial = DeckParts.from_dict(opponent["deck"])
+    if not initial.side:
+        raise ContractError("host BO3 qualification requires explicit legal Ice Side stock")
+    assets, registry = _assets(config), _registry(config)
+    rules = MatchRules(assets.rows, assets.limits, assets.allowed_card_ids)
+    players = (MatchParticipant("actor", DeckParts.from_dict(config["actor"]["deck"])),
+               MatchParticipant(bot_id, initial))
+    state = MatchState("external-ice-host-bo3", players, rules, {"period": assets.period_context}, "actor")
+    output.mkdir(parents=True, exist_ok=False)
+    _write(output/"plan.json", {"period": assets.period_context, "ice_pin": list(PINS["ice"]), "executor": opponent["executor_id"],
+           "source_audit_sha256": config["bot_runtime"]["audit_sha256"], "participants": [p.deck.to_dict() for p in players],
+           "seeds": config["seeds"][:3], "side_policy": "first stock-preserving host change"})
+    games = []
+
+    def bot_side(request):
+        candidates = sideboard_candidates(request, rules, max_swaps=1, candidate_limit=16)
+        for candidate in candidates:
+            if candidate != request.own_current_deck:
+                return candidate
+        raise ContractError("no legal change from the Ice Side stock")
+
+    def play(spec):
+        profile = assets.validate_profile(spec.profile())
+        actor_seat, bot_seat = spec.seat_of("actor"), spec.seat_of(bot_id)
+        deck = DeckParts(tuple(profile["decks"][bot_seat]), tuple(profile["extras"][bot_seat]),
+                         tuple(profile["sides"][bot_seat]))
+        directory = output/f"game-{spec.game_number}"
+        directory.mkdir()
+        adapter = _adapter(config, registry, assets, opponent, profile, actor_seat)
+        if adapter.binding["opponent_deck_sha256"] != digest(deck.to_dict()):
+            raise ContractError("Ice execution was bound to a different effective deck")
+        trace, row = _game(config, opponent, config["seeds"][spec.game_number-1], actor_seat, assets, adapter)
+        row.update(game_number=spec.game_number, effective_deck=deck.to_dict())
+        _verified_private_game(assets, directory, trace, row)
+        games.append(row)
+        return GameResult(spec.game_number, row["outcome"]["winner"], row["first_core_seat"], True,
+                          "locked-native-ice", row["game_seconds"], row["native_decisions"])
+
+    runner = MatchRunner(state, play, {"actor": keep_side, bot_id: bot_side},
+                         {name: (lambda request: request.participant_id) for name in state.participant_ids})
+    match = runner.run()
+    changed = bool(len(games) > 1 and games[1]["effective_deck"] != games[0]["effective_deck"])
+    result = {"verified": match["status"] == "complete" and changed, "game_count": len(games),
+              "host_sideboard_verified": changed, "client_active_sideboard_qualified": False,
+              "strength_qualified": False, "match": match, "games": games}
+    _write(output/"results.json", result)
+    return result
+
+
 def _worker(plan_path, opponent_index, seed, seat, case_dir):
     plan = read_json(plan_path)
     config = plan["config"]
@@ -182,13 +249,7 @@ def _worker(plan_path, opponent_index, seed, seat, case_dir):
             _write(case_dir / "result.json", {"status": "timeout", "error": str(error)})
             return
         raise
-    _write(case_dir / "private-replay.json", trace)
-    started = time.monotonic()
-    replay = replay_private(assets.root, trace, engine_factory=assets.engine_factory)
-    if replay["replay_verified"] is not True or replay["callback_errors"]:
-        raise ContractError("native replay did not reproduce the terminal evidence")
-    row.update(replay_verified=True, replay_seconds=time.monotonic() - started, trace_sha256=digest(trace))
-    _write(case_dir / "result.json", row)
+    _verified_private_game(assets, case_dir, trace, row)
 
 
 def outcome_statistics(games):

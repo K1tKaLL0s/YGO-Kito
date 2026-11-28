@@ -6,7 +6,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from ygo_kito.duel_baseline import _worker, run_baseline
+from ygo_kito.duel_baseline import _worker, run_baseline, run_host_bo3
 from ygo_kito.validation import canonical_json, read_json
 
 
@@ -19,9 +19,16 @@ def main():
     parser.add_argument("--config", type=Path, required=True, help="explicit period, decks, C# audit and case budgets")
     parser.add_argument("--output", type=Path, required=True, help="new private evidence directory beside the bot workspace")
     parser.add_argument("--workers", type=int, default=1, help="number of independent case processes")
+    parser.add_argument("--host-bo3", action="store_true", help="verify a host-managed Side exchange with the locked executor")
     args = parser.parse_args()
-    result = run_baseline(read_json(args.config), args.output, workers=args.workers)
-    print(canonical_json({k: result[k] for k in ("verified", "game_count", "elapsed_seconds", "plan_sha256")}))
+    config = read_json(args.config)
+    if args.host_bo3:
+        result = run_host_bo3(config, args.output)
+        keys = ("verified", "game_count", "host_sideboard_verified", "client_active_sideboard_qualified")
+    else:
+        result = run_baseline(config, args.output, workers=args.workers)
+        keys = ("verified", "game_count", "elapsed_seconds", "plan_sha256")
+    print(canonical_json({k: result[k] for k in keys}))
     return 0 if result["verified"] else 1
 
 
