@@ -59,3 +59,5 @@ dist/
 # Local source downloads and historical publication request payloads
 /data/staging/
 /tree-batch-*.json
+axis_cognition/migrated_resources/databases/*.cdb
+axis_cognition/datasets/

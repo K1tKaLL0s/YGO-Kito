@@ -1,50 +1,67 @@
 """Run the maintained construction pipeline with existing course weights.
 
 No optimizer step or training worker is started. Basic CB is opt-in and gated.
-Artifacts and a resumable kernel session are written only to --output.
+Artifacts and a resumable kernel session are written to --output.
+The workspace holds reusable reference evaluations.
 """
 import argparse
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import time
 import traceback
 
-from ygo_kito.construction_checkpoint import ConstructionCheckpoint, write_json
+from ygo_kito.construction_checkpoint import (ConstructionCheckpoint, ConstructionReferenceCache,
+    KERNEL_FILENAME, LEGACY_KERNEL_FILENAME, write_json)
 
 
 def export_candidate_artifacts(output, task, candidate, progress):
-    """Keep a partial skeleton distinct from full, unevaluated optimizer lists."""
+    """Export the working list and report pending candidates by identity only."""
     output = Path(output)
+    from ygo_kito.build_contracts import digest
+
     def complete(deck):
         return all(len(deck.get(z, ())) == task['sizes'][z] for z in ('main', 'extra', 'side'))
+
     def ydk(path, deck):
         path.write_text('#created by construction model\n#main\n'+
             '\n'.join(map(str, deck['main']))+'\n#extra\n'+
             '\n'.join(map(str, deck['extra']))+'\n!side\n'+
             '\n'.join(map(str, deck['side']))+'\n', encoding='utf-8')
+
     listing_complete = bool(candidate and complete(candidate.get('deck', {})))
+    current_artifact = 'candidate.json' if listing_complete else 'skeleton.json' if candidate else None
     if candidate:
-        write_json(output/('candidate.json' if listing_complete else 'skeleton.json'), candidate)
+        write_json(output/current_artifact, {key: candidate[key] for key in
+            ('deck', 'deck_sha256', 'candidate_version', 'strategy', 'evaluation_status') if key in candidate})
         if listing_complete:
             write_json(output/'deck.json', candidate['deck'])
             ydk(output/'deck.ydk', candidate['deck'])
-    pending = (progress or {}).get('pending_quality') or {}
+    if current_artifact != 'skeleton.json':
+        (output/'skeleton.json').unlink(missing_ok=True)
+    if not listing_complete:
+        for name in ('candidate.json', 'deck.json', 'deck.ydk'):
+            (output/name).unlink(missing_ok=True)
+    for path in output.iterdir():
+        if re.fullmatch(r'pending-candidate-\d{2}\.(?:json(?:\.tmp)?|ydk)', path.name) and not path.is_dir():
+            path.unlink()
+
+    progress = progress or {}
+    reference_stage = progress.get('pending_reference') or {}
+    pending = progress.get('pending_quality') or reference_stage.get('candidate_batch') or {}
     exports = []
     for index, row in enumerate(pending.get('candidates', ())):
         if not complete(row['deck']):
             raise RuntimeError('pending optimizer candidate is not a complete listing')
-        evaluation = pending.get('evaluations', {}).get(str(index), pending.get('evaluations', {}).get(index))
-        name = 'pending-candidate-'+str(index+1).zfill(2)
-        status = 'evaluated_awaiting_batch_selection' if evaluation is not None else 'static_evaluation_pending'
-        write_json(output/(name+'.json'), dict(candidate_index=index, status=status,
-            candidate=row, evaluation=evaluation, selected=False))
-        ydk(output/(name+'.ydk'), row['deck'])
-        exports.append(dict(candidate_index=index, status=status, file=name+'.ydk'))
+        evaluations = pending.get('evaluations', {})
+        status = ('awaiting_reference' if reference_stage else 'evaluated_awaiting_batch_selection'
+                  if str(index) in evaluations or index in evaluations else 'static_evaluation_pending')
+        exports.append(dict(candidate_index=index, status=status,
+                            deck_sha256=row.get('deck_sha256') or digest(row['deck'])))
     write_json(output/'candidate-exports.json', dict(listing_complete=listing_complete,
-        current_artifact='candidate.json' if listing_complete else 'skeleton.json' if candidate else None,
-        pending_candidates=exports))
+        current_artifact=current_artifact, pending_candidates=exports))
     return listing_complete, exports
 
 
@@ -113,6 +130,25 @@ def advance_construction(kernel, selection, checkpoint, *, pause_requested, stat
         pause_requested=pause_requested, _checkpoint=commit, **options)
 
 
+def isolate_trial_kernel(models, candidate_budget=None, scoring_profile=None):
+    from ygo_kito.autonomous_construction import AutonomousConstructionKernel
+
+    original = models.kernel
+    source_binding = dict(original.source_binding)
+    if candidate_budget is not None:
+        source_binding["construction_candidate_budget"] = candidate_budget
+    if scoring_profile and scoring_profile != "legacy":
+        source_binding["construction_scoring_profile"] = scoring_profile
+    kernel = AutonomousConstructionKernel(models.builder, models.coordinator, assets=original.assets,
+        host_available_ids=original.requested_ids, source_binding=source_binding,
+        theme_minimum=original.theme_minimum, pool_limit=original.pool_limit,
+        candidate_limit=original.candidate_limit, allowed_theme_ids=original.allowed_theme_ids)
+    kernel.updates = dict(original.updates)
+    kernel.graph_updates = dict(original.graph_updates)
+    models.kernel = kernel
+    return kernel
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkpoint', type=Path, required=True)
@@ -121,30 +157,52 @@ def main(argv=None):
     parser.add_argument('--workspace', type=Path, required=True)
     parser.add_argument('--native-root', type=Path, required=True)
     parser.add_argument('--period', required=True)
+    parser.add_argument('--request', help='Chinese, English, or Japanese construction task; defaults to the course wording')
     parser.add_argument('--theme', help='Verify the host-selected theme identifier')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--mode', choices=('development','online'), default='development')
     parser.add_argument('--seconds', type=float, help='Online task deadline; development has no deadline')
     parser.add_argument('--slice-seconds', type=float, default=30., help='Internal calculation/checkpoint slice')
     parser.add_argument('--iterations', type=int, default=4, help='Optimizer iterations per internal slice')
-    parser.add_argument('--resume', type=Path, help='kernel.json from a previous slice using these weights')
-    parser.add_argument('--device', help='Explicit inference device, e.g. cuda:0; no fallback or checkpoint rewrite')
+    parser.add_argument('--resume', type=Path, help='kernel.json.gz or kernel.json from a previous slice using these weights')
+    parser.add_argument('--no-reference-cache', action='store_true', help='Bypass the workspace reference cache')
+    parser.add_argument('--native-query-resume', type=Path,
+        help='Continue a native-rule-checks.json frontier using the original workspace receipts')
+    parser.add_argument('--device', default='cuda:0', help='Inference device (default cuda:0)')
     parser.add_argument('--basic-cb', action='store_true', help='Run existing basic CB only after static admission')
-    parser.add_argument('--candidate-budget', type=int, choices=range(2,33), help='Host per-batch candidate count; preserves the full pool')
+    parser.add_argument('--candidate-budget', type=int, choices=range(2,33), metavar='N',
+        help='Generate at most N candidates per round (2–5 for new runs)')
+    parser.add_argument('--recognition-mode', choices=('off', 'observe', 'assist'), default='off',
+        help='Optional axis/generic recognition mode (default off)')
+    parser.add_argument('--scoring-profile', choices=('legacy', 'v11p'), default='legacy',
+        help='Optional host construction quality scoring profile (default legacy)')
+    parser.add_argument('--axis-cognition-release', type=Path,
+        help='Path to verified axis_cognition release dir when --recognition-mode != off')
+    parser.add_argument('--axis-cognition-effect-blocks', type=Path,
+        help='Path to effect-blocks-v1.sqlite3 used by axis_cognition')
     args = parser.parse_args(argv)
+    if args.recognition_mode != 'off' and args.axis_cognition_release is None:
+        parser.error('--axis-cognition-release is required when --recognition-mode is observe or assist')
     if args.mode == 'development' and args.seconds is not None:
         parser.error('--seconds is an online deadline; development uses --slice-seconds internally')
     if args.iterations < 1 or args.iterations > 64:
         parser.error('--iterations must be 1..64 per internal slice')
-    if args.output.exists() and any(args.output.iterdir()):
-        parser.error('--output must be new or empty; retain previous slice artifacts')
+    if args.resume is None and args.candidate_budget is not None and args.candidate_budget > 5:
+        parser.error('--candidate-budget must be 2..5 for a new run')
+    compressed, legacy = args.output/KERNEL_FILENAME, args.output/LEGACY_KERNEL_FILENAME
+    resume_path = args.resume.resolve() if args.resume is not None else None
+    in_place = next((path for path in (compressed, legacy) if path.resolve() == resume_path), None)
+    if args.output.exists() and any(args.output.iterdir()) and in_place is None:
+        parser.error('--output must be new, empty, or the directory containing the resumed kernel')
+    if in_place is not None and compressed.exists() and legacy.exists():
+        parser.error('--output contains two construction kernels')
     args.output.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     def status(event, **details):
         payload = dict(event=event,elapsed_seconds=round(time.monotonic()-started,3))
         payload.update(details)
         print(json.dumps(payload,ensure_ascii=False), flush=True)
-    checkpoint = ConstructionCheckpoint(args.output/'kernel.json')
+    checkpoint = ConstructionCheckpoint(in_place or compressed)
     pause = False
 
     def request_pause(_signal, _frame):
@@ -156,6 +214,7 @@ def main(argv=None):
         status('loading_modules')
         os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
         import torch
+        from ygo_kito.course_construction_request import course_construction_text
         from ygo_kito.course_models import CourseModels
         from ygo_kito.period_runtime import PeriodBuildAssets
         environment = json.loads(args.environment.read_text(encoding='utf-8'))
@@ -165,26 +224,16 @@ def main(argv=None):
         status('loading_assets')
         assets = PeriodBuildAssets(args.native_root,args.period,environment,args.workspace,
                                   adapter_revision=5,evidence_source='user_supplied')
+        if args.native_query_resume is not None:
+            assets.construction_rules.load_frontier(json.loads(args.native_query_resume.read_text(encoding='utf-8')))
         status('restoring_weights',period=args.period)
         saved = torch.load(args.checkpoint,map_location='cpu',weights_only=True)
         binding = json.loads(args.model_binding.read_text(encoding='utf-8'))
         models = CourseModels.from_state(saved['models'], assets=assets, expected_binding=binding)
-        if args.candidate_budget is not None:
-            from copy import deepcopy
-            from ygo_kito.autonomous_construction import AutonomousConstructionKernel
-            original = models.kernel
-            models.kernel = AutonomousConstructionKernel(models.builder, models.coordinator, assets=assets,
-                host_available_ids=original.requested_ids,
-                source_binding={**original.source_binding, 'construction_candidate_budget': args.candidate_budget},
-                theme_minimum=original.theme_minimum, pool_limit=original.pool_limit,
-                candidate_limit=original.candidate_limit, allowed_theme_ids=original.allowed_theme_ids)
-            models.kernel.updates = dict(original.updates)
-            models.kernel.graph_updates = dict(original.graph_updates)
-            models.kernel.archived_workflow = deepcopy(original.archived_workflow)
+        kernel = isolate_trial_kernel(models, args.candidate_budget, scoring_profile=args.scoring_profile)
         device_receipt = prepare_inference_device(models, args.device)
         write_json(args.output/'device.json', device_receipt)
         status('inference_device', **device_receipt)
-        kernel = models.kernel
         before = dict(models.builder.updates)
         if args.resume:
             committed = checkpoint.read(args.resume)
@@ -194,12 +243,25 @@ def main(argv=None):
             if len(selections) != 1:
                 raise ValueError('resume requires one saved construction task')
             selection = selections[0]
+            request = selection.get("construction_request")
+            if request is None:
+                raise ValueError("resume needs a checkpoint for a formal request; start a new run for it")
+            if args.request is not None and args.request != request["text"]:
+                raise ValueError("resume request differs from the saved wording")
+            session = kernel.sessions.get(selection["candidate_id"])
+            if session is not None and session.logic is not None:
+                from ygo_kito.construction_logic import has_scoped_effect_blocks
+
+                if not has_scoped_effect_blocks(session.logic):
+                    raise ValueError("saved construction draft lacks scoped effect blocks; start a new run for the saved wording")
         else:
             if pause:
                 write_json(args.output/'summary.json', dict(status='construction_suspended', stop_reason='user_pause'))
                 status('finished', status='construction_suspended', stop_reason='user_pause')
                 return 130
-            selection = kernel.select_task()
+            request_text = args.request if args.request is not None else course_construction_text(args.period)
+            request = models.coordinator.parse_construction_request(request_text, expected_period=args.period)
+            selection = kernel.select_task(construction_request=request)
         if selection.get('status') != 'model_selected_task':
             raise ValueError('construction task selection unresolved: '+str(selection.get('status')))
         if args.theme and selection['theme']['theme_id'] != args.theme:
@@ -213,10 +275,33 @@ def main(argv=None):
                updates=before,mode=args.mode,seconds=args.seconds,slice_seconds=args.slice_seconds,
                iterations_per_slice=args.iterations)
         with torch.no_grad():
+            reference_cache = None if args.no_reference_cache else ConstructionReferenceCache(
+                args.workspace / 'construction-reference-cache')
+            rec_provider = None
+            rec_load_seconds = 0.0
+            if args.recognition_mode != 'off':
+                from ygo_kito.construction_recognition import AxisCognitionRecognitionProvider
+                rec_t0 = time.perf_counter()
+                eb_path = args.axis_cognition_effect_blocks
+                if eb_path is None:
+                    win_eb = Path(r'N:\YGO-Kito\_local_cpu_20261027\assets\effect-blocks\effect-blocks-v1.sqlite3')
+                    wsl_eb = Path('/mnt/n/YGO-Kito/_local_cpu_20261027/assets/effect-blocks/effect-blocks-v1.sqlite3')
+                    eb_path = wsl_eb if wsl_eb.exists() else win_eb
+                rec_provider = AxisCognitionRecognitionProvider.from_release_dir(
+                    args.axis_cognition_release,
+                    cards_cdb=args.workspace / 'cards.cdb',
+                    effect_blocks_db=eb_path,
+                    lflist_path=args.workspace / 'lflist.conf',
+                    device=str(models.device),
+                    banlist_section=environment['banlist_section'],
+                )
+                rec_load_seconds = round(time.perf_counter() - rec_t0, 4)
             result = advance_construction(kernel, selection, checkpoint, pause_requested=lambda: pause, status=status,
                 basic_cb_enabled=args.basic_cb,
+                recognition_provider=rec_provider, recognition_mode=args.recognition_mode,
                 run_mode=args.mode,seconds=args.seconds,slice_seconds=args.slice_seconds,
-                max_iterations=args.iterations)
+                max_iterations=args.iterations, _reference_cache=reference_cache)
+        write_json(args.output / "native-rule-checks.json", assets.construction_rules.report())
         if models.builder.updates != before:
             raise RuntimeError('construction unexpectedly changed model update counters')
         if models.device.type == 'cuda':
@@ -224,12 +309,17 @@ def main(argv=None):
             device_receipt['peak_allocated_bytes'] = torch.cuda.max_memory_allocated(models.device)
             device_receipt['peak_reserved_bytes'] = torch.cuda.max_memory_reserved(models.device)
         write_json(args.output/'device.json', device_receipt)
-        write_json(args.output/'result.json',result)
+        from ygo_kito.construction_progress import construction_report
+        write_json(args.output/'result.json', construction_report(result))
         session = kernel.sessions.get(selection['candidate_id'])
         export_error = None
         if session:
             try:
-                checkpoint.export_session(args.output/'session.json', session._snapshot())
+                snapshot = session._snapshot()
+                progress = snapshot.pop('construction_progress') or {}
+                snapshot['construction_progress'] = {key: progress[key] for key in
+                    ('status', 'stop_reason', 'iteration', 'candidate_version', 'task_sha256') if key in progress}
+                checkpoint.export_session(args.output/'session.json', snapshot)
             except OSError as error:
                 export_error = str(error)
                 status('session_export_failed', checkpoint_revision=checkpoint.revision, message=export_error)
@@ -248,6 +338,12 @@ def main(argv=None):
             candidate_counts={z:len((candidate or {}).get('deck',{}).get(z,())) for z in ('main','extra','side')},
             listing_complete=listing_complete, pending_candidate_exports=pending_exports,
             quality=(candidate or {}).get('quality_evaluation',{}).get('total'),
+            scoring_profile=args.scoring_profile,
+            recognition_summary=(
+                {'mode': args.recognition_mode, 'release_id': rec_provider.release_id,
+                 'load_seconds': rec_load_seconds, 'stats': dict(rec_provider.stats)}
+                if rec_provider is not None else {'mode': args.recognition_mode}
+            ),
             artifact_directory=str(args.output))
         write_json(args.output/'summary.json',summary)
         status('finished',status=summary['status'],stop_reason=summary['stop_reason'],

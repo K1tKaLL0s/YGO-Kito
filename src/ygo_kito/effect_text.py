@@ -126,6 +126,10 @@ def merge_payments(existing, head):
     return result
 
 
+RITUAL_MATERIAL_RELEASE = re.compile(
+    r'从自己(?:的)?(?:手卡·场上|场上·手卡|手卡)把等级合计(?:直到|为)(\d+)(以上)?的怪兽解放')
+
+
 def legacy_payment_boundary(text):
     """Clear older payment→instruction syntax, without moving resolution fees."""
     first_sentence=text.split('。',1)[0]
@@ -153,6 +157,12 @@ def legacy_payment_boundary(text):
         preceding=[p[0] for p in parts[:-1] if not re.search(r'(?:场合|时|之际|阶段|回合)$',p[0])]
         if any(re.search(r'确认|检视|抽|破坏|特殊召唤|加入手卡',p) and not payment_records(p) for p in preceding):continue
         tail = text[match.end():]
+        if RITUAL_MATERIAL_RELEASE.fullmatch(last) and re.match(r'\s*从手卡[^。，,]+仪式召唤', tail):
+            return None  # The level sum is a material requirement during ritual resolution.
+        # A resolution connector joins two operations even if the first
+        # verb could also describe an activation payment.
+        if not paid and '作为代价' not in last and re.match(r'\s*(?:那之后|之后|然后)', tail):
+            return None
         if re.match(r'(?:[「『][^」』]+[」』]的)?(?:这个效果|此效果|除外的时候|那个时候|此时)|[（(]',tail):continue
         if re.search(r'下次[^。]{0,20}阶段之前除外$',last):continue
         if not re.search(r'抽|破坏|无效|加入|召唤|攻击|控制权|确认|上升|下降|变成|回到|放回|返回|效果(?:适用|相同|变成)|伤害|回复|送去墓地|装备|盖放|除外|解放|洗切|排列',tail):
@@ -278,7 +288,9 @@ def complete_structure(text, row, scope, blocks, costs, procedures, restrictions
             if re.search(r'(?:召唤|反转召唤|特殊召唤)之际',local):
                 instruction=re.search(r'那个无效|那次无效',source)
                 add(blocks,'negate_summon',instruction[0],start+instruction.start(),'resolution','effect',summon_negation=True)
-        specific_effect=scope=='monster' and bool(re.search(r'这张卡在用[^。]{0,90}的效果[^。]{0,100}的场合才能特殊召唤|用把[^。]{0,90}解放发动的[^。]{0,90}的效果可以特殊召唤',source))
+        named_effect_only = re.fullmatch(
+            r'(?:这张卡)?(?:只能用|用)?「[^」]+」的效果(?:才能|可以)特殊召唤', source)
+        specific_effect=scope=='monster' and bool(named_effect_only or re.search(r'这张卡在用[^。]{0,90}的效果[^。]{0,100}的场合才能特殊召唤|用把[^。]{0,90}解放发动的[^。]{0,90}的效果可以特殊召唤',source))
         from .effect_blocks import ACTIVATION
         is_procedure = scope=='monster' and not specific_effect and not ACTIVATION.search(masked) and not re.search(r'[；;]|(?:场合|时)[：:]',masked) and bool(
             re.search(r'这张卡(?:也)?可以从(?:手卡|墓地|额外卡组)特殊召唤',masked)
@@ -449,6 +461,11 @@ def complete_structure(text, row, scope, blocks, costs, procedures, restrictions
             if b['kind'] in ('destroy','send_grave','banish','return_hand','stats') and re.search(r'(?:结束|准备)阶段',source) and not re.search(r'阶段[^。]{0,30}发动',source):
                 b['qualifiers']['timing_source']=source
                 if re.search(r'这个回合|下次|下个|第\d+次',source):b['phase']='delayed'
+            end_hand_banish = re.fullmatch(r'这个回合的结束阶段[，,]自己(\d+)张手卡除外', source)
+            if b['kind'] == 'banish' and end_hand_banish:
+                b['phase'] = 'delayed'
+                b['qualifiers'].update(quantity=int(end_hand_banish[1]), owner='self', from_zones=['hand'],
+                    to_zone='banished', selector_query={'selector': '卡'}, random=False, timing='end_phase', starts_chain=False)
             if b['kind']=='destroy' and '这张卡发动后' in source:
                 b['phase']='delayed'
                 b['qualifiers'].update(subject='this_card',quantity=1,from_zones=['field'],to_zone='grave',timing_source=source)

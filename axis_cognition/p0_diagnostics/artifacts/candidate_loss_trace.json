@@ -1,0 +1,645 @@
+{
+  "schema_version": "1.3.2",
+  "source": "N:\\YGO-Kito\\data\\axis_generic\\v3\\independent-coverage-20261114-003\\cumulative-test\\records.json",
+  "total_mapped_truth_axes": 9,
+  "natural_hits": 1,
+  "natural_misses": 8,
+  "missed_axis_traces": [
+    {
+      "record_index": 0,
+      "record_id": "record:b3c147e8e5443310a91afc23680c76c9",
+      "leakage_group": "group:021c4489407bb43ab394219f",
+      "query_definition": "prank-fanzies-butler-engine",
+      "requested_function": "fusion_summon",
+      "axis_review_focus": "fusion_summon",
+      "truth_members": [
+        "card:17382973",
+        "card:18236002",
+        "card:25725326",
+        "card:55725117",
+        "card:79059098",
+        "card:81119816",
+        "card:81997228"
+      ],
+      "truth_quantities": {
+        "card:17382973": 1,
+        "card:18236002": 1,
+        "card:25725326": 1,
+        "card:55725117": 1,
+        "card:79059098": 1,
+        "card:81119816": 2,
+        "card:81997228": 1
+      },
+      "natural_candidate_count": 45,
+      "candidate_overflow": true,
+      "candidate_reasons": [
+        "per_seed_beam"
+      ],
+      "graph_node_count": 639,
+      "graph_edge_count": 1016,
+      "member_effect_blocks_stats": {
+        "17382973": {
+          "tags": 10,
+          "connectors": 3,
+          "graph_diagnostics": [
+            "UNSEEN_OR_UNRESOLVED_FUNCTION"
+          ]
+        },
+        "18236002": {
+          "tags": 8,
+          "connectors": 1,
+          "graph_diagnostics": [
+            "UNSEEN_OR_UNRESOLVED_FUNCTION",
+            "UNPARSED_TARGET_SELECTOR"
+          ]
+        },
+        "25725326": {
+          "tags": 8,
+          "connectors": 1,
+          "graph_diagnostics": [
+            "UNSEEN_OR_UNRESOLVED_FUNCTION"
+          ]
+        },
+        "55725117": {
+          "tags": 8,
+          "connectors": 1,
+          "graph_diagnostics": [
+            "UNSEEN_OR_UNRESOLVED_FUNCTION",
+            "UNPARSED_TARGET_SELECTOR"
+          ]
+        },
+        "79059098": {
+          "tags": 7,
+          "connectors": 1,
+          "graph_diagnostics": [
+            "UNPARSED_TARGET_SELECTOR",
+            "UNPARSED_TARGET_SELECTOR"
+          ]
+        },
+        "81119816": {
+          "tags": 9,
+          "connectors": 1,
+          "graph_diagnostics": [
+            "UNPARSED_TARGET_SELECTOR"
+          ]
+        },
+        "81997228": {
+          "tags": 14,
+          "connectors": 4,
+          "graph_diagnostics": [
+            "UNPARSED_TARGET_SELECTOR",
+            "UNPARSED_TARGET_SELECTOR"
+          ]
+        }
+      },
+      "best_partial_natural_overlaps": [
+        {
+          "candidate_id": "axis:50ec26abc4b1c3352733439d",
+          "overlap": 2,
+          "cand_size": 2,
+          "functions": [
+            "send_grave"
+          ]
+        },
+        {
+          "candidate_id": "axis:342367da53ecbbcd0f79a477",
+          "overlap": 2,
+          "cand_size": 2,
+          "functions": [
+            "fusion_summon"
+          ]
+        },
+        {
+          "candidate_id": "axis:4a7c81fae99f634463a9617b",
+          "overlap": 2,
+          "cand_size": 2,
+          "functions": [
+            "fusion_summon"
+          ]
+        }
+      ],
+      "first_disappearance_stage": "filter_or_budget_truncation",
+      "cause": "candidate_budget_overflow(['per_seed_beam']); partial_overlaps=22, max_overlap=2, unparsed_effects=['17382973', '18236002', '25725326', '55725117', '79059098', '81119816', '81997228']"
+    },
+    {
+      "record_index": 2,
+      "record_id": "record:cbdd9ecf8b8fb8b35ff97a4d4c338f97",
+      "leakage_group": "group:8c52dc76f2b3a51b9ad3ba2f",
+      "query_definition": "drytron-alpha-zeta-dra-minimal",
+      "requested_function": "ritual",
+      "axis_review_focus": "ritual",
+      "truth_members": [
+        "card:22398665",
+        "card:69815951",
+        "card:96026108",
+        "card:97148796"
+      ],
+      "truth_quantities": {
+        "card:22398665": 1,
+        "card:69815951": 1,
+        "card:96026108": 1,
+        "card:97148796": 1
+      },
+      "natural_candidate_count": 39,
+      "candidate_overflow": true,
+      "candidate_reasons": [
+        "per_seed_beam"
+      ],
+      "graph_node_count": 742,
+      "graph_edge_count": 1191,
+      "member_effect_blocks_stats": {
+        "22398665": {
+          "tags": 7,
+          "connectors": 2,
+          "graph_diagnostics": [
+            "UNPARSED_TARGET_SELECTOR",
+            "UNSEEN_OR_UNRESOLVED_FUNCTION",
+            "UNSEEN_OR_UNRESOLVED_FUNCTION"
+          ]
+        },
+        "69815951": {
+          "tags": 11,
+          "connectors": 4,
+          "graph_diagnostics": [
+            "UNSEEN_OR_UNRESOLVED_FUNCTION"
+          ]
+        },
+        "96026108": {
+          "tags": 17,
+          "connectors": 3,
+          "graph_diagnostics": [
+            "UNPARSED_TARGET_SELECTOR",
+            "UNPARSED_TARGET_SELECTOR"
+          ]
+        },
+        "97148796": {
+          "tags": 17,
+          "connectors": 3,
+          "graph_diagnostics": [
+            "UNPARSED_TARGET_SELECTOR"
+          ]
+        }
+      },
+      "best_partial_natural_overlaps": [
+        {
+          "candidate_id": "axis:520c2b136a3740474435e0a5",
+          "overlap": 2,
+          "cand_size": 2,
+          "functions": [
+            "search"
+          ]
+        },
+        {
+          "candidate_id": "axis:bb0a09143926acf9d2198573",
+          "overlap": 1,
+          "cand_size": 2,
+          "functions": [
+            "link"
+          ]
+        },
+        {
+          "candidate_id": "axis:35a3574757e9be966ba8a4e4",
+          "overlap": 1,
+          "cand_size": 2,
+          "functions": [
+            "send_grave"
+          ]
+        }
+      ],
+      "first_disappearance_stage": "filter_or_budget_truncation",
+      "cause": "candidate_budget_overflow(['per_seed_beam']); partial_overlaps=14, max_overlap=2, unparsed_effects=['22398665', '69815951', '96026108', '97148796']"
+    },
+    {
+      "record_index": 5,
+      "record_id": "record:566e169ba11c31165aefb93d1f5dd2ce",
+      "leakage_group": "group:6c3ff4423156749742b5bdc3",
+      "query_definition": "zombie-world-rivalry-terminal-lock",
+      "requested_function": "interfere",
+      "axis_review_focus": "interfere",
+      "truth_members": [
+        "card:4064256",
+        "card:90846359"
+      ],
+      "truth_quantities": {
+        "card:4064256": 1,
+        "card:90846359": 1
+      },
+      "natural_candidate_count": 46,
+      "candidate_overflow": true,
+      "candidate_reasons": [
+        "per_seed_beam"
+      ],
+      "graph_node_count": 591,
+      "graph_edge_count": 1152,
+      "member_effect_blocks_stats": {
+        "4064256": {
+          "tags": 4,
+          "connectors": 2,
+          "graph_diagnostics": [
+            "UNSEEN_OR_UNRESOLVED_FUNCTION"
+          ]
+        },
+        "90846359": {
+          "tags": 3,
+          "connectors": 1,
+          "graph_diagnostics": [
+            "UNPARSED_TARGET_SELECTOR"
+          ]
+        }
+      },
+      "best_partial_natural_overlaps": [
+        {
+          "candidate_id": "axis:0a0ed35126161e82af5de67b",
+          "overlap": 1,
+          "cand_size": 2,
+          "functions": [
+            "search"
+          ]
+        }
+      ],
+      "first_disappearance_stage": "filter_or_budget_truncation",
+      "cause": "candidate_budget_overflow(['per_seed_beam']); partial_overlaps=1, max_overlap=1, unparsed_effects=['4064256', '90846359']"
+    },
+    {
+      "record_index": 14,
+      "record_id": "record:3ab8a632cc6d35fada6ca6b7b1ac6d9d",
+      "leakage_group": "group:43e86bf1fee514a7dbdfc1f8",
+      "query_definition": "lightsworn-weiss-wulf-minerva-xyz",
+      "requested_function": "xyz",
+      "axis_review_focus": "xyz",
+      "truth_members": [
+        "card:30100551",
+        "card:58996430",
+        "card:96576187"
+      ],
+      "truth_quantities": {
+        "card:30100551": 1,
+        "card:58996430": 1,
+        "card:96576187": 1
+      },
+      "natural_candidate_count": 40,
+      "candidate_overflow": true,
+      "candidate_reasons": [
+        "per_seed_beam"
+      ],
+      "graph_node_count": 792,
+      "graph_edge_count": 1363,
+      "member_effect_blocks_stats": {
+        "30100551": {
+          "tags": 14,
+          "connectors": 5,
+          "graph_diagnostics": []
+        },
+        "58996430": {
+          "tags": 12,
+          "connectors": 2,
+          "graph_diagnostics": [
+            "UNPARSED_TARGET_SELECTOR"
+          ]
+        },
+        "96576187": {
+          "tags": 13,
+          "connectors": 3,
+          "graph_diagnostics": [
+            "UNPARSED_TARGET_SELECTOR"
+          ]
+        }
+      },
+      "best_partial_natural_overlaps": [
+        {
+          "candidate_id": "axis:6621039b7b9b04c1f85d4756",
+          "overlap": 1,
+          "cand_size": 2,
+          "functions": [
+            "send_grave"
+          ]
+        },
+        {
+          "candidate_id": "axis:a6ad3ba5d0f9c6bbbadb7a7d",
+          "overlap": 1,
+          "cand_size": 2,
+          "functions": [
+            "special_summon"
+          ]
+        },
+        {
+          "candidate_id": "axis:4a8d5f2019ff4c1fa87cc50a",
+          "overlap": 1,
+          "cand_size": 2,
+          "functions": [
+            "search"
+          ]
+        }
+      ],
+      "first_disappearance_stage": "filter_or_budget_truncation",
+      "cause": "candidate_budget_overflow(['per_seed_beam']); partial_overlaps=10, max_overlap=1, unparsed_effects=['58996430', '96576187']"
+    },
+    {
+      "record_index": 17,
+      "record_id": "record:40d1cf41273c66888d0a578418e73a63",
+      "leakage_group": "group:43e86bf1fee514a7dbdfc1f8",
+      "query_definition": "lightsworn-lumina-raiden-michael-continuation",
+      "requested_function": "synchro",
+      "axis_review_focus": "synchro",
+      "truth_members": [
+        "card:4779823",
+        "card:77558536",
+        "card:95503687"
+      ],
+      "truth_quantities": {
+        "card:4779823": 1,
+        "card:77558536": 1,
+        "card:95503687": 1
+      },
+      "natural_candidate_count": 40,
+      "candidate_overflow": true,
+      "candidate_reasons": [
+        "per_seed_beam"
+      ],
+      "graph_node_count": 794,
+      "graph_edge_count": 1365,
+      "member_effect_blocks_stats": {
+        "4779823": {
+          "tags": 13,
+          "connectors": 4,
+          "graph_diagnostics": [
+            "UNSEEN_OR_UNRESOLVED_FUNCTION"
+          ]
+        },
+        "77558536": {
+          "tags": 12,
+          "connectors": 3,
+          "graph_diagnostics": [
+            "UNSEEN_OR_UNRESOLVED_FUNCTION"
+          ]
+        },
+        "95503687": {
+          "tags": 10,
+          "connectors": 3,
+          "graph_diagnostics": []
+        }
+      },
+      "best_partial_natural_overlaps": [
+        {
+          "candidate_id": "axis:9e55f5c21aa0359532145f1b",
+          "overlap": 2,
+          "cand_size": 2,
+          "functions": [
+            "special_summon"
+          ]
+        },
+        {
+          "candidate_id": "axis:9042bd65d053da5348c83e7b",
+          "overlap": 1,
+          "cand_size": 2,
+          "functions": [
+            "send_grave"
+          ]
+        },
+        {
+          "candidate_id": "axis:507fd3d4e021c83b1880f43b",
+          "overlap": 1,
+          "cand_size": 2,
+          "functions": [
+            "send_grave"
+          ]
+        }
+      ],
+      "first_disappearance_stage": "filter_or_budget_truncation",
+      "cause": "candidate_budget_overflow(['per_seed_beam']); partial_overlaps=13, max_overlap=2, unparsed_effects=['4779823', '77558536']"
+    },
+    {
+      "record_index": 20,
+      "record_id": "record:a5873c38b9804367f2decf6c17efafaf",
+      "leakage_group": "group:1353933633500417762a0e26",
+      "query_definition": "tg-rocket-zero-normal-budget",
+      "requested_function": "synchro",
+      "axis_review_focus": "synchro",
+      "truth_members": [
+        "card:11234702",
+        "card:77392987",
+        "card:99937842"
+      ],
+      "truth_quantities": {
+        "card:11234702": 1,
+        "card:77392987": 1,
+        "card:99937842": 1
+      },
+      "natural_candidate_count": 89,
+      "candidate_overflow": true,
+      "candidate_reasons": [
+        "per_seed_beam"
+      ],
+      "graph_node_count": 1026,
+      "graph_edge_count": 2166,
+      "member_effect_blocks_stats": {
+        "11234702": {
+          "tags": 11,
+          "connectors": 3,
+          "graph_diagnostics": [
+            "UNPARSED_TARGET_SELECTOR",
+            "UNSEEN_OR_UNRESOLVED_FUNCTION"
+          ]
+        },
+        "77392987": {
+          "tags": 10,
+          "connectors": 3,
+          "graph_diagnostics": [
+            "UNPARSED_TARGET_SELECTOR"
+          ]
+        },
+        "99937842": {
+          "tags": 12,
+          "connectors": 3,
+          "graph_diagnostics": []
+        }
+      },
+      "best_partial_natural_overlaps": [
+        {
+          "candidate_id": "axis:2eb683fcc19689bf518efe42",
+          "overlap": 2,
+          "cand_size": 2,
+          "functions": [
+            "recover"
+          ]
+        },
+        {
+          "candidate_id": "axis:23cc7ac9be4abeb4f582b79d",
+          "overlap": 2,
+          "cand_size": 2,
+          "functions": [
+            "special_summon"
+          ]
+        },
+        {
+          "candidate_id": "axis:6273ad206dd1aafaff669774",
+          "overlap": 2,
+          "cand_size": 2,
+          "functions": [
+            "recover"
+          ]
+        }
+      ],
+      "first_disappearance_stage": "filter_or_budget_truncation",
+      "cause": "candidate_budget_overflow(['per_seed_beam']); partial_overlaps=37, max_overlap=2, unparsed_effects=['11234702', '77392987']"
+    },
+    {
+      "record_index": 21,
+      "record_id": "record:f62777cacbf1b80558ae8365b7571ead",
+      "leakage_group": "group:1353933633500417762a0e26",
+      "query_definition": "tg-rocket-serpent-star-guardian",
+      "requested_function": "synchro",
+      "axis_review_focus": "synchro",
+      "truth_members": [
+        "card:11234702",
+        "card:77392987",
+        "card:99937842"
+      ],
+      "truth_quantities": {
+        "card:11234702": 1,
+        "card:77392987": 1,
+        "card:99937842": 1
+      },
+      "natural_candidate_count": 89,
+      "candidate_overflow": true,
+      "candidate_reasons": [
+        "per_seed_beam"
+      ],
+      "graph_node_count": 1026,
+      "graph_edge_count": 2166,
+      "member_effect_blocks_stats": {
+        "11234702": {
+          "tags": 11,
+          "connectors": 3,
+          "graph_diagnostics": [
+            "UNPARSED_TARGET_SELECTOR",
+            "UNSEEN_OR_UNRESOLVED_FUNCTION"
+          ]
+        },
+        "77392987": {
+          "tags": 10,
+          "connectors": 3,
+          "graph_diagnostics": [
+            "UNPARSED_TARGET_SELECTOR"
+          ]
+        },
+        "99937842": {
+          "tags": 12,
+          "connectors": 3,
+          "graph_diagnostics": []
+        }
+      },
+      "best_partial_natural_overlaps": [
+        {
+          "candidate_id": "axis:2eb683fcc19689bf518efe42",
+          "overlap": 2,
+          "cand_size": 2,
+          "functions": [
+            "recover"
+          ]
+        },
+        {
+          "candidate_id": "axis:23cc7ac9be4abeb4f582b79d",
+          "overlap": 2,
+          "cand_size": 2,
+          "functions": [
+            "special_summon"
+          ]
+        },
+        {
+          "candidate_id": "axis:6273ad206dd1aafaff669774",
+          "overlap": 2,
+          "cand_size": 2,
+          "functions": [
+            "recover"
+          ]
+        }
+      ],
+      "first_disappearance_stage": "filter_or_budget_truncation",
+      "cause": "candidate_budget_overflow(['per_seed_beam']); partial_overlaps=37, max_overlap=2, unparsed_effects=['11234702', '77392987']"
+    },
+    {
+      "record_index": 23,
+      "record_id": "record:7815aafa9fbb6587a6f4223e272d8724",
+      "leakage_group": "group:02474f819010b9a22fb94af2",
+      "query_definition": "invoked-aleister-artemis-mechaba",
+      "requested_function": "fusion_summon",
+      "axis_review_focus": "fusion_summon",
+      "truth_members": [
+        "card:34755994",
+        "card:74063034",
+        "card:75286621",
+        "card:86120751"
+      ],
+      "truth_quantities": {
+        "card:34755994": 1,
+        "card:74063034": 1,
+        "card:75286621": 1,
+        "card:86120751": 1
+      },
+      "natural_candidate_count": 20,
+      "candidate_overflow": false,
+      "candidate_reasons": [],
+      "graph_node_count": 532,
+      "graph_edge_count": 732,
+      "member_effect_blocks_stats": {
+        "34755994": {
+          "tags": 10,
+          "connectors": 2,
+          "graph_diagnostics": [
+            "UNSEEN_OR_UNRESOLVED_FUNCTION",
+            "UNSEEN_OR_UNRESOLVED_FUNCTION"
+          ]
+        },
+        "74063034": {
+          "tags": 6,
+          "connectors": 4,
+          "graph_diagnostics": [
+            "UNPARSED_TARGET_SELECTOR",
+            "UNSEEN_OR_UNRESOLVED_FUNCTION"
+          ]
+        },
+        "75286621": {
+          "tags": 10,
+          "connectors": 1,
+          "graph_diagnostics": []
+        },
+        "86120751": {
+          "tags": 9,
+          "connectors": 2,
+          "graph_diagnostics": [
+            "UNSEEN_OR_UNRESOLVED_FUNCTION"
+          ]
+        }
+      },
+      "best_partial_natural_overlaps": [
+        {
+          "candidate_id": "axis:a73e4e7311c652ff5d6320a9",
+          "overlap": 2,
+          "cand_size": 2,
+          "functions": [
+            "recover"
+          ]
+        },
+        {
+          "candidate_id": "axis:46b37a70cdf1cbd93a117c2e",
+          "overlap": 2,
+          "cand_size": 2,
+          "functions": [
+            "link"
+          ]
+        },
+        {
+          "candidate_id": "axis:fd6940f80dc0d4052f38ad86",
+          "overlap": 2,
+          "cand_size": 2,
+          "functions": [
+            "search"
+          ]
+        }
+      ],
+      "first_disappearance_stage": "expand",
+      "cause": "multi_member_link_chain_not_bridged_within_2_rounds"
+    }
+  ]
+}

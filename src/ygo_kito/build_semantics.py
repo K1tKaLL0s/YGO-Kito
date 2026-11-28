@@ -6,9 +6,9 @@ acceptance. Exhausted solving is unknown, never a negative ability label.
 """
 from collections import Counter
 import math
-import random
 import time
 
+from .card_identity import rule_name_id
 from .validation import ContractError,array,fields,integer,member
 
 PREDICATES=('card_ids','setcode','type_all','race_any','attribute_any','level_between')
@@ -104,10 +104,285 @@ def preference_value(task,deck,assets):
     return sum(item['weight']*count(deck,item,assets.rows) for item in task.goal['preferences'])
 
 
-def solve_candidates(task,assets,base=None,*,max_edits=None,seconds=3.,candidate_count=None,skeleton=None,candidate_ids=None):
+def _draft_priorities(task, assets, graph, catalog, pool, variables, skeleton):
+    """Use printed functions and compatible stock to propose complete lists."""
+    from .construction_inventory import InventoryDependencies, effect_matches, qualified_effect_node
+    from .effect_mechanisms import MechanismCatalog
+
+    catalog = catalog or MechanismCatalog(assets, pool)
+    inventory = InventoryDependencies(catalog)
+    nodes = {n.node_id: n for n in graph.nodes if any(t.dimension in ('effect', 'effect_type') for t in n.tags)}
+    demands = {n.node_id: (n.tags, getattr(n, 'requirements', None)) for n in nodes.values()}
+    effects = {code: catalog.effect_records(code) for code in pool}
+
+    def node_hits(code, node):
+        if qualified_effect_node(node):
+            return inventory.draft_matches(code, node, records=effects[code])
+        return tuple((record, None) for record in effects[code] if effect_matches(record, node.tags))
+
+    hits = {code: {node_id: pairs for node_id, node in nodes.items() if (pairs := node_hits(code, node))}
+            for code in pool}
+    draft_hits = {code: {demands[node_id] for node_id in by_node} for code, by_node in hits.items()}
+    useful = {'检索', '抽卡', '回收', '特召', '破坏', '除外', '回手', '效果无效', '发动无效', '召唤无效', '卡组送墓', '融合召唤', '墓地融合', '响应限制'}
+    interaction = {'破坏', '除外', '回手', '效果无效', '发动无效', '召唤无效', '响应限制'}
+    functions = {code: {b['tag']['value'] for record in records
+                        for b in record.get('block_view', {}).get('blocks', ())}
+                 for code, records in effects.items()}
+    reactive_draw = {
+        code for code in pool
+        if '抽卡' in functions[code] and '对方回合' in (assets.rows[code].get('desc') or '')
+    }
+    groups = {}
+    for demand in dict.fromkeys(demands.values()):
+        eligible = tuple(j for j, (zone, code) in enumerate(variables) if zone != 'side' and demand in draft_hits[code])
+        if eligible:
+            groups[(eligible, 1)] = 32.
+    if skeleton is not None:
+        from types import SimpleNamespace
+        from .build_pipeline import EXTRA_TYPES
+
+        # These are potential resource domains, not a proposed deck. Fusion
+        # eligibility uses the existing distinct-material and restriction check.
+        stock = {z: [] for z in ('main', 'extra')}
+        seen = set()
+        for code in (*skeleton.main, *skeleton.extra, *pool):
+            alias = rule_name_id(assets.rows, code)
+            if alias in seen:
+                continue
+            seen.add(alias)
+            zone = 'extra' if assets.rows[code]['type'] & EXTRA_TYPES else 'main'
+            stock[zone].extend([code] * assets.limits.get(alias, 3))
+        available = SimpleNamespace(**stock)
+        for code in sorted(set(skeleton.main + skeleton.extra)):
+            specs, materials = inventory.specs(code)
+            for spec in specs:
+                record = spec['record']
+                scoped_hits = [(scoped, operation) for pairs in hits[code].values() for scoped, operation in pairs
+                               if scoped['effect_key'] == record['effect_key']]
+                if scoped_hits:
+                    choices = {op.get('choice') for _, op in scoped_hits if op is not None}
+                    for req in spec['requirements']:
+                        if req.get('choice') and (len(choices) != 1 or req['choice'] not in choices):
+                            continue
+                        _add_stock_priority(groups, variables, inventory, code, req)
+                    targets = set()
+                    for scoped, _ in scoped_hits:
+                        if scoped.get('fusion_material_selection') and code in (*available.main, *available.extra):
+                            fusion = inventory.fusion_check(available, code, scoped)
+                            targets.update(option['target'] for option in fusion['options'])
+                    eligible = tuple(i for i, (zone, card) in enumerate(variables)
+                                     if zone == 'extra' and card in targets)
+                    if eligible:
+                        groups[(eligible, 1)] = max(12., groups.get((eligible, 1), 0.))
+                for edge in graph.connectors:
+                    if edge.kind != '送墓时发动':
+                        continue
+                    for scoped, selected in hits[code].get(edge.source, ()):
+                        if scoped['effect_key'] != record['effect_key']:
+                            continue
+                        for operation in scoped['operations'] if selected is None else (selected,):
+                            domain = inventory.draft_grave_domain(scoped, operation)
+                            if domain is None:
+                                continue
+                            eligible = tuple(i for i, (zone, card) in enumerate(variables) if zone == 'main'
+                                and any(inventory.draft_grave_receiver(domain, card, r)
+                                        for r, _ in hits[card].get(edge.target, ())))
+                            if eligible:
+                                groups[(eligible, 1)] = max(12., groups.get((eligible, 1), 0.))
+            for req in materials:
+                _add_stock_priority(groups, variables, inventory, code, req)
+    axis = [item['predicate'] for item in task.goal['constraints'] if item['minimum'] > 0
+            and item['predicate']['field'] in ('setcode', 'race_any')]
+    # When a series or race is the requested axis, give its cards priority for
+    # functions that actually support the draft. Ownership alone earns nothing.
+    qualified = {node_id for node_id, node in nodes.items() if qualified_effect_node(node)}
+    axis_functions = {code for code in pool
+                      if (qualified.intersection(hits[code]) if qualified else draft_hits[code] or functions[code] & useful)
+                      and any(matches(assets.rows[code], predicate) for predicate in axis)}
+    priorities = [
+        (len(draft_hits[code]), min(3, len(functions[code] & useful)),
+         min(3, len(functions[code] & interaction) + (1 if code in reactive_draw else 0)), int(code in axis_functions))
+        for _, code in variables
+    ]
+    return priorities, groups
+
+
+def _add_stock_priority(groups, variables, inventory, source, req):
+    from .construction_inventory import matches, query_supported
+
+    if (req.get('owner', 'self') != 'self' or not query_supported(req['query'])
+            or type(req.get('minimum')) is not int or req['minimum'] < 1):
+        return
+    # Unknown face-up state is not a printed match. Printed material identities
+    # and selectors use the same restriction checks as the inventory evaluator.
+    if 'face_up' in req['query']:
+        return
+    material = req['category'] == 'material'
+    allowed = []
+    for i, (zone, code) in enumerate(variables):
+        row = inventory.rows[code]
+        if (zone == 'side' or (req['origin'] in ('hand', 'deck') and zone != 'main')
+                or (req['origin'] == 'extra' and zone != 'extra')
+                or (material and (not row['type'] & 1 or code == source))
+                or (req.get('exclude_source_copy') and code == source)
+                or not matches(row, req['query'])):
+            continue
+        if inventory.candidate_status(code, req, target=source if material else None)[0] is True:
+            allowed.append(i)
+    if allowed:
+        key = tuple(allowed), req['minimum']
+        groups[key] = max(8., groups.get(key, 0.))
+
+
+def _build_milp_inputs(task, assets, pool, *, base=None, max_edits=None, skeleton=None, draft_graph=None, catalog=None):
+    """Group MILP columns by zone, rule_name_id alias, and (zone, card) slot in one pass."""
+    import numpy as np
+    from scipy.optimize import Bounds, LinearConstraint
+    from scipy.sparse import coo_matrix
+    from .build_contracts import ZONES
+    from .build_pipeline import EXTRA_TYPES
+
+    started = time.perf_counter()
+    variables = []
+    zone_cols = {zone: [] for zone in ZONES}
+    name_cols = {}
+    slot_col = {}
+    for zone in ZONES:
+        extra_zone = zone == 'extra'
+        for code in pool:
+            if zone == 'side' or bool(assets.rows[code]['type'] & EXTRA_TYPES) == extra_zone:
+                idx = len(variables)
+                variables.append((zone, code))
+                zone_cols[zone].append(idx)
+                name_cols.setdefault(rule_name_id(assets.rows, code), {})[idx] = 1
+                slot_col[(zone, code)] = idx
+
+    size = len(variables)
+    overlap = size if base is not None and max_edits is not None else 0
+    if draft_graph is None:
+        priorities, groups = [(0, 0, 0, 0)] * size, {}
+    else:
+        priorities, groups = _draft_priorities(task, assets, draft_graph, catalog, pool, variables, skeleton)
+
+    dimensions = size + overlap + len(groups)
+    low = np.zeros(dimensions)
+    high = np.full(dimensions, 3.)
+    coefficients, lower, upper = [], [], []
+
+    def constraint(values, lo, hi):
+        coefficients.append(values)
+        lower.append(lo)
+        upper.append(hi)
+
+    for zone in ZONES:
+        constraint(dict.fromkeys(zone_cols[zone], 1), task.sizes[zone], task.sizes[zone])
+    for _, terms in sorted(name_cols.items()):
+        constraint(terms, 0, assets.limits.get(_, 3))
+    for req in task.requirements:
+        idx = slot_col.get((req['zone'], req['card_id']))
+        if idx is None:
+            if req['minimum']:
+                return {'infeasible': True, 'prepare_seconds': time.perf_counter() - started}
+            continue
+        low[idx], high[idx] = req['minimum'], req['maximum']
+
+    pred_cache = {}
+
+    def _pred_match(code, pred_key, pred):
+        key = (pred_key, code)
+        hit = pred_cache.get(key)
+        if hit is None:
+            hit = matches(assets.rows[code], pred)
+            pred_cache[key] = hit
+        return hit
+
+    for c_idx, item in enumerate(task.goal['constraints']):
+        item_zones = set(item['zones'])
+        pred = item['predicate']
+        pred_key = ('c', c_idx)
+        terms = {}
+        for zone in ZONES:
+            if zone not in item_zones:
+                continue
+            for idx in zone_cols[zone]:
+                if _pred_match(variables[idx][1], pred_key, pred):
+                    terms[idx] = 1
+        constraint(terms, item['minimum'], item['maximum'])
+
+    if skeleton is not None:
+        for zone in ZONES:
+            for code, cnt in Counter(getattr(skeleton, zone)).items():
+                idx = slot_col.get((zone, code))
+                if idx is not None and cnt > low[idx]:
+                    low[idx] = cnt
+
+    if overlap:
+        for zone in ZONES:
+            base_counts = Counter(getattr(base, zone))
+            for idx in zone_cols[zone]:
+                high[size + idx] = base_counts.get(variables[idx][1], 0)
+        for idx in range(size):
+            constraint({size + idx: 1, idx: -1}, -np.inf, 0)
+        constraint({size + idx: 1 for idx in range(size)}, sum(task.sizes.values()) - max_edits, np.inf)
+
+    group_weights = []
+    for (eligible, amount), reward in groups.items():
+        index = size + overlap + len(group_weights)
+        high[index] = amount
+        constraint({**dict.fromkeys(eligible, 1), index: -1}, 0, np.inf)
+        group_weights.append(reward)
+
+    row_indices, column_indices, matrix_values = [], [], []
+    for row, entries in enumerate(coefficients):
+        row_indices.extend([row] * len(entries))
+        column_indices.extend(entries)
+        matrix_values.extend(entries.values())
+    matrix = coo_matrix((matrix_values, (row_indices, column_indices)), shape=(len(coefficients), dimensions)).tocsc()
+    restrictions = LinearConstraint(matrix, lower, upper)
+    integrality = np.r_[np.ones(size), np.zeros(dimensions - size)]
+
+    pref_items = [
+        (set(item['zones']), float(item['weight']), ('p', p_idx), item['predicate'])
+        for p_idx, item in enumerate(task.goal['preferences'])
+    ]
+    preferred = [0.0] * size
+    if pref_items:
+        for zone in ZONES:
+            active_prefs = [(weight, p_key, pred) for p_zones, weight, p_key, pred in pref_items if zone in p_zones]
+            if not active_prefs:
+                continue
+            for idx in zone_cols[zone]:
+                code = variables[idx][1]
+                preferred[idx] = sum(weight for weight, p_key, pred in active_prefs if _pred_match(code, p_key, pred))
+
+    return {
+        'infeasible': False,
+        'variables': variables,
+        'zone_cols': zone_cols,
+        'name_cols': name_cols,
+        'size': size,
+        'overlap': overlap,
+        'dimensions': dimensions,
+        'bounds': Bounds(low, high),
+        'low': low,
+        'high': high,
+        'matrix': matrix,
+        'lower': lower,
+        'upper': upper,
+        'restrictions': restrictions,
+        'integrality': integrality,
+        'priorities': priorities,
+        'preferred': preferred,
+        'group_weights': group_weights,
+        'prepare_seconds': time.perf_counter() - started,
+    }
+
+
+def solve_candidates(task,assets,base=None,*,max_edits=None,seconds=3.,candidate_count=None,skeleton=None,candidate_ids=None,
+                     draft_graph=None,catalog=None):
     from .build_contracts import DeckParts,ZONES
     from .deck_profile import validate_deck_parts
-    from .build_pipeline import EXTRA_TYPES
+    from .build_pipeline import candidate_limit
     assets.check_task(task)
     if task.goal['kind']!='deck_constraints':raise ContractError('semantic task required')
     if type(seconds) not in (int,float) or not math.isfinite(seconds) or not 0<=seconds<=10:
@@ -120,51 +395,61 @@ def solve_candidates(task,assets,base=None,*,max_edits=None,seconds=3.,candidate
         if any(len(getattr(base,z))!=task.sizes[z] for z in ZONES):raise ContractError('existing section sizes differ')
     if skeleton is not None:
         assets.validate_skeleton(task, skeleton)
-    wanted=min(task.candidate_budget,8) if candidate_count is None else integer(candidate_count,'semantic candidates',1,min(task.candidate_budget,8))
+    limit = candidate_limit(task)
+    wanted = limit if candidate_count is None else integer(candidate_count, 'semantic candidates', 1, limit)
     if not seconds:return {'status':'not_found_within_budget','candidates':[],'solver_calls':0,'solver_statuses':[]}
     try:
         import numpy as np
-        from scipy.optimize import Bounds,LinearConstraint,milp
+        from scipy.optimize import milp
     except ImportError as error:raise ContractError('semantic construction requires the pinned CPU scipy extra') from error
     pool = task.pool if candidate_ids is None else tuple(candidate_ids)
-    if not set(pool) <= set(task.pool) or not set(base.main+base.extra+base.side if base else ()) <= set(pool):
+    starting_cards = {c for deck in (base, skeleton) if deck is not None for z in ZONES for c in getattr(deck, z)}
+    if not set(pool) <= set(task.pool) or not starting_cards <= set(pool):
         raise ContractError('solver query exceeds task pool or omits its input inventory')
-    variables=[(z,c) for z in ZONES for c in pool
-               if z=='side' or bool(assets.rows[c]['type']&EXTRA_TYPES)==(z=='extra')]
-    size=len(variables);overlap=size if base is not None and max_edits is not None else 0
-    low=np.zeros(size+overlap);high=np.full(size+overlap,3.)
-    coefficients=[];lower=[];upper=[]
-    def constraint(values,lo,hi):
-        row=np.zeros(size+overlap)
-        for i,value in values.items():row[i]=value
-        coefficients.append(row);lower.append(lo);upper.append(hi)
-    for zone in ZONES:constraint({i:1 for i,(z,c) in enumerate(variables) if z==zone},task.sizes[zone],task.sizes[zone])
-    for alias in sorted({assets.rows[c]['alias'] or c for z,c in variables}):
-        constraint({i:1 for i,(z,c) in enumerate(variables) if (assets.rows[c]['alias'] or c)==alias},0,assets.limits.get(alias,3))
-    for req in task.requirements:
-        indices=[i for i,v in enumerate(variables) if v==(req['zone'],req['card_id'])]
-        if not indices:
-            if req['minimum']:return {'status':'infeasible_declared_list_constraints','candidates':[],'solver_calls':0,'solver_statuses':[]}
-            continue
-        low[indices[0]],high[indices[0]]=req['minimum'],req['maximum']
-    for item in task.goal['constraints']:
-        constraint({i:1 for i,(z,c) in enumerate(variables) if z in item['zones'] and matches(assets.rows[c],item['predicate'])},item['minimum'],item['maximum'])
-    if skeleton is not None:
-        for i, (zone, code) in enumerate(variables):
-            low[i] = max(low[i], getattr(skeleton, zone).count(code))
-    if overlap:
-        for i,(z,c) in enumerate(variables):
-            high[size+i]=getattr(base,z).count(c)
-            constraint({size+i:1,i:-1},-np.inf,0)
-        constraint({size+i:1 for i in range(size)},sum(task.sizes.values())-max_edits,np.inf)
+    compiled = _build_milp_inputs(task, assets, pool, base=base, max_edits=max_edits,
+                                  skeleton=skeleton, draft_graph=draft_graph, catalog=catalog)
+    if compiled['infeasible']:
+        return {'status':'infeasible_declared_list_constraints','candidates':[],'solver_calls':0,'solver_statuses':[]}
+    variables = compiled['variables']
+    size = compiled['size']
+    overlap = compiled['overlap']
+    dimensions = compiled['dimensions']
+    bounds = compiled['bounds']
+    restrictions = compiled['restrictions']
+    integrality = compiled['integrality']
+    priorities = compiled['priorities']
+    preferred = compiled['preferred']
+    group_weights = compiled['group_weights']
+
+    # Each direction spends one solver slot. Ties in printed evidence and
+    # explicit preferences use a stable order, without random card weights.
+    directions = ((2, 2, 1), (1, 1, 3), (3, 1, 2), (1, 3, 1), (2, 1, 2))
     found=[];statuses=[];started=time.monotonic()
     for variant in range(wanted):
         remaining=seconds-(time.monotonic()-started)
         if remaining<=0:break
-        rng=random.Random(variant);objective=np.zeros(size+overlap)
-        objective[:size]=[rng.uniform(-1,1) for _ in variables]
-        result=milp(objective,integrality=np.r_[np.ones(size),np.zeros(overlap)],bounds=Bounds(low,high),
-                    constraints=LinearConstraint(np.array(coefficients),lower,upper),
+        effect_weight, utility_weight, side_weight = directions[variant]
+        objective = np.zeros(dimensions)
+        from .build_pipeline import EXTRA_TYPES
+        pool_rank = {code: idx for idx, code in enumerate(pool)} if candidate_ids is not None else None
+        pool_denom = max(1, len(pool))
+        for i, (zone, code) in enumerate(variables):
+            draft, useful, response, axis_function = priorities[i]
+            # Mild monotonic prior preserving upstream D4 screened ranking when candidate_ids is supplied
+            rank_prior = 0.75 * (1.0 - pool_rank[code] / pool_denom) if pool_rank is not None else 0.0
+            if zone == 'side':
+                is_extra = bool(assets.rows[code]['type'] & EXTRA_TYPES)
+                # Extra Deck monsters remain legal in Side, but Main-deck Side cards are
+                # strongly preferred unless explicit task constraints/preferences favor Extra.
+                extra_side_penalty = -1.5 if (is_extra and preferred[i] <= 0.0) else 0.0
+                strength = side_weight * response + rank_prior + extra_side_penalty
+            else:
+                strength = effect_weight * (draft + axis_function) + utility_weight * (useful + axis_function) + rank_prior
+            order = i if variant % 2 == 0 else size - i
+            objective[i] = -(strength + preferred[i]) + order * (1e-4 / max(1, size))
+        objective[size + overlap:] = -np.array(group_weights)
+        result=milp(objective, integrality=integrality, bounds=bounds,
+                    constraints=restrictions,
                     options={'time_limit':remaining,'node_limit':10000,'mip_rel_gap':0.})
         statuses.append(int(result.status))
         if result.x is None:

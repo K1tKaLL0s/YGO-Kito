@@ -6,6 +6,7 @@ Checkpoint recovery is verified at complete-episode boundaries, never mid-duel.
 """
 
 from dataclasses import asdict, dataclass, field
+from contextlib import ExitStack, nullcontext
 import hashlib
 import json
 import math
@@ -15,6 +16,7 @@ import platform
 import random
 import sqlite3
 import time
+from weakref import finalize
 
 import torch
 from torch.distributions import Categorical
@@ -23,17 +25,21 @@ from .agent_monitor import RunMonitor, RunReporter
 from .agent_registry import identifier
 from .build_contracts import DeckParts, digest
 from .contracts import ActionSelection
-from .duel_usage import game_card_use
-from .duel_model import DuelActorCritic, DuelModelConfig, FEATURE_VERSION, PlayerEncoder, parameter_digest
+from .duel_model import (DuelActorCritic, DuelModelConfig, FEATURE_VERSION, PlayerEncoder, has_terminal_outcomes,
+                         parameter_digest, score_outcomes, terminal_class)
 from .effect_duel import choose_effect_duel_action, public_card_facts
 from .native import NativeError, NativeNormalEngine
 from .native_assets import verify_resources
 from .normal_duel import request_digest
 from .hierarchical_policy import score_requests, sample_index, validate_receipt
 from .duel_planning import DuelPlanner, VERSION as PLANNING_VERSION, replay_planning_bias
+from .duel_timing import SeatTimingJournal
+from .duel_choice import AsyncDuelSearch
+from .duel_inference import SeatInference
+from .duel_usage import game_card_use
 from .device import (resolve_device, execution_metadata, checkpoint_device, optimizer_to,
                      capture_device_rng, restore_device_rng, checkpoint_execution)
-from .validation import ContractError, canonical_json, fields, integer
+from .validation import ContractError, canonical_json, fields, integer, member
 
 
 class SampleBudgetExceeded(RuntimeError):
@@ -130,25 +136,45 @@ def cpu_name():
 
 
 class CpuTrainer:
-    def __init__(self, config, card_ids, *, device="cpu"):
+    def __init__(self, config, card_ids, *, device="cpu", terminal_outcomes=False):
         self.device = resolve_device(device)
         torch.set_num_threads(1)
         torch.use_deterministic_algorithms(True)
         torch.manual_seed(config.model_seed)
         random.seed(config.model_seed)
         self.config, self.encoder = config, PlayerEncoder(card_ids, config.model)
-        self.model = DuelActorCritic(config.model, len(card_ids)).to(self.device)
+        self.model = DuelActorCritic(config.model, len(card_ids), terminal_outcomes=terminal_outcomes).to(self.device)
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=config.learning_rate, weight_decay=0., foreach=False, fused=False)
         self.scheduler = torch.optim.lr_scheduler.StepLR(self.optimizer, step_size=1, gamma=config.lr_decay)
         self.policy_rng = torch.Generator(device="cpu").manual_seed(config.policy_seed)
         self.batch_rng = torch.Generator(device="cpu").manual_seed(config.batch_seed)
         self.updates, self.episode_cursor = 0, 0
         self._pending_episode_digest=None
+        self._inference = self._inference_cleanup = None
+
+    def close_inference(self):
+        if self._inference_cleanup is not None:
+            self._inference_cleanup()
+            self._inference = self._inference_cleanup = None
+
+    def _seat_inference(self, seat):
+        if self._inference is not None and self._inference.compatible(self.encoder, self.device):
+            try:
+                self._inference.rebind(self.model, seat)
+            except BaseException:
+                self.close_inference()
+                raise
+            return self._inference, True
+        self.close_inference()
+        self._inference = SeatInference(self.model, self.encoder, seat, self.device).__enter__()
+        self._inference_cleanup = finalize(self, self._inference.close)
+        return self._inference, False
 
     def sample_episode(self, root, profile, *, purpose="train", seed=None,
                        policy_seed=None, opponent="visible-effects-first-v1",opponent_adapter=None,engine_factory=None,
                        combo_plans=(), planning_facts=None, planning_responses=None, planning_budget=None,
-                       effect_limit_bindings=(), training_attempt_cursor=None):
+                       effect_limit_bindings=(), training_attempt_cursor=None, response_likelihoods=None, timing_journal=None,
+                       fixed_response_probability=None, planning_mode=None):
         if purpose not in ("train", "validation","final_eval") or opponent not in ("visible-effects-first-v1", "visible-effects-last-option-v1"):
             raise ContractError("unsupported sample purpose or fixed opponent")
         if opponent_adapter is not None:
@@ -166,6 +192,14 @@ class CpuTrainer:
             raise ContractError("declared engineering episode budget exhausted")
         cfg = self.config
         curriculum=cfg.curriculum
+        has_outcomes = getattr(self.model, "terminal_outcome_head", None) is not None
+        scoring = {"terminal_outcomes": True} if has_outcomes else {}
+        def outcome_leaves(observations):
+            return score_outcomes(self.model, self.encoder, observations)
+        leaf_evaluator = outcome_leaves if has_outcomes else None
+        mode = member(planning_mode or ("bounded" if has_outcomes else "legacy"), "duel decision path",
+                      ("legacy", "direct", "bounded"))
+        record_decision_path = mode != "legacy"
         policy_hash, version = parameter_digest(self.model), self.updates
         if purpose == "train":
             seed, sampler_rng = cfg.game_seeds[sample_cursor], self.policy_rng
@@ -177,7 +211,7 @@ class CpuTrainer:
             sampler_rng = torch.Generator(device="cpu").manual_seed(policy_seed)
         sampler_rng_before = sampler_rng.get_state().tolist()
         # Seeds and opponent versions are controller metadata, never model features.
-        steps, audit, latencies = [], [], []
+        steps, audit, latencies, decisions = [], [], [], []
         self.model.eval()
         started = time.perf_counter()
         # Independent view randomness is private controller state; use the
@@ -193,7 +227,21 @@ class CpuTrainer:
             if isinstance(opponent_adapter, WindBotOpponent):
                 from functools import partial
                 factory = partial(opponent_adapter.managed_engine_factory, factory)
-        with factory(root, scenario="effect-duel", deck_profile=profile, seed=seed,selection_key=selection_key) as engine:
+        timing = timing_journal
+        if timing is not None and (not isinstance(timing, SeatTimingJournal) or timing.seat != cfg.actor_seat
+                                   or not timing.capture or timing.windows):
+            raise ContractError("fresh locked-client timing journal for the actor seat required")
+        if timing is None and response_likelihoods is not None:
+            timing = SeatTimingJournal(cfg.actor_seat)
+        with (factory(root, scenario="effect-duel", deck_profile=profile, seed=seed,selection_key=selection_key) as engine,
+              timing.attach(engine) if timing is not None else nullcontext(), ExitStack() as resources):
+            inference = None
+            if has_outcomes and getattr(engine, "modern_actions", False):
+                setup_started = time.perf_counter()
+                inference, worker_reused = self._seat_inference(cfg.actor_seat)
+                setup_seconds = time.perf_counter() - setup_started
+                started += setup_seconds
+                leaf_evaluator = inference.outcomes
             facts = public_card_facts(root)
             # The planner receives ONLY the actor's unordered inventory and
             # sanitized own CB intents. Never pass profile/engine/seed/rows
@@ -201,12 +249,16 @@ class CpuTrainer:
             planner = DuelPlanner(own_deck=tuple(profile['decks'][cfg.actor_seat])+
                 tuple(profile.get('extras',[[],[]])[cfg.actor_seat]), plans=combo_plans,
                 facts=facts if planning_facts is None else planning_facts,
-                responses=planning_responses, budget=planning_budget,effect_limit_bindings=effect_limit_bindings)
+                responses=planning_responses, budget=planning_budget,effect_limit_bindings=effect_limit_bindings,
+                response_likelihoods=response_likelihoods, fixed_response_probability=fixed_response_probability,
+                live_cb=getattr(engine, "modern_actions", False))
+            search = resources.enter_context(AsyncDuelSearch(planner, policy_hash)) if mode == "bounded" else None
             driver,assigned=(None,())
             if curriculum is not None:
                 from .private_cases import prompt_curriculum
                 driver,assigned=prompt_curriculum(curriculum,profile,engine._rows)
             request = engine.next_decision()
+            force_direct = False
             while request is not None:
                 elapsed = time.perf_counter() - started
                 if len(audit) >= cfg.native_decision_limit or elapsed > cfg.episode_seconds:
@@ -231,11 +283,51 @@ class CpuTrainer:
                         "profile": profile, "resources": engine.receipt,
                         "selection_key_audit_only": engine._selection_seed,
                         "events": engine.events, "native_continuation_available": False})
-                if request.observation.observer == cfg.actor_seat and (driver is None or request.prompt.message in assigned):
+                automatic = timing.automatic_action(request) if timing is not None else None
+                timing_row = None
+                if automatic is not None:
+                    action = automatic
+                elif request.observation.observer == cfg.actor_seat and (driver is None or request.prompt.message in assigned):
                     tick = time.perf_counter()
                     with torch.no_grad():
-                        logits, values = score_requests(self.model,self.encoder,[request])
-                        planned, planning = planner.evaluate(request,logits[0])
+                        scored = (inference.score(request) if inference is not None else
+                                  score_requests(self.model, self.encoder, [request], **scoring))
+                        logits, values = scored[:2]
+                        observed = timing.observed(request) if response_likelihoods is not None else ()
+                        outcome = scored[2][0].softmax(0) if has_outcomes else None
+                        status = "direct"
+                        if mode == "legacy":
+                            planned, planning = planner.evaluate(request, logits[0], response_windows=observed,
+                                                                 leaf_evaluator=leaf_evaluator)
+                        elif search is not None and not force_direct:
+                            proposal, status = search.search(request, logits[0], response_windows=observed,
+                                                             leaf_evaluator=leaf_evaluator)
+                            if engine.pending is not request:
+                                planner.observe_responses(request, observed)
+                                request = engine.next_decision()
+                                force_direct = True
+                                continue
+                            planned, planning = search.apply(proposal, request, logits[0])
+                            if proposal is not None and planning is None:
+                                planner.observe_responses(request, observed)
+                                status = "stale_search"
+                            elif planning is not None:
+                                status = "bounded_search" if planning["evaluated_roots"] else "unscored_search"
+                        else:
+                            planner._observe(request)
+                            planner.observe_responses(request, observed)
+                            planned, planning = logits[0], None
+                            if force_direct:
+                                status = "direct_after_window_change"
+                        force_direct = False
+                        if record_decision_path:
+                            timing_row = {"status": status, "direct_top": int(logits[0].argmax()),
+                                          "effective_top": int(planned.argmax()),
+                                          "projection_nodes": 0 if planning is None else planning["nodes"],
+                                          "outcome_observations": 0 if planning is None else planning["outcome_observations"],
+                                          "extra_engine_advances": 0}
+                            if outcome is not None:
+                                timing_row["terminal_loss_draw_win"] = outcome.tolist()
                         logits = planned.unsqueeze(0)
                         distribution = Categorical(logits=logits)
                         index, hierarchy = sample_index(logits[0],generator=sampler_rng,max_actions=cfg.model.max_actions)
@@ -252,7 +344,10 @@ class CpuTrainer:
                         action = request.actions[-1]
                 audit.append({"player": request.observation.observer, "request_sha256": request_digest(request), "action_id": action.action_id})
                 engine.submit(ActionSelection(request.context.run_id, request.duel_id, request.decision_id, action.action_id))
-                if request.observation.observer == cfg.actor_seat:
+                if timing_row is not None:
+                    timing_row["end_to_end_ms"] = (time.perf_counter() - tick)*1000
+                    decisions.append(timing_row)
+                if request.observation.observer == cfg.actor_seat and automatic is None:
                     planner.accepted(request,action)
                 request = engine.next_decision()
             if engine.outcome is None or engine.events[-1]["kind"] != 5 or not steps:
@@ -269,10 +364,18 @@ class CpuTrainer:
                        "decision_policy": PLANNING_VERSION, "combo_plan_count": len(combo_plans),
                        "planning_projection": "conditional-approximate-not-core-verified",
                        "trajectory_sha256": hashlib.sha256(canonical_json(audit).encode()).hexdigest()}
+            if record_decision_path:
+                summary.update(decision_path=mode, decision_timings=decisions)
+            if inference is not None:
+                summary["inference_worker"] = dict(inference.receipt, setup_ms=setup_seconds*1000, reused=worker_reused)
             if getattr(engine, "modern_actions", False):
                 seat = cfg.actor_seat
-                deck = DeckParts(tuple(profile["decks"][seat]), tuple(profile.get("extras", [[], []])[seat]))
+                deck = DeckParts(tuple(profile["decks"][seat]), tuple(profile.get("extras", [[], []])[seat]),
+                                 tuple(profile.get("sides", [[], []])[seat]))
                 summary["card_use"] = game_card_use(deck, engine._observation(seat), steps)
+            if planner.live_cb is not None:
+                planner.live_cb.finish(engine._observation(cfg.actor_seat))
+                summary["cb_continuation"] = planner.live_cb.result()
             if training_attempt_cursor is not None: summary["sampling_attempt_cursor"] = sample_cursor
             if curriculum is not None:
                 summary['curriculum']={'kind':'engineering-scripted-prefix-and-baseline-continuation',
@@ -339,7 +442,10 @@ class CpuTrainer:
         if advantage.numel() > 1:
             advantage = (advantage - advantage.mean()) / (advantage.std(unbiased=False) + 1e-8)
         self.model.train()
-        logits, values = score_requests(self.model,self.encoder,[s["request"] for s in chosen])
+        has_outcomes = getattr(self.model, "terminal_outcome_head", None) is not None
+        scoring = {"terminal_outcomes": True} if has_outcomes else {}
+        scored = score_requests(self.model,self.encoder,[s["request"] for s in chosen],**scoring)
+        logits, values = scored[:2]
         logits = replay_planning_bias(logits,chosen)
         dist = Categorical(logits=logits)
         ratio = (dist.log_prob(actions) - old_log_probs).exp()
@@ -347,6 +453,11 @@ class CpuTrainer:
         value_loss = ((values - returns[indices].to(self.device)) ** 2).mean()
         entropy = dist.entropy().mean()
         loss = policy_loss + cfg.value_weight * value_loss - cfg.entropy_weight * entropy
+        if has_outcomes:
+            outcome_class = terminal_class(episode["summary"]["terminal_reward"])
+            targets = torch.full((len(chosen),), outcome_class, device=self.device, dtype=torch.long)
+            terminal_loss = torch.nn.functional.cross_entropy(scored[2], targets)
+            loss = loss + cfg.value_weight * terminal_loss
         if not torch.isfinite(loss):
             raise ContractError("non-finite PPO loss; update refused")
         before = {name: p.detach().clone() for name, p in self.model.named_parameters()}
@@ -362,12 +473,18 @@ class CpuTrainer:
         self._pending_episode_digest=None
         if not changed or not grad_norm or not delta:
             raise ContractError("no actual nonzero parameter update occurred")
-        return {"optimizer_step": self.updates, "batch_samples": len(chosen), "episode_samples": len(steps),
+        result = {"optimizer_step": self.updates, "batch_samples": len(chosen), "episode_samples": len(steps),
                 "loss": float(loss.detach()), "policy_loss": float(policy_loss.detach()), "value_loss": float(value_loss.detach()),
                 "entropy": float(entropy.detach()), "gradient_norm_before_clip": grad_norm,
                 "changed_parameter_elements": changed, "parameter_delta_l2": delta, "policy_head_delta_l2": head_delta,
                 "before_sha256": episode["policy_sha256"], "after_sha256": parameter_digest(self.model),
                 "learning_rate_next": self.optimizer.param_groups[0]["lr"]}
+        if has_outcomes:
+            outcome_delta = math.sqrt(sum(float(((before[n]-p.detach())**2).sum())
+                                          for n, p in self.model.named_parameters() if n.startswith("terminal_outcome_head.")))
+            result.update(terminal_outcome=("loss", "draw", "win")[outcome_class],
+                          terminal_outcome_loss=float(terminal_loss.detach()), terminal_head_delta_l2=outcome_delta)
+        return result
 
 
 def save_checkpoint(trainer, directory, checkpoint_id, binding, *, allow_initial=False):
@@ -402,7 +519,8 @@ def load_checkpoint(path, expected_binding, *, allow_initial=False, device=None)
     integer(state["episode_cursor"], "checkpoint episode cursor", 0 if initial else 1, len(config.game_seeds))
     if state["episode_cursor"] != state["updates"]:
         raise ContractError("checkpoint cursor/update boundary differs")
-    trainer = CpuTrainer(config, state["card_ids"], device=checkpoint_execution(state, device))
+    trainer = CpuTrainer(config, state["card_ids"], device=checkpoint_execution(state, device),
+                         terminal_outcomes=has_terminal_outcomes(state["model"]))
     trainer.model.load_state_dict(state["model"], strict=True)
     trainer.optimizer.load_state_dict(state["optimizer"])
     optimizer_to(trainer.optimizer, trainer.device)

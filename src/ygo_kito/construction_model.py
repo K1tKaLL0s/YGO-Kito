@@ -15,7 +15,8 @@ from torch.nn import functional as F
 
 from .build_contracts import digest
 from .construction_candidates import evidence_order, graph_signature, rejected_binding
-from .construction_logic import ConstructionLogic, LogicConnector, LogicMetadata, LogicNode, LogicTag
+from .construction_logic import (ConstructionLogic, EffectRequirements, LogicConnector,
+                                 LogicMetadata, LogicNode, LogicTag, has_scoped_effect_blocks)
 from .duel_model import parameter_digest
 from .device import (model_device, execution_metadata, checkpoint_execution, optimizer_to,
                      capture_device_rng, restore_device_rng)
@@ -40,7 +41,9 @@ class LogicCodec:
         try:
             return {"logic_id": graph.logic_id, "revision": graph.revision, "parent_sha256": graph.parent_sha256,
                     "nodes": [{"id": n.node_id, "tags": [self.tags.index(t) for t in n.tags],
-                               "metadata": [asdict(m) for m in n.metadata]} for n in graph.nodes],
+                               "metadata": [asdict(m) for m in n.metadata],
+                               **({"requirements": n.requirements.to_dict()} if n.requirements is not None else {})}
+                              for n in graph.nodes],
                     "edges": [{"id": e.connector_id, "source": ids[e.source], "target": ids[e.target],
                                "kind": self.kinds.index(e.kind)} for e in graph.connectors],
                     "entries": [ids[n] for n in graph.entry_nodes], "goals": [ids[n] for n in graph.goal_nodes]}
@@ -51,9 +54,10 @@ class LogicCodec:
         d = fields(value, {"logic_id", "revision", "parent_sha256", "nodes", "edges", "entries", "goals"})
         nodes = []
         for row in array(d["nodes"], "encoded graph nodes"):
-            fields(row, {"id", "tags", "metadata"})
+            fields(row, {"id", "tags", "metadata"}, {"requirements"})
             tags = tuple(self.tags[integer(i, "tag index", 0, len(self.tags)-1)] for i in array(row["tags"], "tag indices"))
-            nodes.append(LogicNode(row["id"], tags, tuple(LogicMetadata.from_dict(m) for m in array(row["metadata"], "metadata"))))
+            nodes.append(LogicNode(row["id"], tags, tuple(LogicMetadata.from_dict(m) for m in array(row["metadata"], "metadata")),
+                                   EffectRequirements.from_dict(row["requirements"]) if "requirements" in row else None))
         def name(i):
             return nodes[integer(i, "node index", 0, len(nodes)-1)].node_id
         edges = []
@@ -101,17 +105,59 @@ def rule_graph_candidates(context, codec, *, required_tags=(), required_connecto
         return (set(requested)<={t for n in graph.nodes for t in n.tags}
                 and set(kinds)<={e.kind for e in graph.connectors})
     proposals=[]
-    if previous and covers(previous):
+    request = context.get("construction_request")
+    if previous and covers(previous) and (request is None or has_scoped_effect_blocks(previous)):
         raw=previous.to_dict();raw.update(revision=revision,parent_sha256=parent)
         proposals.append(ConstructionLogic.from_dict(raw))
     metadata=(LogicMetadata("rule-candidate-generator-v1","engineering","Program proposal; model ranking is separate."),)
     edge_kinds=kinds or codec.kinds[:1]
-    def make(node_tags, pairs, entries, goals):
-        nodes=tuple(LogicNode("n"+str(i),tuple(t),metadata) for i,t in enumerate(node_tags))
+    def make(node_tags, pairs, entries, goals, connections=edge_kinds, printed=None):
+        printed = printed or {}
+        nodes=tuple(LogicNode("n"+str(i),tuple(t),metadata,printed.get(i)) for i,t in enumerate(node_tags))
         edges=tuple(LogicConnector("e"+str(i),nodes[a].node_id,nodes[b].node_id,
-                                  edge_kinds[i%len(edge_kinds)]) for i,(a,b) in enumerate(pairs))
+                                  connections[i%len(connections)]) for i,(a,b) in enumerate(pairs))
         return ConstructionLogic(ident,nodes,edges,tuple(nodes[i].node_id for i in entries),
                                  tuple(nodes[i].node_id for i in goals),revision,parent)
+    if request is not None:
+        # A theme constrains the card supplying its function. An explicitly
+        # named recipient instead belongs to the selected printed operation.
+        scoped = tuple(t for t in requested if t.dimension in ("field", "race"))
+        pearl = request["theme"] == "tearlaments"
+        plans = [
+            (("检索", "特召"), "ss", (), False),
+            (("特召", "效果无效"), "ss", (), False),
+            (("特召", "破坏"), "ss", (), False),
+            (("卡组送墓", "墓地融合"), "送墓时发动", (), False),
+        ]
+        if pearl:
+            plans = [
+                (("卡组送墓", "墓地融合"), "送墓时发动", (), False),
+                (("卡组送墓", "墓地融合"), "送墓时发动", ("效果无效",), False),
+                (("卡组送墓", "墓地融合"), "送墓时发动", (), True),
+                (("卡组送墓", "墓地融合"), "送墓时发动", ("检索",), True),
+            ]
+        available = {t.value: t for t in codec.tags if t.dimension == "effect"}
+        for functions, connection, support, targeted in plans:
+            if connection not in codec.kinds or not all(name in available for name in (*functions, *support)):
+                continue
+            node_tags = [(available[name],) for name in (*functions, *support)]
+            owner = 1 if pearl else 0
+            node_tags[owner] += scoped
+            node_tags.extend((t,) for t in requested if all(t not in tags for tags in node_tags))
+            printed = {}
+            if functions[0] == "卡组送墓":
+                printed[0] = EffectRequirements(from_zone="deck", to_zone="grave", reason="effect",
+                                                selector_setcode=0x181 if targeted else None)
+            if functions[1] == "墓地融合":
+                printed[1] = EffectRequirements(trigger="sent_to_grave", trigger_reason="effect")
+            independent = list(range(2, len(node_tags)))
+            proposals.append(make(node_tags, [(0, 1)], [0, *independent], [1, *independent], (connection,), printed))
+        distinct = {graph_signature(graph): graph for graph in proposals if covers(graph)}
+        if not distinct:
+            raise ContractError("no effect-block draft fits the structured construction task")
+        result = list(distinct.values())
+        return result if limit is None else result[:limit]
+
     serial=[(t,) for t in tags]
     while len(serial)<max(2,len(kinds)+1):serial.append(serial[-1])
     proposals.append(make(serial,[(i,i+1) for i in range(len(serial)-1)],[0],[len(serial)-1]))
@@ -150,6 +196,24 @@ def _numbers(value):
     return [x/norm for x in out]
 
 
+def task_request_features(context):
+    """Keep the existing tensor width, with explicit fields for course requests."""
+    request = context.get("construction_request")
+    if request is None:
+        return _numbers(context["request"])
+    periods = ("2022-07", "2022-10", "2026-10")
+    if (request["period_id"] not in periods or request["theme"] not in ("tearlaments", None)
+            or request["objective"] != "competitive"):
+        raise ContractError("invalid structured construction request")
+    return [
+        *(float(request["period_id"] == period) for period in periods),
+        float(request["theme"] == "tearlaments"),
+        float(request["theme"] is None),
+        float(request["objective"] == "competitive"),
+        0., 0., 0., 0.,
+    ]
+
+
 class LogicFeatureEncoder:
     def __init__(self, codec, max_tokens):
         self.codec, self.max_tokens = codec, max_tokens
@@ -159,12 +223,18 @@ class LogicFeatureEncoder:
         rows = []
         for graph in graphs:
             self.codec.encode(graph)
-            tokens, numbers = [[0,0,0,0]], [_numbers(context["request"])]
+            tokens, numbers = [[0,0,0,0]], [task_request_features(context)]
             nodes = {n.node_id:i for i,n in enumerate(graph.nodes)}
             for node in graph.nodes:
                 for tag in sorted(node.tags, key=lambda t:(t.dimension,t.value)):
                     tokens.append([0,0,0,6]); vector = _numbers(tag.dimension+":"+tag.value)
                     vector[-3:] = [nodes[node.node_id]/64, float(node.node_id in graph.goal_nodes), float(node.node_id in graph.entry_nodes)]
+                    numbers.append(vector)
+                if node.requirements is not None:
+                    tokens.append([0,0,0,6])
+                    vector = _numbers(canonical_json(node.requirements.to_dict()))
+                    vector[-3:] = [nodes[node.node_id]/64, float(node.node_id in graph.goal_nodes),
+                                   float(node.node_id in graph.entry_nodes)]
                     numbers.append(vector)
             for edge in graph.connectors:
                 tokens.append([0,0,0,5]); vector = _numbers(edge.kind)

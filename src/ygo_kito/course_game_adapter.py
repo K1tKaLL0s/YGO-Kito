@@ -208,8 +208,10 @@ class CourseGameAdapter:
                  data_index, experiment_id, purpose, config=None, adapter_session=None,
                  policy_rng=None, evaluation_pairs=(), evaluation_cursor=0, opponent_policy_rng=None,
                  combo_plans=(), planning_budget=None,effect_limit_bindings=(),observed_bot_source_review=None,
-                 training_attempt_cursor=None,admission_task=None,admission_basic_cb=None,comparison_policy=None):
+                 training_attempt_cursor=None,admission_task=None,admission_basic_cb=None,comparison_policy=None,
+                 response_likelihoods=None):
         from .match_runner import MatchState
+        from .duel_response import ResponseLikelihoods
         if not isinstance(assets, BuildAssets) or not isinstance(match_state, MatchState):
             raise ContractError("typed rule assets and authorized MatchState required")
         if not isinstance(trainer, CpuTrainer) or not isinstance(data_index, DataIndex):
@@ -275,6 +277,10 @@ class CourseGameAdapter:
         self._planning_sha256 = digest([PLANNING_VERSION,[asdict(p) for p in combo_plans],asdict(self.planning_budget),
             [asdict(b) for b in self.effect_limit_bindings]])
         self._response_catalog = response_catalog(assets.rows)
+        if response_likelihoods is not None and not isinstance(response_likelihoods, ResponseLikelihoods):
+            raise ContractError("course response likelihoods must be fitted from seat evidence")
+        self._response_likelihoods = copy.deepcopy(response_likelihoods)
+        self._response_likelihoods_sha256 = None if response_likelihoods is None else digest(response_likelihoods.to_dict())
         self.trainer, self.session, self.config, self.policy_rng = trainer, adapter_session, cfg, actual_rng
         self.bot, self.model_runtime = bot_runtime, model_runtime
         self._observed_bot_source_review=copy.deepcopy(observed_bot_source_review)
@@ -412,6 +418,8 @@ class CourseGameAdapter:
         value["planning"] = {"version":PLANNING_VERSION,"context_sha256":self._planning_sha256,
             "effect_limit_binding_count":len(self.effect_limit_bindings),
             "combo_plan_count":len(self.combo_plans),"projection":"conditional-approximate-not-core-verified"}
+        if self._response_likelihoods_sha256 is not None:
+            value["planning"]["response_likelihoods_sha256"] = self._response_likelihoods_sha256
         if self.bot is not None:
             value.update(qualification_sha256=self._qualification_sha256,
                 original_bot_deck_sha256=digest(self._originals[self.bot_id].to_dict()))
@@ -510,6 +518,10 @@ class CourseGameAdapter:
                     return _CoursePeriodEngine(self.assets, course_observations=watched, **options)
                 return _CourseNativeEngine(root, course_observations=watched, **options)
             kwargs = {}
+            if self._response_likelihoods is not None:
+                if digest(self._response_likelihoods.to_dict()) != self._response_likelihoods_sha256:
+                    raise ContractError("course response likelihoods changed after freezing")
+                kwargs["response_likelihoods"] = self._response_likelihoods
             if self.purpose == "train" and self.training_attempt_cursor is not None:
                 kwargs["training_attempt_cursor"] = self.training_attempt_cursor
             if self.purpose != "train":
@@ -530,9 +542,10 @@ class CourseGameAdapter:
             record.update(actor_core_seat=seat, seat_order=list(spec.seat_order), profile_sha256=digest(profile),
                 opponent_binding=copy.deepcopy(opponent.binding), trajectory_sha256=summary["trajectory_sha256"],
                 sample_policy_sha256=episode["policy_sha256"], sample_policy_version=episode["policy_version"])
-            if "card_use" in summary and self._admission_task is not None:
-                record["card_use"] = dict(summary["card_use"], task_sha256=self._admission_task.sha256,
-                                          construction_sha256=digest(self._originals[self.actor_id].to_dict()))
+            if "card_use" in summary:
+                record["card_use"] = dict(summary["card_use"], construction_sha256=digest(self._originals[self.actor_id].to_dict()))
+                if self._admission_task is not None:
+                    record["card_use"]["task_sha256"] = self._admission_task.sha256
             if "_private_audit" in episode:
                 from .coordinator_review import review_game
 
@@ -540,6 +553,8 @@ class CourseGameAdapter:
                     record["tactical_review"] = review_game(episode, task=self._admission_task)
                 except (ValueError, KeyError):
                     record["tactical_review_status"] = "evidence_unmatched"
+            if "cb_continuation" in summary:
+                record["cb_continuation"] = summary["cb_continuation"]
             record["data"] = self._index(spec, episode)
             if self.purpose == "train":
                 record["model_update_started"] = True

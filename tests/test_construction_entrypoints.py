@@ -40,6 +40,26 @@ def reference_gate(f, p, reference, *, passed=False, version=1):
 
 
 class ReferenceAttemptTests(unittest.TestCase):
+    def test_proven_ratio_and_static_completeness_are_independent_gate_checks(self):
+        from ygo_kito.construction_quality import evaluate_functional_quality
+
+        f, p, _, reference = reference_fixture()
+        _, _, reference_quality = evaluate(f, reference, policy=p)
+        for deck, expected in ((reference, 'passed'), (f[4][0], 'failed')):
+            with self.subTest(expected=expected):
+                _, facts, _ = evaluate(f, deck, policy=p)
+                keys = [f'other:{i}:candidate:{facts["deck_sha256"]}' for i in range(17)]
+                facts['variables'].update(dict.fromkeys(keys))
+                facts['constraints'] = [{'any': [key, {'not': key}]} for key in keys]
+                layers = dict(axis=dict(task=f[0].to_dict(), inventory=deck.to_dict(), logic=f[2].to_dict()))
+                quality = evaluate_functional_quality(layers, policy=p, facts=facts)
+                gate = construction_gate(f[0], deck, f[1], layers, policy=p,
+                    quality=quality, reference_quality=reference_quality)
+                line, = gate['metrics']
+                self.assertEqual(line['status'], expected)
+                self.assertEqual(gate['status'], 'pending')
+                self.assertIn('quality_evaluation_incomplete', gate['reasons'])
+
     def test_completed_attempts_are_idempotent_and_hints_advance_without_reference_cards(self):
         f, p, _, reference = reference_fixture()
         gate = reference_gate(f, p, reference)
@@ -91,8 +111,8 @@ class ReferenceAttemptTests(unittest.TestCase):
         phases = [r for r in result['phases'] if r['role'] == 'build_optimizer']
         self.assertEqual([r['reference_feedback']['hint_stage'] for r in phases],
             [None, 'main_axis', 'secondary_axes', 'generic'])
-        self.assertTrue(any('先检查主轴' in r['message'] for r in phases[2]['feedback_before']))
-        self.assertTrue(any('检查副轴' in r['message'] for r in phases[3]['feedback_before']))
+        self.assertTrue(any('先检查主轴' in r['message'] for r in session.feedback))
+        self.assertTrue(any('检查副轴' in r['message'] for r in session.feedback))
         self.assertTrue(any('检查泛用配置' in r['message'] for r in session.feedback))
         saved = json.loads(json.dumps(result['continuation']))
         restore_progress(session, saved, f[1])
@@ -110,7 +130,7 @@ class ReferenceAttemptTests(unittest.TestCase):
         changed = deepcopy(p); changed['source'] += ':revised-host'
         revised = static_cycle(self, f, session, quality_criteria=changed, quality_reference=descriptor, max_iterations=0)
         self.assertNotIn('reference_feedback', revised['continuation'])
-        for key in ('iteration', 'candidate_cursor', 'skeleton'):
+        for key in ('iteration', 'candidate_cursor', 'handoffs'):
             self.assertEqual(revised['continuation'][key], first['continuation'][key])
         final = static_cycle(self, f, session, quality_criteria=changed, quality_reference=descriptor, max_iterations=1)
         self.assertEqual(final['continuation']['reference_feedback']['consecutive_below_reference'], 1)
@@ -132,7 +152,7 @@ class ActiveEntryTests(unittest.TestCase):
             self.assertFalse(hasattr(q, name), name)
         self.assertFalse(hasattr(c, 'retained_order'))
         self.assertFalse(hasattr(c, 'layer_selection_allowed'))
-        self.assertTrue(callable(c.quality_selection_allowed))
+        self.assertFalse(hasattr(c, 'select_retained'))
 
     def test_old_policies_and_old_scoring_arguments_are_rejected(self):
         from ygo_kito.construction_quality import evaluate_quality

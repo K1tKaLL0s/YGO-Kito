@@ -4,6 +4,11 @@ Only input-free, fully known supplies without prerequisite claims are delegated
 here. All other relations retain the existing conservative evaluation path.
 """
 
+from collections import Counter, defaultdict
+from pathlib import Path
+import time
+
+from .card_identity import rule_name_id
 from .multifactor.conditions import Condition, ConditionGroup, Resource
 from .validation import ContractError
 
@@ -58,6 +63,638 @@ class ConstructionRecognitionProvider:
         analyzer = self.analyzer or RoleAnalyzer(CatalogRecognitionFacts(assets))
         return analyzer.analyze_deck(DeckSpec(**{z: tuple(sorted(Counter(getattr(deck, z)).items()))
                                                for z in ('main', 'extra', 'side')}), context)
+
+
+class AxisCognitionRecognitionProvider:
+    """Adapter bridging the trained M1 Plan C `axis_cognition` runtime into `ygo-construction`.
+
+    Respects strict task boundaries: reads only `task`, `base`, `assets.rows`, and
+    on-demand `assets.limits` (never reads user reference decks).
+    """
+
+    def __init__(self, runtime, *, release_id=None):
+        self.runtime = runtime
+        self.release_id = release_id or runtime.manifest.manifest_id
+        self._analysis_cache = {}
+        self._boost_cache = {}
+        self._group_cache = {}
+        self._screen_cache = {}
+        self.stats = {
+            "analyze_calls": 0,
+            "analyze_seconds": 0.0,
+            "cache_hits": 0,
+            "retrieval_calls": 0,
+            "retrieval_seconds": 0.0,
+            "group_calls": 0,
+            "group_seconds": 0.0,
+            "screen_calls": 0,
+            "screen_seconds": 0.0,
+            "supplement_calls": 0,
+            "supplement_seconds": 0.0,
+        }
+
+    @classmethod
+    def from_release_dir(
+        cls,
+        release_dir,
+        *,
+        cards_cdb,
+        effect_blocks_db,
+        lflist_path=None,
+        device="cpu",
+        banlist_section="2022.7",
+    ):
+        import json
+        from .axis_cognition import (
+            AxisCognitionRuntime,
+            CalibratedNeuralScorer,
+            CardFactStore,
+            PredicateInvertedIndex,
+            VersionManifest,
+        )
+
+        rel_dir = Path(release_dir)
+        meta = json.loads((rel_dir / "release_metadata.json").read_text("utf-8"))
+        store = CardFactStore(
+            Path(cards_cdb),
+            Path(effect_blocks_db),
+            Path(lflist_path) if lflist_path else None,
+            banlist_section=banlist_section,
+        )
+        pred = PredicateInvertedIndex(store)
+        scorer = CalibratedNeuralScorer.from_checkpoint(
+            rel_dir / meta["checkpoint_file"],
+            rel_dir / meta["calibration_file"],
+            store,
+            pred,
+            device=device,
+            expected_ckpt_sha256=meta.get("checkpoint_sha256"),
+            expected_cal_sha256=meta.get("calibration_sha256"),
+        )
+        manifest = VersionManifest(
+            manifest_id=meta["release_id"],
+            code_version=meta.get("schema_version", "1.3.2"),
+            base_model_sha256=meta.get("checkpoint_sha256"),
+            env_head_sha256=None,
+            card_db_sha256=store.cards_sha256,
+            scripts_sha256="b83db1c",
+            rule_version="MR2020",
+            index_sha256=None,
+            split_sha256=None,
+        )
+        rt = AxisCognitionRuntime(
+            store=store,
+            pred=pred,
+            manifest=manifest,
+            scorer=scorer,
+            release_metadata=meta,
+        )
+        return cls(rt, release_id=meta["release_id"])
+
+    @staticmethod
+    def _banlist_limits(assets):
+        raw = getattr(assets, "limits", None)
+        return {int(k): int(v) for k, v in raw.items()} if isinstance(raw, dict) else None
+
+    def _analyze_cached(self, deck_counts, ban_limits):
+        from .build_contracts import digest
+
+        key = (
+            digest(sorted((int(k), int(v)) for k, v in deck_counts.items())),
+            digest(sorted(ban_limits.items())) if ban_limits else "ignored",
+        )
+        cached = self._analysis_cache.get(key)
+        if cached is not None:
+            self.stats["cache_hits"] += 1
+            return cached
+        t0 = time.perf_counter()
+        res = self.runtime.analyze_deck(deck_counts, banlist_limits=ban_limits, top_k=10, use_cache=False)
+        self.stats["analyze_calls"] += 1
+        self.stats["analyze_seconds"] = round(self.stats["analyze_seconds"] + (time.perf_counter() - t0), 4)
+        self._analysis_cache[key] = res
+        return res
+
+    def analyze_candidate(self, task, deck, assets, *, mode):
+        from .build_contracts import digest
+        from .multifactor import CapabilityStatus, DeckAnalysis
+
+        summary = {}
+        deck_counts = Counter()
+        for section in ("main", "extra", "side"):
+            cards_list = list(getattr(deck, section) or ())
+            sec_counts = Counter(int(c) for c in cards_list)
+            total = sum(sec_counts.values())
+            summary[section] = dict(
+                status="known",
+                count=total,
+                reason_code="ACTUAL_SECTION_COUNT",
+                density_status="not_applicable" if total == 0 else "known",
+                cards=[
+                    dict(card_id=cid, copies=cnt, density=cnt / total)
+                    for cid, cnt in sorted(sec_counts.items())
+                ],
+            )
+            if section in ("main", "extra"):
+                deck_counts.update(sec_counts)
+
+        ban_limits = self._banlist_limits(assets)
+        out = self._analyze_cached(dict(deck_counts), ban_limits)
+        cap = CapabilityStatus(
+            "available",
+            producer="axis_cognition_plan_c_v1.3.2",
+            version=self.release_id,
+            evidence_refs=("m1_signoff_20261125",),
+            validated=True,
+            calibrated=True,
+        )
+
+        units = []
+        best_prob = {}
+        memberships = []
+        for ax in out.get("emitted_axes", ()):
+            prob = float(ax.get("probability", 0.0))
+            mem_refs = tuple(ax.get("members") or ())
+            units.append({
+                "unit_id": ax.get("candidate_id"),
+                "members": list(mem_refs),
+                "member_names": list(ax.get("member_names") or ()),
+                "function": ax.get("derived_function", "unknown"),
+                "probability": round(prob, 4),
+                "contribution_score": None,
+            })
+            for ref in mem_refs:
+                if ref.startswith("card:") and ref[5:].isdigit():
+                    cid = int(ref[5:])
+                    best_prob[cid] = max(best_prob.get(cid, 0.0), prob)
+                    memberships.append({"card_id": cid, "unit_id": ax.get("candidate_id"), "probability": round(prob, 4)})
+
+        raw_preds = tuple(
+            {"task": "mechanism", "subject": (f"card:{cid}",), "coordinate": "axis_member", "value": round(p, 4)}
+            for cid, p in sorted(best_prob.items())
+        )
+        app_preds = tuple(
+            {"task": "mechanism", "subject": (f"card:{cid}",), "coordinate": "axis_member", "value": True}
+            for cid in sorted(best_prob)
+        )
+        return DeckAnalysis(
+            context_ref=task.sha256,
+            mode=mode,
+            declared_goal=_goal(task),
+            capabilities={"mechanism": cap.to_dict()},
+            deck_summary=summary,
+            units=tuple(units),
+            axis_memberships=tuple(memberships),
+            derived_summary={
+                "banlist_mode": out.get("banlist_mode"),
+                "emitted_axes_count": len(units),
+                "standalone_generics": list(out.get("standalone_generics") or ()),
+                "candidate_overflow": False,
+            },
+            raw_prediction=raw_preds,
+            calibrated_scores=raw_preds,
+            applied_prediction=app_preds,
+            explanation_refs=("axis_cognition:m1_signoff_20261125",),
+        )
+
+    def _anchor_cards(self, task, base, assets, scopes):
+        from .build_semantics import matches as public_matches
+
+        anchors = set()
+        if base is not None:
+            anchors.update(int(c) for c in (base.main + base.extra))
+        for req in task.requirements:
+            anchors.add(int(req["card_id"]))
+        predicates = [dict(field=s.field, value=s.value) for s in (scopes or ())]
+        if task.goal.get("kind") == "deck_constraints":
+            predicates.extend(
+                r["predicate"] for r in task.goal.get("constraints", ())
+                if r.get("minimum", 0) > 0 and isinstance(r.get("predicate"), dict)
+            )
+        if predicates:
+            for code in task.pool:
+                row = assets.rows.get(code)
+                if row and any(public_matches(row, p) for p in predicates):
+                    anchors.add(int(code))
+        return sorted(anchors)
+
+    def retrieval_boosts(self, task, base, assets, scopes=()):
+        """Compute bounded `[−0.2, 2.0]` retrieval priority boosts over `task.pool` using Plan C's inverted index."""
+        from .build_contracts import digest
+
+        ban_limits = self._banlist_limits(assets)
+        key = (
+            task.sha256,
+            digest(base.to_dict()) if base is not None else "none",
+            digest(sorted(ban_limits.items())) if ban_limits else "ignored",
+        )
+        if key in self._boost_cache:
+            return self._boost_cache[key]
+
+        t0 = time.perf_counter()
+        store = self.runtime.store
+        pred = self.runtime.pred
+        anchors = self._anchor_cards(task, base, assets, scopes)
+
+        anchor_fields = set()
+        anchor_scs = set()
+        anchor_refs = set()
+        anchor_names = set()
+        anchor_roles = set()
+        anchor_races = set()
+        anchor_attrs = set()
+        anchor_ritual = False
+        for cid in anchors:
+            fact = store.get(cid)
+            if fact is None:
+                continue
+            anchor_fields.update(fact.archetype_fields)
+            anchor_scs.update(fact.archetype_setcodes)
+            anchor_refs.update(fact.quoted_refs)
+            if fact.name:
+                anchor_names.add(fact.name)
+            anchor_roles.update(fact.semantic_roles)
+            if fact.race:
+                anchor_races.add(fact.race)
+            if fact.attribute:
+                anchor_attrs.add(fact.attribute)
+            if fact.mentions_ritual:
+                anchor_ritual = True
+
+        # Precompute card sets linked directly via inverted index
+        field_hits = set().union(*(pred.by_field.get(f, set()) for f in anchor_fields)) if anchor_fields else set()
+        sc_hits = set().union(*(pred.by_setcode.get(sc, set()) for sc in anchor_scs)) if anchor_scs else set()
+        named_by_anchor = set().union(*(pred.by_name.get(q, set()) for q in anchor_refs)) if anchor_refs else set()
+        names_anchor = set().union(*(pred.by_quoted_ref.get(n, set()) for n in anchor_names)) if anchor_names else set()
+        names_anchor_field = set().union(*(pred.by_quoted_ref.get(f, set()) for f in anchor_fields)) if anchor_fields else set()
+        explicit_hits = named_by_anchor | names_anchor | names_anchor_field
+        archetype_hits = field_hits | sc_hits
+
+        grave_fusion_engine = bool(anchor_roles & {"fusion", "send_grave", "cost_send_grave", "recover"})
+        boosts = {}
+        for code in task.pool:
+            lim = store.limit_for(int(code), custom_limits=ban_limits)
+            if lim <= 0:
+                continue
+            fact = store.get(int(code))
+            if fact is None:
+                continue
+            score = 0.0
+            roles = set(fact.semantic_roles)
+            is_arch = code in archetype_hits
+            is_ref = code in explicit_hits
+            if is_ref:
+                score += 1.25
+            if is_arch:
+                score += 1.15
+            if (is_ref or is_arch) and (roles & {"search", "special_summon", "send_grave", "recover", "fusion", "synchro", "xyz", "link"}):
+                score += 0.25
+            if (is_ref or is_arch) and fact.is_extra:
+                score += 0.20
+            if anchor_ritual and fact.mentions_ritual:
+                score += 0.70
+
+            if not (is_ref or is_arch):
+                if fact.generic_role == "generic_extra":
+                    score += 0.78
+                elif fact.generic_role == "handtrap":
+                    score += 0.72
+                elif fact.generic_role == "board_breaker":
+                    score += 0.62
+                elif fact.generic_role == "consistency_spell":
+                    score += 0.58
+                elif fact.generic_role == "trap_disruption":
+                    score += 0.52
+                elif fact.generic_role == "normal_filler":
+                    score -= 0.25
+                elif grave_fusion_engine and ({"send_grave", "cost_send_grave", "recover", "fusion"} & roles):
+                    # Synergistic graveyard/fusion extenders (e.g., Shaddoll/Dark/Mill support)
+                    if fact.is_monster and ((fact.attribute in anchor_attrs) or (fact.race in anchor_races) or fact.is_extra):
+                        score += 0.55
+                    else:
+                        score += 0.30
+                elif fact.is_monster and (fact.attribute in anchor_attrs or fact.race in anchor_races) and ("special_summon" in roles or "search" in roles):
+                    score += 0.22
+
+            if score > 0.0:
+                score += 0.05 * min(3, lim)
+            boosts[int(code)] = round(max(-0.25, min(2.0, score)), 4)
+
+        self.stats["retrieval_calls"] += 1
+        self.stats["retrieval_seconds"] = round(self.stats["retrieval_seconds"] + (time.perf_counter() - t0), 4)
+        self._boost_cache[key] = boosts
+        return boosts
+
+    def propose_mechanism_groups(self, task, base, assets, candidate_ids):
+        """Return up to 4 validated `axis_ideas` mechanism packages discovered by Plan C inside `task.pool`."""
+        from .build_contracts import digest
+        from .build_pipeline import EXTRA_TYPES
+
+        if base is None:
+            return ()
+        pool_set = set(task.pool)
+        ban_limits = self._banlist_limits(assets)
+        key = (
+            task.sha256,
+            digest(base.to_dict()),
+            digest(sorted(ban_limits.items())) if ban_limits else "ignored",
+        )
+        if key in self._group_cache:
+            return self._group_cache[key]
+
+        t0 = time.perf_counter()
+        boosts = self.retrieval_boosts(task, base, assets)
+        base_main = Counter(int(c) for c in base.main)
+        base_extra = Counter(int(c) for c in base.extra)
+        deck_counts = Counter(base_main + base_extra)
+
+        top_pool = sorted(
+            (int(c) for c in candidate_ids if int(c) in pool_set and int(c) not in deck_counts and self.runtime.store.limit_for(int(c), custom_limits=ban_limits) > 0),
+            key=lambda c: (-boosts.get(c, 0.0), c),
+        )[:48]
+        for c in top_pool:
+            deck_counts[c] = 1
+
+        out = self.runtime.analyze_deck(dict(deck_counts), banlist_limits=ban_limits, top_k=8, use_cache=False)
+        groups = []
+        seen_ids = set()
+        for ax in out.get("emitted_axes", ()):
+            if float(ax.get("probability", 0.0)) < 0.65:
+                continue
+            cids = [
+                int(ref[5:]) for ref in (ax.get("members") or ())
+                if ref.startswith("card:") and ref[5:].isdigit() and int(ref[5:]) in pool_set
+            ]
+            if len(cids) < 2:
+                continue
+            new_cids = [c for c in cids if deck_counts.get(c, 0) > 0 and (base_main[c] + base_extra[c]) == 0]
+            if not new_cids:
+                continue
+            keep_existing = [c for c in cids if (base_main[c] + base_extra[c]) > 0]
+            ordered = (new_cids[:4] + keep_existing[:2])[:6]
+            if len(ordered) < 2:
+                continue
+            pkg = {"main": Counter(), "extra": Counter(), "side": Counter()}
+            total_cards = 0
+            for c in ordered:
+                if total_cards >= 6:
+                    break
+                row = assets.rows.get(c)
+                if not row:
+                    continue
+                lim = min(3, int(assets.limits.get(rule_name_id(assets.rows, c), 3)))
+                if lim <= 0:
+                    continue
+                zone = "extra" if (row["type"] & EXTRA_TYPES) else "main"
+                if task.sizes[zone] == 0:
+                    continue
+                cur = base_main[c] + base_extra[c]
+                cnt = min(lim, max(1, cur))
+                if total_cards + cnt > 6:
+                    cnt = max(0, 6 - total_cards)
+                if cnt > 0:
+                    pkg[zone][c] = cnt
+                    total_cards += cnt
+            if total_cards < 2 or not (pkg["main"] or pkg["extra"]):
+                continue
+            sig = tuple(sorted((z, c, n) for z in ("main", "extra") for c, n in pkg[z].items()))
+            if sig in seen_ids:
+                continue
+            seen_ids.add(sig)
+            groups.append({
+                "group_id": f"axis_cog_{len(groups)}_{ax['candidate_id'][-8:]}",
+                "zones": {z: dict(pkg[z]) for z in ("main", "extra", "side")},
+                "source": "axis_cognition_plan_c_v1.3.2",
+            })
+            if len(groups) >= 4:
+                break
+
+        res = tuple(groups)
+        self.stats["group_calls"] += 1
+        self.stats["group_seconds"] = round(self.stats["group_seconds"] + (time.perf_counter() - t0), 4)
+        self._group_cache[key] = res
+        return res
+
+    def screen_candidates(
+        self,
+        task,
+        logic,
+        base,
+        assets,
+        *,
+        scopes=(),
+        theme_profile=None,
+        limit=128,
+        catalog=None,
+    ):
+        """D4 workflow: project a card-ID-free ConstructionPool onto legal task.pool via AxisCognitionRuntime."""
+        from .build_contracts import digest
+
+        construction_pool = build_construction_pool(
+            task,
+            logic,
+            scopes=scopes,
+            theme_profile=theme_profile,
+        )
+        base_sig = (
+            (
+                tuple(sorted(Counter(int(c) for c in base.main).items())),
+                tuple(sorted(Counter(int(c) for c in base.extra).items())),
+            )
+            if base is not None
+            else ()
+        )
+        cache_key = (
+            task.sha256,
+            getattr(logic, "sha256", None),
+            base_sig,
+            digest(construction_pool),
+            int(limit),
+        )
+        if cache_key in self._screen_cache:
+            return dict(self._screen_cache[cache_key])
+
+        t0 = time.perf_counter()
+        current_deck = (
+            dict(Counter(int(c) for c in (list(base.main) + list(base.extra))))
+            if base is not None
+            else None
+        )
+        ban_limits = self._banlist_limits(assets)
+        out = self.runtime.screen_candidates_for_pool(
+            construction_pool,
+            task.pool,
+            banlist_section=str(task.environment),
+            banlist_limits=ban_limits,
+            theme_predicates=tuple(construction_pool.get("theme_predicates") or ()),
+            current_deck=current_deck,
+            limit=int(limit),
+            catalog=catalog,
+            assets=assets,
+        )
+        res = dict(out)
+        res["construction_pool"] = construction_pool
+        self.stats["screen_calls"] += 1
+        self.stats["screen_seconds"] = round(self.stats["screen_seconds"] + (time.perf_counter() - t0), 4)
+        self._screen_cache[cache_key] = res
+        return dict(res)
+
+    def supplement_candidates(
+        self,
+        task,
+        logic,
+        base,
+        assets,
+        existing_candidate_pool,
+        gaps,
+        *,
+        scopes=(),
+        theme_profile=None,
+        limit=48,
+        catalog=None,
+    ):
+        """D4 gap supplement: re-screen full legal task.pool for unfilled functions or review slots."""
+        t0 = time.perf_counter()
+        construction_pool = (
+            existing_candidate_pool.get("construction_pool")
+            if isinstance(existing_candidate_pool, dict)
+            else None
+        ) or build_construction_pool(
+            task,
+            logic,
+            scopes=scopes,
+            theme_profile=theme_profile,
+        )
+        current_deck = (
+            dict(Counter(int(c) for c in (list(base.main) + list(base.extra))))
+            if base is not None
+            else None
+        )
+        ban_limits = self._banlist_limits(assets)
+        out = self.runtime.supplement_candidates_for_gaps(
+            construction_pool,
+            task.pool,
+            existing_candidate_pool,
+            gaps,
+            banlist_section=str(task.environment),
+            banlist_limits=ban_limits,
+            current_deck=current_deck,
+            limit=int(limit),
+            catalog=catalog,
+            assets=assets,
+        )
+        res = dict(out)
+        if isinstance(res.get("merged_candidate_pool"), dict):
+            merged = dict(res["merged_candidate_pool"])
+            merged["construction_pool"] = construction_pool
+            merged["supplement_round"] = res.get("supplement_round", 1)
+            res["merged_candidate_pool"] = merged
+        self.stats["supplement_calls"] += 1
+        self.stats["supplement_seconds"] = round(self.stats["supplement_seconds"] + (time.perf_counter() - t0), 4)
+        return res
+
+
+def build_construction_pool(task, logic, scopes=(), theme_profile=None):
+    """Build a strictly card-ID-free ConstructionPool descriptor for D4 screening."""
+    from .effect_blocks import LABELS
+
+    theme_predicates = []
+    seen_preds = set()
+
+    def _add_pred(pred):
+        if not isinstance(pred, dict):
+            return
+        field = pred.get("field")
+        value = pred.get("value")
+        if not field or value is None:
+            return
+        key = (str(field), repr(value))
+        if key not in seen_preds:
+            seen_preds.add(key)
+            theme_predicates.append({"field": str(field), "value": value})
+
+    for scope in (scopes or ()):
+        if hasattr(scope, "field") and hasattr(scope, "value"):
+            _add_pred({"field": scope.field, "value": scope.value})
+        elif isinstance(scope, dict):
+            _add_pred(scope)
+
+    goal = getattr(task, "goal", None) or {}
+    if isinstance(goal, dict) and goal.get("kind") == "deck_constraints":
+        for constraint in (goal.get("constraints") or ()):
+            if isinstance(constraint, dict) and int(constraint.get("minimum") or 0) > 0:
+                _add_pred(constraint.get("predicate"))
+
+    desired_functions = []
+    seen_fns = set()
+
+    def _add_fn(fn):
+        if isinstance(fn, str):
+            val = fn.strip()
+            if val and val not in seen_fns:
+                seen_fns.add(val)
+                desired_functions.append(val)
+
+    nodes = []
+    for node in (getattr(logic, "nodes", ()) or ()):
+        raw = node.to_dict() if hasattr(node, "to_dict") else (dict(node) if isinstance(node, dict) else {})
+        clean_tags = []
+        for tag in (raw.get("tags") or ()):
+            if not isinstance(tag, dict):
+                continue
+            dim = tag.get("dimension")
+            val = tag.get("value")
+            if dim and val is not None:
+                clean_tags.append({"dimension": str(dim), "value": val})
+                if str(dim) in ("effect", "effect_type", "role"):
+                    _add_fn(str(val))
+        node_entry = {
+            "node_id": str(raw.get("node_id") or getattr(node, "node_id", "")),
+            "tags": clean_tags,
+        }
+        reqs = raw.get("requirements")
+        if isinstance(reqs, dict) and reqs:
+            node_entry["requirements"] = {k: v for k, v in reqs.items() if "card" not in str(k).lower()}
+        nodes.append(node_entry)
+
+    connectors = []
+    for conn in (getattr(logic, "connectors", ()) or ()):
+        if hasattr(conn, "connector_id"):
+            connectors.append({
+                "connector_id": str(conn.connector_id),
+                "source": str(conn.source),
+                "target": str(conn.target),
+                "kind": str(conn.kind),
+            })
+        elif isinstance(conn, dict):
+            connectors.append({
+                "connector_id": str(conn.get("connector_id") or ""),
+                "source": str(conn.get("source") or ""),
+                "target": str(conn.get("target") or ""),
+                "kind": str(conn.get("kind") or ""),
+            })
+
+    if isinstance(theme_profile, dict):
+        for pred in (theme_profile.get("predicates") or ()):
+            _add_pred(pred)
+        for tag in (theme_profile.get("goal_tags") or ()):
+            if isinstance(tag, dict) and tag.get("dimension") in ("effect", "effect_type", "role"):
+                _add_fn(tag.get("value"))
+        for goal_item in (theme_profile.get("goals") or ()):
+            if not isinstance(goal_item, dict):
+                continue
+            fn_spec = goal_item.get("function") or {}
+            kind = fn_spec.get("kind") if isinstance(fn_spec, dict) else None
+            if kind in LABELS:
+                _add_fn(LABELS[kind])
+
+    return {
+        "schema_version": "construction-pool-v1",
+        "environment": str(getattr(task, "environment", "") or ""),
+        "theme_predicates": theme_predicates,
+        "desired_functions": desired_functions,
+        "nodes": nodes,
+        "connectors": connectors,
+    }
 
 
 def _goal(task):
@@ -130,6 +767,26 @@ def assist_fact_view(report):
         result['starting_resources'] = report['derived_summary'].get('starting_resources')
     result['predictions'] = unique([r for r in report['applied_prediction'] if r['task'] in enabled])
     return result
+
+
+def recognized_mechanism_cards(record, task, deck):
+    """Use only calibrated, applied card predictions from this incumbent."""
+    from .build_contracts import digest
+
+    if (not record or record.get('mode') != 'assist' or record.get('task_sha256') != task.sha256
+            or record.get('deck_sha256') != digest(deck.to_dict())):
+        return frozenset()
+    facts = record.get('facts') or {}
+    if 'mechanism' not in facts.get('capabilities', {}):
+        return frozenset()
+    cards = set()
+    for row in facts.get('predictions', ()):
+        if row['task'] != 'mechanism' or row['value'] is not True or len(row['subject']) != 1:
+            continue
+        kind, _, code = row['subject'][0].partition(':')
+        if kind == 'card' and code.isascii() and code.isdigit():
+            cards.add(int(code))
+    return frozenset(cards)
 
 
 def recognition_quality_evidence(existing, provider, records, mode, *, validator=None):
@@ -259,13 +916,17 @@ def allocate_relation_group(group, index, states, counts, capacities, prefix, bl
     from .construction_relations import InputGroup, _blank, _combine, _needs, _shared_allocation
 
     needs = tuple(_needs(group))
-    if (any(n.need_id in index.incomplete_needs for n in needs) or
+    if (any(n.lp_divisor is not None or n.need_id in index.incomplete_needs for n in needs) or
             any(counts[("main", c)] or counts[("extra", c)] for c in index.unresolved_cards)):
         return None
     wanted = {n.need_id: n for n in needs}
-    fact_ids = sorted({fid for n in needs for fid in index.matches.get(n.need_id, ())})
+    matched_needs = defaultdict(list)
+    for need in needs:
+        for fid in index.matches.get(need.need_id, ()):
+            matched_needs[fid].append(need)
     supplies = []
-    for fid in fact_ids:
+    capacity_by_need = defaultdict(dict)
+    for fid in sorted(matched_needs):
         fact, state = index.facts[fid], states[fid]
         if state["status"] == "missing" or blocked and blocked in state["suppliers"]:
             continue
@@ -290,13 +951,16 @@ def allocate_relation_group(group, index, states, counts, capacities, prefix, bl
         amount = min(amount, capacity)
         if amount > 99:
             return None
-        aliases = tuple(n.need_id for n in needs if fid in index.matches.get(n.need_id, ()) and n.resource.accepts(fact.output))
+        aliases = tuple(n.need_id for n in matched_needs[fid] if n.resource.accepts(fact.output))
         if not aliases:
             continue
         if len(aliases) > 128:
             return None
         supplies.append(Resource("construction_supply", aliases[0], amount, selectors=aliases,
                                  resource_id=fid, pool_id=pool, capacity=capacity, source=fact.source))
+        for need_id in aliases:
+            pools = capacity_by_need[need_id]
+            pools[pool] = max(pools.get(pool, 0), amount)
 
     def convert(node):
         if not isinstance(node, InputGroup):
@@ -335,11 +999,7 @@ def allocate_relation_group(group, index, states, counts, capacities, prefix, bl
     combined["allocation_witnesses"] = result["branches"]
     combined["allocation_producer"] = "multifactor.conditions"
     for need in needs:
-        pools = {}
-        for supply in supplies:
-            if need.need_id in (supply.selector,) + supply.selectors:
-                pools[supply.pool_id] = max(pools.get(supply.pool_id, 0), supply.quantity)
-        upper = sum(pools.values())
+        upper = sum(capacity_by_need[need.need_id].values())
         combined["quantities"][need.need_id] = dict(required=need.quantity, capacity_upper=upper,
                                                   shortfall_lower=max(0, need.quantity - upper))
     if result["satisfied"] is False:

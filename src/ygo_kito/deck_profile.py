@@ -2,6 +2,7 @@
 
 from collections import Counter
 
+from .card_identity import rule_name_id
 from .validation import ContractError, array, fields, integer, text
 
 
@@ -46,7 +47,7 @@ def validate_main_deck(codes, rows, limits, *, allowed=None, strict_40=False):
             raise ContractError("card outside declared database/pool")
         if row["type"] & (0x40 | 0x2000 | 0x800000 | 0x4000000):
             raise ContractError("extra-deck card cannot be placed in main deck")
-        aliases[row["alias"] or code] += 1
+        aliases[rule_name_id(rows, code)] += 1
     if any(count > limits.get(code, 3) for code, count in aliases.items()):
         raise ContractError("deck aliases exceed combined copy limit")
 
@@ -68,8 +69,20 @@ def validate_deck_parts(deck, rows, limits, *, allowed=None):
             raise ContractError("card absent from declared OCG pool")
         if row["type"] & 0x4000:  # TYPE_TOKEN in the locked core common.h.
             raise ContractError("tokens cannot be listed in a deck")
-        counts[row["alias"] or code] += 1
+        counts[rule_name_id(rows, code)] += 1
     if any(count > limits.get(code, 3) for code, count in counts.items()):
         raise ContractError("combined main/extra/side alias limit exceeded")
     if any(not rows[code]["type"] & (0x40 | 0x2000 | 0x800000 | 0x4000000) for code in deck["extra"]):
         raise ContractError("non-extra-deck card in extra deck")
+
+
+def validate_sideboard_stock(original, proposal):
+    """Check the physical invariants shared by construction and BO3."""
+    from .build_contracts import DeckParts, ZONES
+
+    if not isinstance(original, DeckParts) or not isinstance(proposal, DeckParts):
+        raise ContractError("sideboarding requires complete typed own deck parts")
+    if any(len(getattr(original, zone)) != len(getattr(proposal, zone)) for zone in ZONES):
+        raise ContractError("sideboarding must preserve each original section count")
+    if Counter(original.main + original.extra + original.side) != Counter(proposal.main + proposal.extra + proposal.side):
+        raise ContractError("sideboarding must preserve the exact raw-card multiset")

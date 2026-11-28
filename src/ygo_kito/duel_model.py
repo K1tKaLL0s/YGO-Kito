@@ -10,8 +10,9 @@ import math
 
 import torch
 from torch import nn
+from torch.nn.utils import parametrize
 
-from .contracts import DecisionRequest
+from .contracts import DecisionRequest, Observation
 from .device import model_device, move_batch
 from .validation import ContractError, canonical_json, integer
 
@@ -64,7 +65,12 @@ class PlayerEncoder:
     def encode(self, request):
         if not isinstance(request, DecisionRequest) or request.context.seed is not None:
             raise ContractError("model requires a typed player request without an RNG seed")
-        obs, cfg = request.observation, self.config
+        return self._encode(request.observation, request)
+
+    def _encode(self, obs, request=None):
+        if not isinstance(obs, Observation):
+            raise ContractError("value-only inputs require a typed player observation")
+        cfg = self.config
         relative = lambda player: 2 if player is None else int(player != obs.observer)
         tokens, numbers, refs = [[0, 0, 2, 0, 0, 0, 0]], [[0.] * 4], {}
         for card in obs.cards:
@@ -83,7 +89,7 @@ class PlayerEncoder:
                 numbers[-1] = [0., 0., refs[card.attached_to] / cfg.max_tokens, 1.]
             elif card.material_count is not None:
                 numbers[-1][3] += card.material_count / 128
-        if request.sum_selection is not None:
+        if request is not None and request.sum_selection is not None:
             spec = request.sum_selection
             tokens.append([0, ZONES.index("sum"), 2, 0, 0, 0, 0])
             numbers.append([spec.target / 65536, float(spec.mode == "minimal_at_least"),
@@ -94,16 +100,16 @@ class PlayerEncoder:
                     tokens.append([self._card(cards[choice.ref].card_id), ZONES.index("sum"), 0, 0, 1, 0, 0])
                     numbers.append([choice.values[0] / 65536, choice.values[-1] / 65536,
                                     float(required), refs[choice.ref] / cfg.max_tokens])
-        for choice in request.search_choices:
+        for choice in (() if request is None else request.search_choices):
             refs[choice.ref] = len(tokens)
             tokens.append([self._card(choice.card_id), ZONES.index("search"), relative(choice.owner), relative(choice.owner), 1, 0, 0])
             numbers.append([float(choice.scope == "ordering"), 0., 0., 0.])
-        for choice in request.selection_choices:
+        for choice in (() if request is None else request.selection_choices):
             refs[choice.ref] = len(tokens)
             tokens.append([self._card(choice.card_id), ZONES.index(choice.zone), relative(choice.owner),
                            relative(choice.controller), 2 if choice.visibility == "hidden" else 1, 0, 0])
             numbers.append([0., 0., 0., 0.])
-        for reveal in request.private_reveals:
+        for reveal in (() if request is None else request.private_reveals):
             for card in reveal.cards:
                 tokens.append([self._card(card.card_id),ZONES.index("history"),2,relative(card.controller),1,0,EVENTS.index("reveal")])
                 # This is past knowledge, not a current-position/card inventory.
@@ -150,9 +156,10 @@ class PlayerEncoder:
         for block, block_numbers in history[len(history) - keep:]:
             tokens.extend(block)
             numbers.extend(block_numbers)
-        if len(tokens) > cfg.max_tokens or len(request.actions) > cfg.max_actions:
+        action_count = 0 if request is None else len(request.actions)
+        if len(tokens) > cfg.max_tokens or action_count > cfg.max_actions:
             raise ContractError("player input exceeds model token/action budget: "
-                f"tokens={offered_tokens} limit={cfg.max_tokens}, actions={len(request.actions)} limit={cfg.max_actions}, "
+                f"tokens={offered_tokens} limit={cfg.max_tokens}, actions={action_count} limit={cfg.max_actions}, "
                 f"offered_tokens={offered_tokens}, encoded_tokens={len(tokens)}, "
                 f"current_and_private_tokens={current_and_private_tokens}, public_history_tokens={offered_tokens-current_and_private_tokens}, "
                 f"public_history_tokens_kept={len(tokens)-current_and_private_tokens}, "
@@ -163,6 +170,10 @@ class PlayerEncoder:
                  obs.deck_counts[p] / 60, obs.deck_counts[other] / 60,
                  math.tanh(obs.turn / 50), float(obs.turn_player == p),
                  *[float(obs.phase == phase) for phase in PHASES]]
+        context = {"tokens": torch.tensor(tokens, dtype=torch.long), "numbers": torch.tensor(numbers, dtype=torch.float32),
+                   "state": torch.tensor(state, dtype=torch.float32)}
+        if request is None:
+            return context
         actions, action_numbers, pointers = [], [], []
         for action in request.actions:
             details = action.details
@@ -189,35 +200,50 @@ class PlayerEncoder:
                 pointer[refs[ref]] = details.quantities[i] if details and details.quantities else 1 / (i + 1) if action.kind == "order" else 1
             total = sum(pointer)
             pointers.append([value / total if total else 0. for value in pointer])
-        return {"tokens": torch.tensor(tokens, dtype=torch.long), "numbers": torch.tensor(numbers, dtype=torch.float32),
-                "state": torch.tensor(state, dtype=torch.float32), "actions": torch.tensor(actions, dtype=torch.long),
+        return {**context, "actions": torch.tensor(actions, dtype=torch.long),
                 "action_numbers": torch.tensor(action_numbers, dtype=torch.float32),
                 "pointers": torch.tensor(pointers, dtype=torch.float32)}
+
+    @staticmethod
+    def _context_batch(encoded):
+        count, length = len(encoded), max(e["tokens"].shape[0] for e in encoded)
+        batch = {"tokens": torch.zeros(count, length, 7, dtype=torch.long), "numbers": torch.zeros(count, length, 4),
+                 "state": torch.stack([e["state"] for e in encoded]),
+                 "context_mask": torch.zeros(count, length, dtype=torch.bool)}
+        for i, e in enumerate(encoded):
+            n = e["tokens"].shape[0]
+            batch["tokens"][i, :n], batch["numbers"][i, :n] = e["tokens"], e["numbers"]
+            batch["context_mask"][i, :n] = True
+        return batch
+
+    def observation_batch(self, observations):
+        if not observations:
+            raise ContractError("empty outcome observation batch")
+        return self._context_batch([self._encode(obs) for obs in observations])
 
     def batch(self, requests, *, pad_actions_to=None, device=None):
         if not requests:
             raise ContractError("empty policy batch")
         encoded = [self.encode(r) for r in requests]
-        count, length = len(encoded), max(e["tokens"].shape[0] for e in encoded)
+        b = self._context_batch(encoded)
+        count, length = b["context_mask"].shape
         action_count = max(e["actions"].shape[0] for e in encoded)
         if pad_actions_to is not None:
             integer(pad_actions_to, "action padding", action_count, self.config.max_actions)
             action_count = pad_actions_to
-        b = {"tokens": torch.zeros(count, length, 7, dtype=torch.long), "numbers": torch.zeros(count, length, 4),
-             "state": torch.stack([e["state"] for e in encoded]), "actions": torch.zeros(count, action_count, 7, dtype=torch.long),
-             "action_numbers": torch.zeros(count, action_count, 8), "pointers": torch.zeros(count, action_count, length),
-             "context_mask": torch.zeros(count, length, dtype=torch.bool), "action_mask": torch.zeros(count, action_count, dtype=torch.bool)}
+        b.update(actions=torch.zeros(count, action_count, 7, dtype=torch.long),
+                 action_numbers=torch.zeros(count, action_count, 8), pointers=torch.zeros(count, action_count, length),
+                 action_mask=torch.zeros(count, action_count, dtype=torch.bool))
         for i, e in enumerate(encoded):
             n, a = e["tokens"].shape[0], e["actions"].shape[0]
-            b["tokens"][i, :n], b["numbers"][i, :n] = e["tokens"], e["numbers"]
             b["actions"][i, :a], b["action_numbers"][i, :a] = e["actions"], e["action_numbers"]
             b["pointers"][i, :a, :n] = e["pointers"]
-            b["context_mask"][i, :n], b["action_mask"][i, :a] = True, True
+            b["action_mask"][i, :a] = True
         return move_batch(b, device) if device is not None else b
 
 
 class DuelActorCritic(nn.Module):
-    def __init__(self, config, vocabulary_size):
+    def __init__(self, config, vocabulary_size, *, terminal_outcomes=False):
         super().__init__()
         self.config = config
         w = config.width
@@ -232,18 +258,29 @@ class DuelActorCritic(nn.Module):
         self.action_numbers = nn.Linear(8, w)
         self.policy_head = nn.Sequential(nn.Linear(w * 2, w), nn.Tanh(), nn.Linear(w, 1))
         self.value_head = nn.Sequential(nn.Linear(w, w), nn.Tanh(), nn.Linear(w, 1))
+        self.terminal_outcome_head = nn.Linear(w, 3) if terminal_outcomes else None
 
-    def forward(self, batch):
-        batch = move_batch(batch, model_device(self))
-        if not batch["action_mask"].any(dim=1).all():
-            raise ContractError("CPU policy requires at least one legal action per row")
-        tokens, actions = batch["tokens"], batch["actions"]
+    def _encode_context(self, batch):
+        tokens = batch["tokens"]
         x = self.card_project(self.card(tokens[..., 0])) + self.token_numbers(batch["numbers"])
         for i, embedding in enumerate(self.token_embeddings):
             x = x + embedding(tokens[..., i + 1])
         x[:, 0] = x[:, 0] + self.state_project(batch["state"])
         x = x + self.positions(torch.arange(x.shape[1], device=x.device))[None]
-        x = self.encoder(self.input_norm(x), src_key_padding_mask=~batch["context_mask"])
+        return self.encoder(self.input_norm(x), src_key_padding_mask=~batch["context_mask"])
+
+    def outcome_logits(self, batch):
+        if self.terminal_outcome_head is None:
+            raise ContractError("the selected duel model has no terminal outcome head")
+        context = self._encode_context(move_batch(batch, model_device(self)))
+        return self.terminal_outcome_head(context[:, 0])
+
+    def forward(self, batch, *, terminal_outcomes=False):
+        batch = move_batch(batch, model_device(self))
+        if not batch["action_mask"].any(dim=1).all():
+            raise ContractError("CPU policy requires at least one legal action per row")
+        actions = batch["actions"]
+        x = self._encode_context(batch)
         state = x[:, 0]
         a = torch.bmm(batch["pointers"], x) + self.action_numbers(batch["action_numbers"])
         a = a + self.card_project(self.card(actions[..., 1]))
@@ -251,7 +288,40 @@ class DuelActorCritic(nn.Module):
             a = a + embedding(actions[..., column])
         logits = self.policy_head(torch.cat((state[:, None].expand(-1, a.shape[1], -1), a), dim=-1)).squeeze(-1)
         logits = logits.masked_fill(~batch["action_mask"], torch.finfo(logits.dtype).min)
-        return logits, self.value_head(state).squeeze(-1)
+        values = self.value_head(state).squeeze(-1)
+        if terminal_outcomes:
+            if self.terminal_outcome_head is None:
+                raise ContractError("the selected duel model has no terminal outcome head")
+            return logits, values, self.terminal_outcome_head(state)
+        return logits, values
+
+
+def has_terminal_outcomes(weights):
+    return any(name.startswith("terminal_outcome_head.") for name in weights)
+
+
+@torch.no_grad()
+def score_outcomes(model, encoder, observations):
+    """Use the existing outcome head on hypothetical observations with no action menu."""
+    return tuple(tuple(row) for row in model.outcome_logits(encoder.observation_batch(observations)).softmax(-1).tolist())
+
+
+def terminal_class(reward):
+    if type(reward) not in (int, float) or reward not in (-1., 0., 1.):
+        raise ContractError("a clean terminal loss, draw or win is required")
+    return int(reward)+1
+
+
+def effective_policy_state(model):
+    """Capture effective weights without changing an attached learner adapter."""
+    weights = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()
+               if ".parametrizations." not in "." + key}
+    for name, layer in model.named_modules():
+        if parametrize.is_parametrized(layer):
+            if not name or set(layer.parametrizations) != {"weight"}:
+                raise ContractError("unsupported duel inference parametrization")
+            weights[name + ".weight"] = layer.weight.detach().cpu().clone()
+    return weights
 
 
 def parameter_digest(model):

@@ -48,22 +48,28 @@ def validate_receipt(value,*,action_count,action_index,old_log_prob,max_actions)
     if start+leaf['chosen']!=action_index:raise ContractError('hierarchical path selects another action')
 
 
-def score_requests(model,encoder,requests):
+def score_requests(model,encoder,requests,*,terminal_outcomes=False):
     if not requests or any(not 0<len(r.actions)<=MAX_LEAVES for r in requests):
         raise ContractError('hierarchical policy requires 1..50000 complete legal actions')
     cap=encoder.config.max_actions
+    options = {"terminal_outcomes": True} if terminal_outcomes else {}
     if all(len(r.actions)<=cap for r in requests):
-        return model(encoder.batch(requests))
-    rows,values=[],[]
+        return model(encoder.batch(requests), **options)
+    rows,values,outcomes=[],[],[]
     for req in requests:
         pieces=[];value=None
         for start in range(0,len(req.actions),cap):
             page=replace(req,actions=req.actions[start:start+cap])
-            logits,v=model(encoder.batch([page]))
-            pieces.append(logits[0]);value=v[0] if value is None else value
+            output=model(encoder.batch([page]), **options)
+            pieces.append(output[0][0])
+            if value is None:
+                value = output[1][0]
+                if terminal_outcomes:
+                    outcomes.append(output[2][0])
         rows.append(torch.cat(pieces));values.append(value)
     size=max(len(r) for r in rows)
-    return torch.stack([pad(r,(0,size-len(r)),value=torch.finfo(r.dtype).min) for r in rows]),torch.stack(values)
+    result = (torch.stack([pad(r,(0,size-len(r)),value=torch.finfo(r.dtype).min) for r in rows]), torch.stack(values))
+    return (*result, torch.stack(outcomes)) if terminal_outcomes else result
 
 
 def sample_index(logits,*,generator,max_actions):

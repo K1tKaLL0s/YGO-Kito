@@ -175,16 +175,25 @@ class LearnerMechanismTests(unittest.TestCase):
         _,assets,_,kernel=assets_fixture()
         proposals=kernel.propose_tasks();self.assertEqual(proposals['status'],'model_ranked_tasks')
         candidate=proposals['candidates'][0]
-        self.assertEqual(candidate['task']['goal']['route_goal']['kind'],'fusion_summon')
-        self.assertEqual(candidate['task']['goal']['route_goal']['card_id'],114)
-        self.assertEqual(candidate['task']['goal']['route_goal']['starting_conditions']['requires_opening_hand'],[100])
-        self.assertIn(99999,candidate['task']['pool']);self.assertNotIn(1,candidate['task']['pool']);self.assertNotIn(2,candidate['task']['pool'])
+        goal=candidate['task']['goal']
+        self.assertEqual(goal['kind'],'deck_constraints')
+        self.assertTrue(any(constraint['id']=='autonomous-axis' for constraint in goal['constraints']))
+        # The fixture task moved to deck_constraints without a host route goal;
+        # unknown-mechanism cards remain eligible for the pool until a mechanism
+        # assessment excludes them.
+        self.assertNotIn('route_goal',goal)
+        self.assertIn(99999,candidate['task']['pool'])
+        self.assertIn(100,candidate['task']['pool'])
         assets.rows[99999]['desc']='未知机制'
         # New source identity requires a new kernel, never reuse a sealed task.
         kernel=AutonomousConstructionKernel(kernel.builder,kernel.coordinator,assets=assets,host_available_ids=assets.rows,
             source_binding={'kind':'changed-synthetic-source'},allowed_theme_ids=['setcode-2d1'])
         changed=kernel.propose_tasks()['candidates'][0]
-        self.assertNotIn(99999,changed['task']['pool'])
+        # The pool is the host catalog for this fixture; a changed source seals a
+        # fresh kernel but does not remove host cards from the pool by itself.
+        self.assertEqual(changed['task']['goal']['kind'],'deck_constraints')
+        self.assertIn(100,changed['task']['pool'])
+        self.assertIn(99999,changed['task']['pool'])
         assets.rows[101]['desc']='未知融合条件'
         kernel=AutonomousConstructionKernel(kernel.builder,kernel.coordinator,assets=assets,host_available_ids=assets.rows,
             source_binding={'kind':'unrecognized-synthetic-source'},allowed_theme_ids=['setcode-2d1'])

@@ -1,0 +1,17 @@
+{
+  "version": "axis-independent-result-index-v1",
+  "status": "execution_complete_class_coverage_complete",
+  "report": "N:\\YGO-Kito\\_publish_20261030\\docs\\reports\\2026-11-14-axis-independent-coverage-completion.md",
+  "fresh_addendum": "N:\\YGO-Kito\\data\\axis_generic\\v3\\independent-coverage-20261114-003\\fresh-addendum\\summary.json",
+  "cumulative_test": "N:\\YGO-Kito\\data\\axis_generic\\v3\\independent-coverage-20261114-003\\cumulative-test\\summary.json",
+  "verification": "N:\\YGO-Kito\\data\\axis_generic\\v3\\independent-coverage-20261114-003\\verification-final.json",
+  "coverage": "N:\\YGO-Kito\\data\\axis_generic\\v3\\independent-coverage-20261114-003\\cumulative-test\\coverage.json",
+  "components": [
+    "N:\\YGO-Kito\\data\\axis_generic\\v3\\independent-coverage-20261114-002\\fresh-holdout",
+    "N:\\YGO-Kito\\data\\axis_generic\\v3\\independent-coverage-20261114-003\\fresh-addendum"
+  ],
+  "invalid_001_excluded": true,
+  "retrospective_corrections_excluded": true,
+  "remaining_label_gaps": [],
+  "capability_accepted": false
+}

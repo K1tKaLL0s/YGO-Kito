@@ -23,7 +23,8 @@ from .contracts import ActionSelection, Versions, validate_selection
 from .cpu_training import CpuTrainer
 from .deck_profile import validate_deck_parts, validate_profile
 from .device import model_device
-from .duel_model import DuelActorCritic, DuelModelConfig, FEATURE_VERSION, PlayerEncoder, parameter_digest
+from .duel_model import (DuelActorCritic, DuelModelConfig, FEATURE_VERSION, PlayerEncoder,
+                         effective_policy_state, has_terminal_outcomes, parameter_digest)
 from .implementation_identity import assert_source_tree, source_tree_snapshot
 from .lora import AdapterSession
 from .native_assets import verify_resources
@@ -74,7 +75,8 @@ def _path(workspace, value):
 
 def _network(config, cards, weights):
     # Initializing a validation/inference object must not consume learner RNG.
-    with torch.random.fork_rng(devices=[]): model = DuelActorCritic(config, len(cards)).to("cpu")
+    with torch.random.fork_rng(devices=[]):
+        model = DuelActorCritic(config, len(cards), terminal_outcomes=has_terminal_outcomes(weights)).to("cpu")
     template = model.state_dict()
     if not isinstance(weights, dict) or set(weights) != set(template):
         raise ContractError("snapshot model parameter names differ")
@@ -165,7 +167,6 @@ class FrozenDuelSnapshot:
         if adapter_session is None:
             if layers: raise ContractError("actual attached LoRA must be supplied explicitly")
             base = source_hash
-            weights = {k: v.detach().cpu().clone() for k, v in trainer.model.state_dict().items()}
         else:
             s = adapter_session
             if (not isinstance(s, AdapterSession) or s.model is not trainer.model or s.config.role != "duel" or
@@ -173,13 +174,9 @@ class FrozenDuelSnapshot:
                     layers != set(s.config.targets) or any(set(m.parametrizations) != {"weight"}
                         for m in s.layers.values())): raise ContractError("same actual enabled duel LoRA required")
             base = s.verify_base()
-            weights = {k: v.detach().cpu().clone() for k, v in trainer.model.state_dict().items()
-                if ".parametrizations." not in k}
-            # Read the actual effective Linear.weight, without suspending or
-            # modifying the learner's parametrization, modes, gradients or RNG.
-            for name, layer in s.layers.items(): weights[name + ".weight"] = layer.weight.detach().cpu().clone()
             adapter = {"version": s.version_id(), "base_sha256": base, "config_sha256": digest(s.config.to_dict()),
                 "updates": s.updates}
+        weights = effective_policy_state(trainer.model)
         model = _network(trainer.config.model, encoder.card_ids, weights)
         provenance = {"source_label": source_label, "source_binding_sha256": digest(source_binding),
             "resources": resources, "period_context": deepcopy(getattr(assets, "period_context", None)),

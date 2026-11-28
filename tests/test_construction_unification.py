@@ -30,7 +30,7 @@ class ConstructionUnificationTests(unittest.TestCase):
         functions=rows[1]['layer_evaluation']['axis']['overview']['functions']
         self.assertFalse(functions['node:goal:main']['supported_copies'])
         self.assertFalse(result['layer_selection']['preferred_pairs'])
-        self.assertEqual(candidate_pairs(value[0],result['portfolio']),[])
+        self.assertEqual(candidate_pairs(value[0],result['learning_candidates']),[])
 
     def test_recall_finds_external_support_before_task_identity_is_sealed(self):
         value,_,_=fixture();task,assets=value[:2]
@@ -46,7 +46,10 @@ class ConstructionUnificationTests(unittest.TestCase):
 
     def test_quality_labels_bind_actual_inventory_and_reject_changed_evidence(self):
         task,_,_,result=functional_fill()
-        pair=candidate_pairs(task,result['portfolio'])[0];validate_pair(task,pair)
+        pairs = candidate_pairs(task, result['learning_candidates'])
+        self.assertTrue(pairs)
+        pair = pairs[0]
+        validate_pair(task, pair)
         self.assertNotEqual(pair['better'],pair['worse'])
         bad=deepcopy(pair);bad['better']=bad['worse']
         with self.assertRaises(ContractError):validate_pair(task,bad)
@@ -103,10 +106,11 @@ class ConstructionUnificationTests(unittest.TestCase):
         self.assertEqual(pairs[0]['evidence']['construction_phase'],9)
         self.assertEqual(pairs[0]['evidence']['optimization_iteration'],8)
 
-    def test_valid_comparison_survives_top_three_retention(self):
+    def test_cycle_uses_comparisons_beyond_the_retained_winner(self):
         task,_,decks,stage=functional_fill()
         self.assertEqual(len(stage['learning_candidates']),len(decks))
-        stage['portfolio']=[]
+        winner, = stage['portfolio']
+        self.assertEqual(winner['deck'], stage['best_deck'])
         pairs=cycle_pairs(task,dict(phases=[dict(stage_3=stage)]))
         self.assertEqual(len(pairs),6);validate_pair(task,pairs[0])
 
@@ -121,6 +125,30 @@ class ConstructionUnificationTests(unittest.TestCase):
         self.assertEqual(query['setcode'],0x88)
         self.assertFalse(matches(dict(name='女武神',type=1,setcode=0x122),query))
         with self.assertRaises(ContractError):archetype_names('wrong','wrong')
+
+    def test_card_registry_binding_distinguishes_core_only_from_locked_catalog(self):
+        from ygo_kito.construction_inventory import InventoryDependencies
+        value, _, _ = fixture()
+        assets = value[1]
+        assets.receipt = {"source_commits": {"core": "fixture-core"},
+                          "resources": {"cards": digest(assets.rows)}, "engineering_fixture": True}
+        catalog = MechanismCatalog(assets)
+        dependencies = InventoryDependencies(catalog)
+        self.assertIsNone(dependencies.registry_source)
+        self.assertEqual(dependencies.set_names, {})
+        blocks = catalog.effect_blocks(1)
+        self.assertEqual(blocks["cards_sha256"], assets.receipt["resources"]["cards"])
+        self.assertFalse(any(t["dimension"] == "field" for t in blocks["identity_tags"]))
+
+        synthetic = assets.receipt
+        for lock_fields in ({"source_lock_sha256": "invalid-lock"},
+                            {"source_commits": {"database": "217ae165c1886af2fc36b823fc08f9fc3ec13185"}}):
+            with self.subTest(lock_fields=lock_fields):
+                assets.receipt = {**synthetic, **lock_fields}
+                with self.assertRaisesRegex(ContractError, "locked archetype registry"):
+                    InventoryDependencies(MechanismCatalog(assets))
+                with self.assertRaisesRegex(ContractError, "locked archetype registry"):
+                    MechanismCatalog(assets).effect_blocks(1)
 
 
 if __name__=='__main__':unittest.main()

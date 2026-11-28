@@ -85,16 +85,31 @@ def static_cycle(test, f, session, **options):
     adapter = ConstructionLayerAdapter(binder, context_provider=lambda t, g: LayerContext(t, g, (), relations=relations))
     options.setdefault('seconds', 30)
     options.setdefault('run_mode', 'slice')
+    cb = options.pop('basic_cb_provider', lambda *_a, **_k: test.fail('CB forbidden'))
     with patch('ygo_kito.construction_fill.build_axis_skeleton', side_effect=skeleton), \
          patch('ygo_kito.build_pipeline._goal_candidates', return_value=decks), \
          patch('ygo_kito.build_pipeline.edit_candidates', return_value=rows_for(task, decks)), \
          patch('ygo_kito.construction_candidates.portfolio', return_value=rows_for(task, decks)):
         return construction_cycle(session, assets, {r:provider for r in ('build_goal', 'build_optimizer')},
             binding_provider=binder, text_reviewer=binder.reviewer, layer_adapter=adapter, verifier=None,
-            basic_cb_provider=lambda *_a, **_k: test.fail('CB forbidden'), **options)
+            basic_cb_provider=cb, **options)
 
 
 class AutomaticThemeTests(unittest.TestCase):
+    def test_default_period_policy_uses_task_membership_without_printed_effects(self):
+        task, assets, _, binder, _, _ = theme_fixture()
+        assets.rule_authority = "locked_period_core"
+        catalog = binder.semantic_catalog
+        with (patch.object(catalog, "card", side_effect=AssertionError("printed profile")),
+              patch.object(catalog, "effect_records", side_effect=AssertionError("printed effects"))):
+            policy, _ = host_construction_quality(task, catalog=catalog)
+        profile = policy["quality"]["theme_profile"]
+        self.assertEqual(profile["rule_basis"], "locked_period_core")
+        self.assertEqual(profile["predicates"], [{"field": "setcode", "value": 0x515}])
+        self.assertEqual(profile["goals"], [])
+        self.assertEqual(profile["status"], "evaluated")
+        self.assertEqual([row["increment"] for row in policy["quality"]["theme_rules"]], [1., .5])
+
     def test_default_inference_uses_percentages_for_two_non_grave_mechanisms(self):
         for kind in ('summon', 'banished'):
             with self.subTest(kind=kind):
@@ -183,7 +198,7 @@ class AutomaticThemeTests(unittest.TestCase):
         validate_pair(task, pairs[0])
         self.assertEqual(pairs[0]['better'], decks[0].to_dict())
 
-    def test_full_payment_and_joint_contention_withdraw_secondary_bonus_at_the_right_stage(self):
+    def test_automatic_cooperation_checks_each_payment_separately(self):
         from ygo_kito.construction_relations import ResourcePool
         f = theme_fixture('banished')
         for code in (1, 3):
@@ -200,14 +215,113 @@ class AutomaticThemeTests(unittest.TestCase):
         _, facts, contended = evaluate(f, policy=p, relations=shared)
         self.assertTrue(all(u.self_condition is True for u in facts['uses'] if u.contributes))
         self.assertIs(dict(card_use(facts, 1).theme_conditions)[SECONDARY], True)
-        self.assertIs(dict(card_use(facts, 1).theme_joint_conditions)[SECONDARY], False)
-        self.assertAlmostEqual(full['score']['value'] - contended['score']['value'], .5)
-        self.assertAlmostEqual(contended['losses'][0]['upper'], 0)
-        self.assertAlmostEqual(contended['losses'][1]['upper'], .5)
+        self.assertIs(dict(card_use(facts, 1).theme_joint_conditions)[SECONDARY], True)
+        self.assertAlmostEqual(full['score']['value'], contended['score']['value'])
         short = replace(relations, pools=(replace(relations.pools[0], capacity=1999),))
         _, facts, impossible = evaluate(f, policy=p, relations=short)
         self.assertTrue(all(u.self_condition is False for u in facts['uses'] if u.contributes))
         self.assertEqual(impossible['score']['value'], 0)
+
+    def test_merrli_and_kitkallos_use_printed_cooperation_and_distinct_materials(self):
+        task, assets, _, binder, decks, _ = theme_fixture('grave')
+        merrli, kitkallos, decoy = 1, 101, 102
+        for row in assets.rows.values():
+            row.update(race=1, setcode=0, desc='Normal text')
+        assets.rows[merrli].update(name='珠泪哀歌族·梅洛人鱼', type=33, race=64, setcode=0x515,
+            desc='这个卡名的①②的效果1回合各能使用1次。\n'
+                '①：这张卡召唤·特殊召唤成功的场合才能发动。从自己卡组上面把3张卡送去墓地。\n'
+                '②：这张卡被效果送去墓地的场合才能发动。'
+                '融合怪兽卡决定的包含墓地的这张卡的融合素材怪兽从自己的手卡·场上·墓地用喜欢的顺序回到持有者卡组下面，'
+                '把那1只融合怪兽从额外卡组融合召唤。')
+        assets.rows[2]['race'] = 64
+        assets.rows[kitkallos] = dict(assets.rows[2], id=kitkallos, name='珠泪哀歌族·水仙女人鱼',
+            type=97, setcode=0x515, desc='「珠泪哀歌族」怪兽＋水族怪兽\n'
+                '这个卡名的①②③的效果1回合各能使用1次。\n'
+                '①：这张卡特殊召唤成功的场合才能发动。从卡组选1张「珠泪哀歌族」卡加入手卡或送去墓地。\n'
+                '②：以自己场上1只怪兽为对象才能发动。从自己的手卡·墓地选1只「珠泪哀歌族」怪兽特殊召唤，'
+                '作为对象的怪兽送去墓地。\n'
+                '③：这张卡被效果送去墓地的场合才能发动。从自己卡组上面把5张卡送去墓地。')
+        assets.rows[decoy] = dict(assets.rows[3], id=decoy, name='另一只融合怪兽', type=97, setcode=0x515,
+            desc='战士族怪兽＋战士族怪兽\n' + LIMIT + '这张卡特殊召唤成功的场合才能发动。抽1张。')
+        raw = task.to_dict()
+        raw['pool'] = sorted(set(raw['pool']) | {kitkallos, decoy})
+        raw['sizes']['extra'] = 2
+        task = BuildTask.from_dict(raw)
+        policy = host_construction_quality(task, catalog=binder.semantic_catalog)[0]
+        deck = replace(decks[1], extra=(kitkallos, decoy))
+        from ygo_kito.construction_inventory import InventoryDependencies
+        inventory = InventoryDependencies(binder.semantic_catalog)
+        record = next(r for r in binder.semantic_catalog.effect_records(kitkallos) if r['effect_index'] == 2)
+        summon, send = record['operations']
+        self.assertEqual((record['trigger']['zone'], record['targets'][0]['zones']), ('field', ['field']))
+        self.assertEqual(record['costs'], [])
+        self.assertEqual((summon['from_zones'], send['reason'], send['target_ref']), (['hand', 'grave'], 'effect', 0))
+        self.assertEqual(summon['simultaneous_group'], send['simultaneous_group'])
+        self.assertEqual(send['depends_on'], [summon['block_id']])
+        for selected in (summon, send):
+            self.assertEqual(inventory.processing_check(DeckParts((2,), (kitkallos,)), record, selected)['status'], 'missing')
+        self.assertEqual(inventory.simultaneous_processing(deck, record, send, card_id=kitkallos)['status'],
+                         'inventory_present')
+        single = DeckParts((merrli,))
+        self.assertIs(inventory.summon_choice_check(single, record, summon, (merrli,), physical_inventory=single), False)
+        self.assertIs(inventory.summon_choice_check(deck, record, summon, (merrli,), physical_inventory=deck), True)
+
+        def pairs_for(candidate, *, summoned_ids=None):
+            work = {}
+            facts = normalize_function_uses(task, candidate, binder.semantic_catalog, policy=policy, work_state=work)
+            if summoned_ids is not None:
+                from ygo_kito.construction_layer_flow import _restriction_match
+                fusion_use = next(u for u in facts['use_details'].values()
+                    if u['card_id'] == merrli and (u['operation'] or {}).get('kind') == 'fusion_summon')
+                self.assertEqual(fusion_use['summoned_card_ids'], summoned_ids)
+                properties = {str(code): row for code, row in assets.rows.items()}
+                rule = dict(kind='cannot_special_summon', allowed_summons=dict(field='race_any', value=64))
+                self.assertIs(_restriction_match(rule, fusion_use, properties), False)
+                self.assertIs(_restriction_match(dict(rule, allowed_summons=dict(field='race_any', value=1)),
+                                                fusion_use, properties), True)
+            relation = work['projections']['resident']['relation']
+            self.assertFalse(any(key.startswith('theme:') for key in relation['uses']))
+            self.assertFalse(any(':receiver:' in key for key in relation['fact_records']))
+            def indexed(position):
+                code, ri, oi = position
+                section = 'extra' if code in candidate.extra else 'main'
+                record = facts['coverage_details'][f'{section}:{code}']['effects'][ri]['record']
+                return code, record['effect_index'], record['operations'][oi]['kind']
+            return {(indexed(p['source']), indexed(p['receiver'])[:2]) for p in relation['theme_pairs']
+                if p['connection']['kind'] == 'trigger' and not p['connection']['gaps']}
+
+        pairs = pairs_for(deck, summoned_ids=[kitkallos])
+        fusion = (merrli, 2, 'fusion_summon')
+        self.assertIn((fusion, (kitkallos, 1)), pairs)
+        self.assertNotIn((fusion, (decoy, 1)), pairs)
+        self.assertIn(((kitkallos, 2, 'special_summon'), (merrli, 1)), pairs)
+        send_merrli = ((kitkallos, 2, 'send_grave'), (merrli, 2))
+        self.assertNotIn(send_merrli, pairs)
+        with_second_merrli = replace(deck, main=(*deck.main[:-1], merrli))
+        self.assertEqual(with_second_merrli.main.count(merrli), 2)
+        self.assertIn(send_merrli, pairs_for(with_second_merrli))
+        self.assertIn(((kitkallos, 3, 'mill'), (merrli, 2)), pairs)
+        without_second_material = replace(deck, main=tuple(3 if code == 2 else code for code in deck.main))
+        self.assertNotIn((fusion, (kitkallos, 1)), pairs_for(without_second_material))
+
+        from ygo_kito.multifactor.contracts import AnalysisContext, DeckSpec, Factors, RoleInput
+        from ygo_kito.multifactor.semantics import build_analysis_graph
+        source_ref, merrli_ref = f'card:{kitkallos}', f'card:{merrli}'
+        scope = source_ref + ':effect:1:op:0:target_choice'
+        self_target = digest(((merrli_ref,), (source_ref,)))
+        separate_merrli = digest(((merrli_ref,), (merrli_ref,)))
+        for count, expected in ((1, {self_target}), (2, {self_target, separate_merrli})):
+            with self.subTest(recognition_merrli_count=count):
+                example = RoleInput('printed configuration', Factors('context'), (),
+                    analysis_mode='deck_analysis', analysis_context=AnalysisContext(),
+                    deck=DeckSpec(((merrli, count),), ((kitkallos, 1),), ()))
+                graph = build_analysis_graph(example, card_rows=assets.rows)
+                witnesses = {key: axis.members for axis in graph.candidates.candidates
+                             for identifier, key in axis.mode_choices if identifier == scope}
+                self.assertEqual(set(witnesses), expected)
+                self.assertEqual(dict(witnesses[self_target]), {source_ref: 1, merrli_ref: 1})
+                if count == 2:
+                    self.assertEqual(dict(witnesses[separate_merrli]), {source_ref: 1, merrli_ref: 2})
 
     def test_reason_owner_selector_and_incomplete_text_do_not_create_false_cooperation(self):
         for change in ('reason', 'owner', 'selector', 'suffix'):
@@ -230,6 +344,18 @@ class AutomaticThemeTests(unittest.TestCase):
                 else:
                     self.assertEqual(p['quality']['theme_profile']['status'], 'unknown')
                     self.assertNotIn(SECONDARY, card_use(facts, 1).theme_eligible)
+
+    def test_unresolved_movement_selector_does_not_invent_theme_recipients(self):
+        from ygo_kito.construction_inventory import InventoryDependencies
+        from ygo_kito.construction_theme import direct_connection
+        _, assets, _, binder, decks, _ = theme_fixture('banished')
+        assets.rows[1]['desc'] = LIMIT + PHASE + '从自己墓地把满足特殊条件的卡除外。'
+        dependencies = InventoryDependencies(binder.semantic_catalog)
+        source, receiver = (dependencies.specs(code)[0][0] for code in (1, 3))
+        self.assertTrue(any(row['category'] == 'operations' for row in source['unknown']))
+        entries = [(code, 0, 0, spec['record'], spec['record']['operations'][0])
+                   for code, spec in ((1, source), (3, receiver))]
+        self.assertIsNone(direct_connection(*entries, dependencies, decks[0], {}))
 
     def test_primary_precedence_and_duplicate_counterparts_never_stack_bonuses(self):
         f = theme_fixture('banished')
@@ -400,7 +526,7 @@ class AutomaticThemeTests(unittest.TestCase):
         static_cycle(self, f, session, quality_criteria=new, quality_reference=descriptor, max_iterations=0)
         revised = session.construction_progress
         self.assertEqual(revised['candidate']['deck'], before['candidate']['deck'])
-        for key in ('iteration', 'candidate_cursor', 'skeleton', 'handoffs'):
+        for key in ('iteration', 'candidate_cursor', 'logic_sha256', 'handoffs'):
             self.assertEqual(revised[key], before[key])
         self.assertEqual(revised['candidate']['evaluation_status'], 'stale')
         self.assertIsNone(revised['reference_evaluation'])
@@ -444,10 +570,12 @@ class AutomaticThemeTests(unittest.TestCase):
                     extra=(101,) if size == 1 else (101, 104), side=(102, 103))
                 f[1].validate(f[0], deck)
                 _, facts, q = evaluate(f, deck)
-                source = next(u for u in facts['uses'] if u.scope_id == 'going_first'
-                    and facts['use_details'][u.use_id]['card_id'] == 102)
-                joint = support_state(dict(source.theme_joint_conditions)[SECONDARY], facts['variables'])
+                sources = [u for u in facts['uses'] if u.scope_id == 'going_first'
+                    and facts['use_details'][u.use_id]['card_id'] == 102]
+                joint = any(support_state(dict(u.theme_joint_conditions).get(SECONDARY, False),
+                    facts['variables']) is True for u in sources)
                 self.assertIs(joint, size == 2)
+                self.assertEqual(len(facts['side_contexts']['going_first']['swaps']), size)
                 if size == 1:
                     # The two-card cooperation cannot fit. The receiver's
                     # printed standalone capability needs no current board.

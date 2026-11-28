@@ -48,7 +48,7 @@
 
 ## 三阶段
 
-1. **构筑逻辑**：先表达无具体卡 ID 的轻量图。节点是效果及信息标签；连接件独立，用 `ns`、`ss`、`送墓时发动` 等宽泛描述。分支、合流、替代路径可以直接表示，合流不自动解释为精密 AND 条件。图不执行卡效，也不解析条件语言。
+1. **构筑逻辑**：先表达无具体卡 ID 的轻量图。节点保存效果、卡片所属字段与卡文指定的对象或素材字段，并保留相关区域和触发条件。连接件独立，用 `ns`、`ss`、`送墓时发动` 等宽泛描述。分支、合流、替代路径可以直接表示，合流不自动解释为精密 AND 条件。图不执行卡效，也不解析条件语言。
 2. **主题主轴筛选**：仅狭义主题执行。根据有来源的字段 `setcode` 或种族 `race_any` 找主轴候选；混轴各自保留明确最低张数。保留通用/辅助卡候选池，不把整副卡组硬过滤成纯轴。广义主题从第一阶段直接到第三阶段。歧义或低置信只保留第一阶段，等待澄清。
 3. **卡文填卡与核验**：复用现有候选生成、数量约束、目标/优化评分、卡表合法性、支持范围内的目标核验接口。按当前完整卡文审核具体节点绑定。粗逻辑、词命中、文本摘要和合法牌表都不能替代合法 CB。
 
@@ -58,9 +58,9 @@
 
 `construction_logic.py` 提供 `LogicTag / LogicMetadata / LogicNode / LogicConnector / ConstructionLogic`。标签身份只有 `dimension + value`；来源、层次、说明在独立元数据中。单标签不含 `·`，只有联合展示用 `·`。旧 `BuildTask` v1–4 及其注释编码保持原接口。
 
-`ConstructionSession` 绑定原始自然语言目标和完整 `BuildTask` 摘要。`submit_logic` 与 `revise_logic` 记录父版本、修订号、角色、原因和反馈；可以替换整个图。需求、填卡、决斗和各模型反馈用 `record_feedback` 输入。变更用户目标须显式建立新的请求/会话，不能借优化修改旧任务。`to_dict()` 可保存完整目标、图、阶段记录和反馈。
+统筹侧先接收原文并解析支持的任务表述，目标模型使用结构化任务。`ConstructionSession` 绑定原文和完整 `BuildTask` 摘要。`submit_logic` 与 `revise_logic` 记录父版本、修订号、角色、原因和反馈；可以替换整个图。需求、填卡、决斗和各模型反馈用 `record_feedback` 输入。变更用户目标须显式建立新的请求/会话，不能借优化修改旧任务。`to_dict()` 可保存完整目标、图、阶段记录和反馈。
 
-`logic_cycle` 是独立的图提议工具。实际 `construction_cycle` 首次调用目标模型生成来源绑定的轴骨架，再由优化模型补全和持续修订；恢复时只继续优化。`ConstructionSession` 保存 `construction_progress` 与 `optimization_feedback`，记录原任务、候选版本、真实角色输入输出、游标和反馈消费。时间、轮数或候选预算耗尽均为 `construction_suspended`，不生成通关或 CB 成功标记。
+`logic_cycle` 是独立的图提议工具。实际 `construction_cycle` 首次调用目标模型为结构化任务选择无具体卡的效果积木草案，再由优化模型按配套需求和卡文选卡、补全和持续修订。恢复时继续优化。`ConstructionSession` 保存 `construction_progress` 与 `optimization_feedback`，记录原任务、候选版本、真实角色输入输出、游标和反馈消费。时间、轮数或候选预算耗尽均为 `construction_suspended`，不生成通关或 CB 成功标记。
 
 现在提供具体实现：`LogicCodec` 无卡 ID 编码/解码图，`rule_graph_candidates` 按明确请求的基本标签枚举有界粗图，`LogicModelAdapter` 用现有目标/优化 **同一组 BuildRanker 对象和优化器**评分选择。图特征进入已有 numeric/kind/position 投影，卡 ID 槽保持 0，没有把标签索引冒充旧卡嵌入，也没有另造大网络。`train_preference` 真实执行图偏好损失、反向传播和优化；独立图 checkpoint 绑定特征版本、词典、原任务和旧卡词表，可保存模型/Adam状态并连续恢复。原四模型 checkpoint 不被静默迁移。
 

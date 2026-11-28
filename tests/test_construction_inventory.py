@@ -1,11 +1,14 @@
 """Static source/inventory regressions. No CB, engines, training or card recipes."""
 from dataclasses import replace
 import unittest
+from unittest.mock import patch
 
 from ygo_kito.build_contracts import BuildTask, DeckParts
+from ygo_kito.build_pipeline import DeckEdits
 from ygo_kito.construction_binding import CatalogBindingAdapter
 from ygo_kito.construction_candidates import portfolio
-from ygo_kito.construction_inventory import InventoryDependencies, repair_candidates, selector
+from ygo_kito.construction_inventory import (InventoryDependencies, matches, query_supported,
+                                             repair_ideas, requirement, selector)
 from ygo_kito.construction_logic import LogicTag
 from ygo_kito.effect_mechanisms import MechanismCatalog
 from tests.test_construction_layer_flow import flow_fixture
@@ -31,6 +34,62 @@ def fixture():
 
 
 class InventoryDependencyTests(unittest.TestCase):
+    def test_xyz_overlay_is_an_alternative_and_keeps_its_battle_condition(self):
+        value, dependencies, _ = fixture()
+        assets, deck = value[1], value[4][0]
+        assets.rows[101].update(type=0x800021, level=12, desc=
+            '12星怪兽×2\n这张卡在超量怪兽进行过战斗的回合有1次也能在自己场上的超量怪兽上面重叠来超量召唤。'
+            '\n①：自己主要阶段才能发动。抽1张。')
+        assets.rows[102] = dict(assets.rows[101], id=102, name='匿名超量怪兽', desc='4星怪兽×2', level=4)
+        assets.rows[2]['level'] = 12
+        procedures = [r for r in dependencies.catalog.effect_records(101) if 'summon_procedure' in r]
+        record, = procedures
+        self.assertEqual(record['unknown'], [])
+        procedure = record['summon_procedure']
+        self.assertEqual(procedure['condition'], {'kind': 'xyz_monster_battled_this_turn'})
+        self.assertTrue(procedure['transfers_xyz_materials'])
+        self.assertFalse(procedure['starts_chain'])
+        self.assertEqual(procedure['per_turn_maximum'], 1)
+        self.assertEqual(dependencies.summon_material_check(deck, 101)['status'], 'missing')
+        overlay = dependencies.summon_material_check(replace(deck, extra=(101,102)), 101)
+        self.assertEqual(overlay['status'], 'inventory_present')
+        self.assertEqual(overlay['requirements'][0]['matching_card_ids'], [102])
+        same_name = dependencies.summon_material_check(replace(deck, extra=(101,101)), 101)
+        self.assertEqual(same_name['status'], 'unknown')
+        normal = dependencies.summon_material_check(replace(deck, main=(*deck.main,2,2)), 101)
+        self.assertEqual(normal['status'], 'inventory_present')
+        self.assertNotIn('summon_procedure', normal)
+
+    def test_inclusion_link_materials_and_same_turn_restrictions(self):
+        value, dependencies, _ = fixture()
+        assets, deck = value[1], value[4][0]
+        assets.rows[101].update(type=0x4000021, level=2, desc=
+            '包含2星·2阶·连接2的怪兽在内的怪兽2只\n这张卡在连接召唤的回合不能作为连接素材。'
+            '这个卡名的①的效果1回合只能使用1次。\n①：自己主要阶段才能发动。抽1张。')
+        assets.rows[102] = dict(assets.rows[101], id=102, name='匿名2阶怪兽', desc='2星怪兽×2',
+                               level=2, type=0x800021)
+        assets.rows[103] = dict(assets.rows[101], id=103, name='匿名连接2怪兽', desc='效果怪兽2只')
+        assets.rows[104] = dict(assets.rows[101], id=104, name='匿名4阶怪兽', desc='4星怪兽×2',
+                               level=4, type=0x800021)
+        assets.rows[2]['level'] = 2
+        for base in (102,103):
+            with self.subTest(base=base):
+                self.assertEqual(dependencies.summon_material_check(replace(deck, extra=(101,base)), 101)['status'],
+                                 'inventory_present')
+        self.assertEqual(dependencies.summon_material_check(replace(deck, extra=(101,104)), 101)['status'], 'missing')
+        self.assertEqual(dependencies.summon_material_check(replace(deck, main=(*deck.main,2)), 101)['status'],
+                         'inventory_present')
+        only_one = replace(deck, main=(2,), extra=(101,))
+        self.assertEqual(dependencies.summon_material_check(only_one, 101)['status'], 'missing')
+        req = dict(category='material', origin='field', summon_type='link')
+        self.assertTrue(dependencies.candidate_status(101, req, target=103)[0])
+        same_turn = dict(req, summon_history={'kind': 'link_summon', 'this_turn': True})
+        self.assertFalse(dependencies.candidate_status(101, same_turn, target=103)[0])
+        later = dict(req, summon_history={'kind': 'link_summon', 'this_turn': False})
+        self.assertTrue(dependencies.candidate_status(101, later, target=103)[0])
+        different = dict(req, summon_history={'kind': 'pendulum_summon', 'this_turn': True})
+        self.assertTrue(dependencies.candidate_status(101, different, target=103)[0])
+
     def test_extra_cost_uses_actual_section_and_complete_integer_payment(self):
         value, dependencies, _ = fixture()
         assets, deck = value[1], value[4][0]
@@ -84,6 +143,21 @@ class InventoryDependencyTests(unittest.TestCase):
                 self.assertTrue(matches(value[1].rows[101],q))
                 self.assertFalse(matches(value[1].rows[2],q))
 
+    def test_summon_only_by_a_named_effect_is_not_a_summon_function(self):
+        value, dependencies, _ = fixture()
+        value[1].rows[2]['desc'] = '「指定之门」的效果才能特殊召唤。①：自己主要阶段才能发动。抽1张。'
+        records = dependencies.catalog.effect_records(2)
+        self.assertEqual([op['kind'] for record in records for op in record['operations']], ['draw'])
+        descriptions = [d for record in records for d in record['block_view']['description_blocks']]
+        self.assertTrue(any(d['kind'] == 'summon_condition' for d in descriptions))
+        result = dependencies.summon_trigger_check(2, {'trigger': {'event': 'special_summon'}})
+        self.assertEqual((result['status'], result['shortfall']), ('unknown', 0))
+        rule = result['restriction_checks'][0]['restriction']
+        self.assertEqual((rule['kind'], rule['source']),
+                         ('special_summon_condition', '「指定之门」的效果才能特殊召唤'))
+        self.assertEqual(dependencies.evaluate(value[4][1], codes=(2,))['cards']['2']['effects'][0]['status'],
+                         'inventory_present')
+
     def test_intrinsic_summon_prohibitions_check_the_recipient_and_keep_other_uses(self):
         value, dependencies, _ = fixture()
         assets, deck = value[1], value[4][1]
@@ -110,6 +184,7 @@ class InventoryDependencyTests(unittest.TestCase):
             self.assertEqual(dependencies.summon_trigger_check(2, {'trigger':{'event':event}})['status'], status)
         assets.rows[2]['desc'] = '这张卡不能特殊召唤，但可以用指定效果召唤。①：自己主要阶段才能发动。抽1张。'
         dependencies = InventoryDependencies(dependencies.catalog)
+        original_records = dependencies.catalog.effect_records(2)
         req['operation']['kind'] = 'special_summon'
         unknown = dependencies._check(deck, [req])
         self.assertEqual((unknown['status'], unknown['shortfall']), ('unknown', 0))
@@ -117,7 +192,8 @@ class InventoryDependencyTests(unittest.TestCase):
         self.assertIn('但可以用指定效果召唤', rule['source'])
         self.assertEqual(rule['observed_source'], '这张卡不能特殊召唤')
         # Adaptation is detached: the raw effect records remain unchanged.
-        self.assertFalse(dependencies.catalog.effect_records(2)[0]['card_restrictions'])
+        dependencies.specs(2)
+        self.assertEqual(dependencies.catalog.effect_records(2), original_records)
         self.assertEqual(dependencies._check(value[4][0], [req])['status'], 'missing')
         assets.rows[2]['desc'] = '这张卡不能特殊召唤。指定效果召唤的场合不受这个限制。①：自己主要阶段才能发动。抽1张。'
         dependencies = InventoryDependencies(dependencies.catalog)
@@ -127,6 +203,50 @@ class InventoryDependencyTests(unittest.TestCase):
         assets.rows[2]['desc'] = '这张卡不能通常召唤。①：自己主要阶段才能发动。抽1张。'
         dependencies = InventoryDependencies(dependencies.catalog)
         self.assertEqual(dependencies.summon_trigger_check(2, {'trigger':{'event':'normal_or_special_summon'}})['status'], 'inventory_present')
+
+    def test_grave_summon_prohibition_preserves_origins_and_exceptions(self):
+        value, original, _ = fixture()
+        assets, deck = value[1], value[4][1]
+        draw = '①：自己主要阶段才能发动。抽1张。'
+        prohibition = '这张卡不能从墓地特殊召唤'
+        assets.rows[2]['desc'] = prohibition + '。' + draw
+        dependencies = InventoryDependencies(original.catalog)
+        req = dict(query=selector('「绯色素材」'), minimum=1, source='complete recipient',
+                   origin='grave', category='operations')
+        for origins, origin, status, allowed in (
+            (['grave'], 'grave', 'missing', False),
+            (['hand'], 'hand', 'inventory_present', True),
+            (['hand', 'grave'], 'choice', 'unknown', None),
+        ):
+            with self.subTest(origins=origins):
+                operation = dict(kind='special_summon', from_zones=origins, to_zone='field', owner='self')
+                result = dependencies._check(deck, [dict(req, origin=origin, operation=operation)])
+                self.assertEqual(result['status'], status)
+                check, = result['requirements'][0]['restriction_checks']
+                self.assertIs(check['allowed'], allowed)
+                self.assertEqual(check['contract']['from_zones'], ['grave'])
+        operation = dict(kind='special_summon', from_zones=['grave'], ignore_summon_conditions=True)
+        self.assertIsNone(dependencies.candidate_status(2, dict(category='operations', operation=operation))[0])
+        assets.rows[2]['desc'] = prohibition + '，但可以用指定效果召唤。' + draw
+        permitted, checks = InventoryDependencies(original.catalog).candidate_status(
+            2, dict(category='operations', operation=dict(kind='special_summon', from_zones=['grave'])))
+        self.assertIsNone(permitted)
+        self.assertIn('但可以用指定效果召唤', checks[0]['restriction']['source'])
+
+    def test_required_special_summon_procedure_leaves_generic_entry_unconfirmed(self):
+        value, dependencies, _ = fixture()
+        procedure = '把自己墓地3张「绯色」卡除外的场合才能特殊召唤'
+        value[1].rows[2]['desc'] = '这张卡不能通常召唤。' + procedure + '。①：自己主要阶段才能发动。抽1张。'
+        normal = dependencies.summon_trigger_check(2, {'trigger': {'event': 'normal_summon'}})
+        either = dependencies.summon_trigger_check(2, {'trigger': {'event': 'normal_or_special_summon'}})
+        self.assertEqual((normal['status'], either['status']), ('missing', 'unknown'))
+        req = dict(query=selector('「绯色素材」'), minimum=1, source='ordinary effect summons from hand',
+                   origin='hand', category='operations', operation=dict(kind='special_summon', from_zones=['hand']))
+        result = dependencies._check(value[4][1], [req])
+        self.assertEqual((result['status'], result['shortfall']), ('unknown', 0))
+        check, = result['unknown_restrictions']
+        self.assertEqual(check['restriction']['source'], procedure)
+        self.assertEqual(check['restriction']['kind'], 'special_summon_condition')
 
     def test_material_prohibition_preserves_summon_kind_zone_and_uncertain_alternatives(self):
         value, original, _ = fixture()
@@ -170,6 +290,35 @@ class InventoryDependencyTests(unittest.TestCase):
         self.assertEqual(selector('7星以上的「绯色」怪兽')['level_between'],[7,13])
         self.assertIsNone(selector('7星以上且满足未知标志的「绯色」怪兽'))
         self.assertIsNone(selector('「绯色」怪兽以外的怪兽'))
+
+    def test_level_exclusion_keeps_the_other_selector_conditions(self):
+        query = selector('8星以外的「绯色」怪兽')
+        self.assertTrue(query_supported(query))
+        monster = dict(name='绯色素材', type=0x21, level=3)
+        for changes, expected in (
+            ({}, True),
+            ({'level': (7 << 24) | (2 << 16) | 8}, False),
+            ({'level': 8, 'type': 0x2021}, False),
+            ({'level': 8, 'type': 0x800021}, True),
+            ({'level': 8, 'type': 0x4000021}, True),
+            ({'name': '另一主题的怪兽'}, False),
+            ({'type': 2}, False),
+        ):
+            with self.subTest(changes=changes):
+                self.assertEqual(matches(dict(monster, **changes), query), expected)
+        self.assertFalse(matches(dict(monster, level=0), selector('1星以外的怪兽')))
+        self.assertTrue(matches(dict(monster, level=None), selector('「绯色」怪兽')))
+        req = requirement('从自己的卡组选2只5星以外的龙族·暗属性怪兽加入手卡', 'operations')
+        self.assertEqual((req['minimum'], req['owner'], req['origins'], req['action']),
+                         (2, 'self', ['deck'], '加入手卡'))
+        dragon = dict(type=0x21, level=4, race=0x2000, attribute=0x20)
+        self.assertTrue(matches(dragon, req['query']))
+        for changes in ({'level': 5}, {'attribute': 0x10}, {'race': 1}):
+            self.assertFalse(matches(dict(dragon, **changes), req['query']))
+        for qualifier in ('0星以外', '256星以外', '8星以外且满足未知标志', '8星以外的4星'):
+            self.assertIsNone(selector(qualifier + '的怪兽'))
+        for malformed in (0, -1, 256, True, '8'):
+            self.assertFalse(query_supported({'exclude_level': malformed}))
 
     def test_named_cost_is_missing_despite_other_unknown_effect_fields_and_side(self):
         value, catalog, _ = fixture();deck,supported=value[4]
@@ -251,19 +400,24 @@ class InventoryDependencyTests(unittest.TestCase):
     def test_generated_repairs_use_original_pool_and_atomic_side_exchange(self):
         value,catalog,_=fixture()
         value[1].limits[2]=1
-        repairs=list(repair_candidates(value[0],value[1],value[4][0],limit=2))
+        task, assets, base = value[0], value[1], value[4][0]
+        edits = DeckEdits(task, assets, base)
+        with patch.object(DeckParts, '__init__', side_effect=AssertionError('generated a complete deck')):
+            repairs = list(repair_ideas(task, assets, base, limit=2, edits=edits))
         self.assertTrue(repairs)
-        self.assertIn(2,repairs[0]['deck'].main)
-        self.assertNotIn(2,repairs[0]['deck'].side)
-        self.assertFalse(catalog.evaluate(repairs[0]['deck'])['known_deficits'])
-        for row in repairs:
-            value[1].validate(value[0],row['deck'])
-            self.assertTrue(set(row['deck'].main+row['deck'].extra+row['deck'].side)<=set(value[0].pool))
+        self.assertEqual(repairs[0]['changes']['side']['removed'], [2])
+        decks = [edits.materialize(row['changes']) for row in repairs]
+        self.assertIn(2, decks[0].main)
+        self.assertNotIn(2, decks[0].side)
+        self.assertFalse(catalog.evaluate(decks[0])['known_deficits'])
+        for deck in decks:
+            assets.validate(task, deck)
+            self.assertTrue(set(deck.main + deck.extra + deck.side) <= set(task.pool))
 
     def test_repair_is_bounded_and_never_uses_an_unavailable_external_card(self):
         value,_,_=fixture()
         value[1].rows[2]['level']=6
-        self.assertEqual(list(repair_candidates(value[0],value[1],value[4][0],checks=0)),[])
+        self.assertEqual(list(repair_ideas(value[0],value[1],value[4][0],checks=0)),[])
 
     def test_extra_only_gap_does_not_spend_its_budget_on_unrelated_main_edits(self):
         value,_,_=fixture();task,assets=value[:2]
@@ -274,18 +428,23 @@ class InventoryDependencyTests(unittest.TestCase):
         assets.rows[102]=dict(assets.rows[101],id=102,name='替代目标',
             desc='「已有素材」＋植物族怪兽\n①：自己主要阶段才能发动。抽1张。')
         raw=task.to_dict();raw['pool'].append(102);task=BuildTask.from_dict(raw)
-        rows=list(repair_candidates(task,assets,value[4][0],checks=2))
+        rows=list(repair_ideas(task,assets,value[4][0],checks=2))
         self.assertTrue(rows)
-        self.assertEqual(rows[0]['deck'].extra,(102,))
+        self.assertEqual(rows[0]['changes']['extra'], dict(added=[102], removed=[101]))
 
     def test_generator_uses_the_same_function_scope_as_the_evaluator(self):
         value,_,_=fixture();task,assets=value[:2]
         assets.rows[1]['desc']='①：自己主要阶段才能发动。抽1张。那之后，可以从卡组把1张「熔岩」卡送去墓地。'
         draw=one_node(LogicTag('effect_type','draw'))
-        rows=list(repair_candidates(task,assets,value[4][0],graph=draw))
         # The draw stays usable, while the separate printed recipient remains
         # visible to whole-inventory repair instead of disappearing from it.
-        self.assertTrue(InventoryDependencies(MechanismCatalog(assets)).evaluate(value[4][0],draw)['known_deficits'])
+        original = InventoryDependencies(MechanismCatalog(assets)).evaluate(value[4][0], draw)
+        self.assertTrue(original['known_deficits'])
+        with patch.object(InventoryDependencies, 'evaluate_counts',
+                          autospec=True, side_effect=InventoryDependencies.evaluate_counts) as evaluate:
+            list(repair_ideas(task, assets, value[4][0], graph=draw))
+        self.assertTrue(evaluate.called)
+        self.assertTrue(all(call.args[3] is draw for call in evaluate.call_args_list))
 
     def test_small_portfolio_keeps_chain_endpoint_not_only_first_copy_edit(self):
         value,catalog,_=fixture();task,assets=value[:2]

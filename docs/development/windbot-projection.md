@@ -34,6 +34,12 @@ chain 保留触发 controller/zone，但私有原触发 sequence 固定为0：�
 
 Room launcher 仅管理自己创建的那个 `Popen`：关闭连接、短暂等待，必要时 terminate，再必要时 kill/reap；不枚举其他 PID、不触及原生核心实例。正常清理和超时 watchdog 用明确进程 fixture 验证，无法确认回收则记录 uncertain 并拒绝继续；没有据此声称实际 C# 执行成功。
 
+## 宿主 BO3 换备验收
+
+`scripts/duel_baseline.py --host-bo3` 复用 `MatchRunner`，按时期规则校验已冻结的双方牌表和 Side 库存。宿主在局间给 Ice 选择首个合法换备方案，把有效牌表绑定到下一小局的新 Ice 房间。各局由同一锁定程序集出招，保存原生终局，并逐响应重放。配置须为 Ice 明确提供合法 Side 库存。
+
+2026-11-28 的 2207 原生验收完成两局。Ice 以 2:0 完赛，两局重放均一致，换入卡 `32864` 进入第二局的有效 Ice 牌表。主机换备通过。锁定客户端的自主换备与正式强度资格分别保留在回执中。证据位于 `N:/YGO-Kito/.cache/duel-completion-20261128/ice-host-bo3/`。
+
 CPU 检查：`PYTHONPATH=src .cache/ci-cpu-venv/bin/python -m unittest tests.test_windbot_projection -v`。其中 fake library/socket/host 只证明解析、隐私和生命周期；明确两窗口 fixture 验证真实 `CpuTrainer.sample_episode` 会走 managed adapter，没有 PPO update，也不证明 native 或 C#。
 
 单列普通真实引擎正向检查：`PYTHONPATH=src .cache/ci-cpu-venv/bin/python -m unittest integration_tests.test_windbot_projection_normal -v`。包含既有工程 normal 40 卡表的一局自然终局、既有 Rescue Cat 检索→XYZ（只验召唤完成）、既有 crescent-private 确认→洗牌→匿名选择、rescue-confirmed 确认→未洗牌已知选择，以及既有 confirm-extra 双方公开31→立即39洗牌。后者真实证明敌手额外在末态 DTO 全未知时仍按历史证明编码此前确认。私有两组须经合法提交后再编码下一本席位窗口。均不运行 C#、训练或故障实验。每次将资源、完整 Python source-tree 摘要及局部关键实现摘要、窗口/消息聚合和实际结果写到 `.cache/windbot-projection-normal/*attempt-<UTC>.json`，保留旧尝试；旧冻结证据为 `normal-and-search-xyz.json`、`private-continuity-and-normal.json`，最后公开31增量及全部五机制同树证据见同目录 `public-confirmation-and-final-mechanisms.json`。normal 历史路径有218次合法提交、110席位帧、7回合自然终局；XYZ历史路径有22次提交、18帧及两个公开素材。实际结果以各次匹配源码 SHA 的新收据为准。最早 `report.json` 保留第一次在尚未实现的 room 提示18处停止的记录。

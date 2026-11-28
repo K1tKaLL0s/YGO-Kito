@@ -26,6 +26,7 @@ import torch
 
 from .agent_registry import identifier
 from .build_contracts import BuildTask, DeckParts, digest
+from .course_construction_request import course_construction_text
 from .course_game_adapter import CourseBotRuntime, CourseGameAdapter, REAL_GAME_SOURCE
 from .data_isolation import DataIndex
 from .duel_model import parameter_digest
@@ -346,7 +347,9 @@ def validate_common_deck_evidence(evidence, deck, period):
 
 class ScenarioCourse:
     """Concrete caller, retaining the existing four networks and LoRA modules."""
-    def __init__(self, models, *, assets, data_index, config, state_root, bots, storage_envelope=None,comparison_policy=None):
+    def __init__(self, models, *, assets, data_index, config, state_root, bots, storage_envelope=None,
+                 comparison_policy=None, formal_construction=False):
+        self.formal_construction = formal_construction
         from .course_models import CourseModels
         if not isinstance(models, CourseModels) or not isinstance(data_index, DataIndex):
             raise ContractError("actual course models and data index required")
@@ -463,7 +466,26 @@ class ScenarioCourse:
             "pending_match": None if self.pending is None else self.pending["state"].summary(),
             "formal_training_success_verified": False, "events": deepcopy(self.events[-8:])}
 
+    def prepare_course_construction(self):
+        if not getattr(self, "formal_construction", False) or self.pending is not None or self.frozen_evaluation is not None:
+            return
+        period = self.config["period_id"]
+        request_text = course_construction_text(period)
+        saved_request = (self.selection or {}).get("construction_request")
+        if saved_request is not None and saved_request["period_id"] == period and saved_request["text"] == request_text:
+            return
+        request = self.models.coordinator.parse_construction_request(request_text, expected_period=period)
+        selection = self.models.kernel.select_task(construction_request=request)
+        if selection.get("status") != "model_selected_task":
+            raise ContractError("no model-selected task for the formal construction request")
+        previous_task = self.selection["candidate_id"] if self.selection is not None else None
+        self.selection = selection
+        self.deck = self.construction = None
+        self.events.append(dict(kind="formal_construction_request_selected", previous_task=previous_task,
+                                task_sha256=selection["candidate_id"], construction_request=request))
+
     def _construct(self, *, feedback=(), learn=False):
+        self.prepare_course_construction()
         kernel = self.models.kernel
         def completed(result):
             cb = result.get("basic_cb") or {}
@@ -484,13 +506,12 @@ class ScenarioCourse:
             self.selection = selected
         result = kernel.run_selected(self.selection, feedback=feedback, base=self.deck,
             basic_cb_enabled=True, pause_requested=lambda: (self.root / 'pause.request').exists())
-        self.construction = deepcopy(result)
         if not completed(result):
             if learn:
                 from .construction_learning import consume_optimizer_slice
                 consume_optimizer_slice(self,result,pause_requested=lambda:(self.root/'pause.request').exists())
-                self.construction = deepcopy(result)
-            from .construction_progress import ConstructionSuspended
+            from .construction_progress import ConstructionSuspended, construction_report
+            self.construction = deepcopy(construction_report(result))
             self.desired = 'paused'
             self.save()
             error = ConstructionSuspended(result)
@@ -501,6 +522,210 @@ class ScenarioCourse:
         self.rules.validate(self.deck)
         self.construction = deepcopy(result)
 
+    def feedback_revision_record(self):
+        """Durable queued/pending actual-duel feedback revision, if any."""
+        path = self.root / "feedback-revision.json"
+        if not path.exists():
+            return None
+        if path.is_symlink():
+            raise ContractError("feedback revision record cannot be a symlink")
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def _write_feedback_revision(self, record):
+        path = self.root / "feedback-revision.json"
+        temporary = self.root / ("feedback-revision-" + hashlib.sha256(os.urandom(16)).hexdigest()[:16] + ".tmp")
+        with temporary.open("x", encoding="utf-8") as output:
+            output.write(canonical_json(record) + "\n")
+            output.flush(); os.fsync(output.fileno())
+        os.replace(temporary, path)
+
+    def queue_feedback_revision(self, feedback, *, opponent_bot_id=None, seeds=(7, 24), seconds=120.,
+                                basic_cb_enabled=True):
+        """Queue an actual-duel feedback revision for the next clean run boundary."""
+        if getattr(self, "pending", None) is not None:
+            raise ContractError("feedback revision requires a closed match boundary")
+        if getattr(self, "frozen_evaluation", None) is not None:
+            raise ContractError("frozen evaluation retains its deck; post-admission revision is refused")
+        if self.deck is None or self.selection is None or self.construction is None:
+            raise ContractError("feedback revision requires an initially admitted deck")
+        if (self.root / "in-flight.json").exists():
+            raise ContractError("uncertain in-flight game requires inspection before revision")
+        existing = self.feedback_revision_record()
+        if existing is not None and existing.get("status") in ("queued", "pending_verification"):
+            raise ContractError("an unfinished feedback revision already exists for this course")
+        items = list(feedback) if isinstance(feedback, (list, tuple)) else [feedback]
+        if not items or any(not isinstance(item, dict) for item in items):
+            raise ContractError("explicit optimization feedback items required")
+        task, incumbent = self._task(), digest(self.deck.to_dict())
+        bound = []
+        for item in items:
+            row = dict(item)
+            row.setdefault("source", "duel")
+            row.setdefault("trigger_kind", "duel")
+            row.setdefault("task_sha256", task.sha256)
+            row.setdefault("candidate_sha256", incumbent)
+            if row.get("task_sha256") != task.sha256 or row.get("candidate_sha256") != incumbent:
+                raise ContractError("queued feedback must bind the current task and active deck")
+            if not isinstance(row.get("issue"), str) or not row["issue"].strip():
+                raise ContractError("explicit optimization feedback issue required")
+            row.setdefault("feedback_id", "feedback-" + digest([row["issue"], incumbent,
+                row.get("revised_deck")])[:24])
+            bound.append(row)
+        record = {"kind": "course-feedback-revision-v1", "schema_version": 1,
+            "course_binding_sha256": digest(self.binding), "status": "queued",
+            "feedback": deepcopy(bound), "opponent_bot_id": opponent_bot_id,
+            "seeds": list(seeds), "seconds": seconds, "basic_cb_enabled": bool(basic_cb_enabled),
+            "attempts": 0, "queued_revision": self.revision,
+            "incumbent_deck_sha256": incumbent}
+        if existing is not None:
+            record["previous"] = {key: deepcopy(existing.get(key)) for key in
+                ("status", "attempts", "stop_reason", "incumbent_deck_sha256", "active_deck_sha256", "feedback")
+                if key in existing}
+        self._write_feedback_revision(record)
+        return deepcopy(record)
+
+    def _process_feedback_revision(self):
+        """Run or continue the queued revision; pending verification survives restart."""
+        record = self.feedback_revision_record()
+        if record is None or record.get("status") not in ("queued", "pending_verification"):
+            return None
+        if record.get("course_binding_sha256") != digest(self.binding):
+            raise ContractError("queued feedback revision belongs to another course binding")
+        if getattr(self, "pending", None) is not None:
+            raise ContractError("feedback revision requires a closed match boundary")
+        if getattr(self, "frozen_evaluation", None) is not None:
+            raise ContractError("frozen evaluation retains its deck; post-admission revision is refused")
+        current = digest(self.deck.to_dict()) if self.deck is not None else None
+        if record.get("status") == "queued" and record.get("incumbent_deck_sha256") not in (None, current):
+            # The durable checkpoint already moved past the deck this record was
+            # queued against: an interrupted attempt applied its revision.
+            # Verifying the same revision twice would double-count the comparison.
+            record.update(status="adopted", reconciled="checkpoint_advanced_before_record",
+                          active_deck_sha256=current, updated_revision=self.revision)
+            self._write_feedback_revision(record)
+            self.save()
+            return None
+        incumbent = current
+        result = self.revise_deck_from_feedback(record["feedback"],
+            opponent_bot_id=record.get("opponent_bot_id"),
+            seeds=tuple(record.get("seeds") or (7, 24)),
+            seconds=record.get("seconds", 120.),
+            basic_cb_enabled=bool(record.get("basic_cb_enabled", True)))
+        comparison = result.get("feedback_duel_comparison") or {}
+        pending = (result.get("stop_reason") == "feedback_duel_comparison_pending"
+                   or comparison.get("status") == "pending_verification")
+        record.update(
+            status=("adopted" if result.get("adopted") else
+                    "pending_verification" if pending else "retained_incumbent"),
+            attempts=int(record.get("attempts", 0)) + 1,
+            stop_reason=result.get("stop_reason"),
+            static_scoring_calls=result.get("static_scoring_calls", 0),
+            incumbent_deck_sha256=incumbent,
+            active_deck_sha256=digest(self.deck.to_dict()) if self.deck is not None else None,
+            proposal_deck_sha256=(comparison.get("revised_deck_sha256")
+                or ((result.get("result") or {}).get("feedback_hard_check") or {}).get("deck_sha256")),
+            verification=({key: deepcopy(comparison.get(key)) for key in
+                ("kind", "status", "adopt", "reason", "stage", "message", "static_scoring_calls")
+                if key in comparison} if comparison else None),
+            updated_revision=self.revision)
+        self._write_feedback_revision(record)
+        self.events.append(dict(kind="post_admission_feedback_" + record["status"],
+            status=record["status"], stop_reason=record.get("stop_reason"),
+            attempts=record["attempts"], static_scoring_calls=record.get("static_scoring_calls", 0),
+            incumbent_deck_sha256=record.get("incumbent_deck_sha256"),
+            active_deck_sha256=record.get("active_deck_sha256")))
+        # The checkpoint must carry the same decision the record names; a crash
+        # between the two leaves a terminal record whose deck already matches.
+        self.save()
+        return deepcopy(result)
+
+    def run_feedback_revision(self, feedback=None, *, opponent_bot_id=None, seeds=(7, 24), seconds=120.,
+                              basic_cb_enabled=True):
+        """Formal post-admission revision entry; resumes a pending verification without issuing a match."""
+        with (self.root / ".course.lock").open("a") as lock:
+            try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ContractError("another course worker owns this state root") from error
+            if feedback is not None:
+                self.queue_feedback_revision(feedback, opponent_bot_id=opponent_bot_id, seeds=seeds,
+                                             seconds=seconds, basic_cb_enabled=basic_cb_enabled)
+            result = self._process_feedback_revision()
+        return dict(record=self.feedback_revision_record(), result=result)
+
+    def revise_deck_from_feedback(self, feedback, *, opponent_bot_id=None, seeds=(7, 24), seconds=120.,
+                                  basic_cb_enabled=True, basic_cb_verifier=None):
+        """Revise an already-admitted deck via hard check + targeted verification (0 static scoring)."""
+        if getattr(self, "pending", None) is not None:
+            raise ContractError("post-admission feedback revision requires a closed match boundary")
+        if getattr(self, "frozen_evaluation", None) is not None:
+            raise ContractError("frozen evaluation window must retain its deck; revision is refused")
+        if self.deck is None or self.selection is None or self.construction is None:
+            raise ContractError("post-admission feedback revision requires an initially admitted deck")
+        from .build_feedback import compare_feedback_revision
+        from .construction_progress import feedback_hard_check
+        kernel = self.models.kernel
+        stage = self.stage()
+        choices = sorted(i for i, b in self.bots.items() if b["stage"] == stage and b["purpose"] == "validation")
+        if not choices:
+            choices = sorted(i for i, b in self.bots.items() if b["purpose"] in ("validation", "train"))
+        bot_id = opponent_bot_id if opponent_bot_id is not None else (choices[0] if choices else None)
+        opponent_deck = self.bots[bot_id]["deck"] if bot_id is not None else None
+        feedback_items = list(feedback) if isinstance(feedback, (list, tuple)) else [feedback]
+        duel_verifier = None
+        if opponent_deck is not None:
+            def duel_verifier(task, assets, active_deck, revised_deck, *, hard_check=None):
+                with self._frozen():
+                    return compare_feedback_revision(
+                        task, assets, active_deck, revised_deck, opponent_deck,
+                        seeds=seeds, purpose="construction_validation", seconds=seconds, hard_check=hard_check,
+                    )
+        result = kernel.run_selected(
+            self.selection, optimization_feedback=feedback_items, base=self.deck,
+            basic_cb_enabled=basic_cb_enabled, basic_cb_verifier=basic_cb_verifier,
+            feedback_duel_verifier=duel_verifier,
+            pause_requested=lambda: (self.root / 'pause.request').exists(),
+        )
+        cb = result.get("basic_cb") or {}
+        cb_ok = (not basic_cb_enabled) or (
+            cb.get("inference_completed") is True and cb.get("status") == "routes_inferred" and bool(cb.get("routes"))
+        )
+        duel_cmp = result.get("feedback_duel_comparison")
+        duel_ok = duel_cmp is None or duel_cmp.get("adopt") is True
+        adopted = bool(result.get("construction_passed") and result.get("best") and duel_ok and cb_ok)
+        if adopted:
+            self.deck = DeckParts.from_dict(result["best"]["deck"])
+            self.rules.validate(self.deck)
+            self.construction = deepcopy(result)
+            self.events.append(dict(
+                kind="post_admission_feedback_adopted",
+                deck_sha256=digest(self.deck.to_dict()),
+                static_scoring_calls=result.get("static_scoring_calls", 0),
+                duel_compared=duel_cmp is not None,
+                cb_verified=bool(result.get("cb_verified")),
+            ))
+            self.save()
+        else:
+            # The incumbent admission stays active: a rejected or still-pending
+            # proposal must not replace the deck the course is playing. The
+            # proposal and its verification state remain in the kernel
+            # continuation and in the durable feedback-revision record.
+            self.events.append(dict(
+                kind="post_admission_feedback_retained_incumbent",
+                active_deck_sha256=digest(self.deck.to_dict()),
+                stop_reason=result.get("stop_reason"),
+                static_scoring_calls=result.get("static_scoring_calls", 0),
+            ))
+            self.save()
+        return dict(
+            adopted=adopted,
+            active_deck=self.deck.to_dict(),
+            stop_reason=result.get("stop_reason"),
+            static_scoring_calls=result.get("static_scoring_calls", 0),
+            feedback_hard_check=result.get("feedback_hard_check"),
+            feedback_duel_comparison=duel_cmp,
+            result=result,
+        )
+
     def _task(self):
         return self.models.builder.task if self.selection is None else BuildTask.from_dict(self.selection["task"])
 
@@ -508,6 +733,8 @@ class ScenarioCourse:
         if self.pending is not None: return
         stage = self.stage() if purpose == "train" else "common-decks-bo3"
         if stage == "complete": return
+        if purpose == "train":
+            self.prepare_course_construction()
         if self.deck is None: self._construct(learn=purpose == 'train')
         self._require_training_admission(self.deck,purpose)
         choices = sorted(i for i, b in self.bots.items() if b["stage"] == stage and b["purpose"] == purpose)
@@ -590,7 +817,7 @@ class ScenarioCourse:
             combo_plans=plans_from_construction(self._task(),self.construction,deck=self.deck),
             observed_bot_source_review=getattr(self,'observed_bot_source_review',None) or self.models.binding.get('observed_bot_source_review'),
             training_attempt_cursor=self.training_attempt_cursor if purpose == "train" else None,
-            admission_task=self._task(),admission_basic_cb=(self.construction or {}).get('best',{}).get('basic_cb'),
+            admission_task=self._task(),admission_basic_cb=((self.construction or {}).get('best') or {}).get('basic_cb'),
             comparison_policy=self.comparison_policy)
         spec = match.issue_game_spec()
         _exclusive_json(self.root / "in-flight.json", {"course_binding_sha256": digest(self.binding),
@@ -691,6 +918,10 @@ class ScenarioCourse:
         if (self.root / "in-flight.json").exists() or (self.root / "feedback-in-flight.json").exists():
             raise ContractError("uncertain in-flight game exists; inspect, do not replay or reset counters")
         if self.desired == "needs_inspection": raise ContractError("unresolved match requires an explicit host decision")
+        revision = self.feedback_revision_record()
+        revision_pending = bool(revision is not None
+            and revision.get("status") in ("queued", "pending_verification"))
+        revision_done = False
         if purpose != "train" and self.stage() != "complete":
             raise ContractError("frozen stage2 evaluation requires both ordered training minima")
         if self.pending is not None and self.pending["purpose"] != purpose:
@@ -712,6 +943,16 @@ class ScenarioCourse:
                 closed += 1
                 if self.desired == "needs_inspection" or closed >= limit: break
             if (self.root / "pause.request").exists(): self.desired = "paused"; break
+            if revision_pending and not revision_done and self.pending is None:
+                # A closed match boundary is the only legal place to change the
+                # active deck; a pending verification resumes at this boundary.
+                if purpose != "train":
+                    raise ContractError("post-admission feedback revision belongs to the training partition")
+                if self.stage() == "timing_required":
+                    raise ContractError("timing pilot must precede formal feedback revision")
+                revision_done = True
+                self._process_feedback_revision()
+                if self.desired == "needs_inspection": break
             if purpose == "train" and self.stage() == "complete": break
             if purpose == "train" and self.training_attempt_cursor >= len(self.config["training_seeds"]):
                 self.desired = "training_seed_schedule_exhausted"; break
@@ -789,8 +1030,14 @@ class ScenarioCourse:
             "kind": kind, "automatic_retry": False})
         started = time.monotonic()
         try:
+            attached_usage = None
             if kind == "construction":
-                result = self.feedback.apply_construction(feedback_id, artifact_id, task or self._task(), roles=roles if roles is not None else ("build_goal","build_optimizer"))
+                effective_roles = roles if roles is not None else ("build_goal", "build_optimizer")
+                if "build_optimizer" in effective_roles:
+                    from .duel_usage import construction_card_use
+                    attached_usage = construction_card_use((receipt for match in self.records for receipt in match["receipts"]),
+                                                           digest(self.deck.to_dict()))
+                result = self.feedback.apply_construction(feedback_id, artifact_id, task or self._task(), roles=effective_roles)
             elif kind == "coordinator":
                 result = self.feedback.apply_coordinator(feedback_id, artifact_id, examples)
             elif kind == "task_preference":
@@ -798,8 +1045,12 @@ class ScenarioCourse:
             elif kind == "graph_preference":
                 result = self.feedback.apply_graph_preference(feedback_id, artifact_id, self.selection, preferred_index)
             else: raise ContractError("unknown indexed course feedback kind")
-            self.events.append({"kind": "indexed_feedback_applied", "feedback_id": feedback_id,
-                "artifact_id": artifact_id, "quality_inferred_from_single_duel": False})
+            event = {"kind": "indexed_feedback_applied", "feedback_id": feedback_id,
+                     "artifact_id": artifact_id, "quality_inferred_from_single_duel": False}
+            if attached_usage is not None:
+                result = dict(result, duel_card_use=attached_usage)
+                event["duel_card_use"] = attached_usage
+            self.events.append(event)
             self.active_seconds += time.monotonic()-started
             self.save(); marker.unlink()
             return result

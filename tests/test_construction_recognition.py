@@ -228,6 +228,62 @@ class ConstructionRecognitionTests(unittest.TestCase):
         self.assertNotEqual(first['pending_quality']['recognition_binding'], second['pending_quality']['recognition_binding'])
         self.assertEqual(len(second['pending_quality']['evaluations']), 1)
 
+    def test_d4_candidate_ids_uses_screened_pool_without_cursor0_junk(self):
+        from ygo_kito.construction_retrieval import candidate_ids
+        from tests.test_construction_workflow import catalog, expanded, one_node
+        from ygo_kito.construction_logic import LogicTag
+        task, assets = catalog()
+        task = expanded(task, assets)
+        graph = one_node(LogicTag('effect', '抽卡'))
+        # Build a synthetic screened CandidateCardPool exclusively from high-ID cards in task.pool
+        # that satisfies main/extra/side capacity so cursor-0 cards from task.pool[:8] must NOT leak in.
+        extra_mask = 0x40 | 0x2000 | 0x800000 | 0x4000000
+        required = {r['card_id'] for r in task.requirements}
+        low_cursor_cards = {c for c in task.pool[:8] if c not in required}
+        self.assertTrue(low_cursor_cards)
+        upper_main = [c for c in task.pool[8:] if not (assets.rows[c]['type'] & extra_mask)]
+        upper_extra = [c for c in task.pool[8:] if (assets.rows[c]['type'] & extra_mask)]
+        screened_cids = list(dict.fromkeys([*required, *upper_main[:32], *upper_extra[:8]]))
+        cand_pool = {
+            'construction_pool_sha256': 'd4-test-sha',
+            'screened_count': len(screened_cids),
+            'candidates': [{'card_id': c, 'score': 15.0 - 0.1 * i, 'role_bucket': 'generic_utility'}
+                           for i, c in enumerate(screened_cids)],
+        }
+        selected_ids, meta = candidate_ids(
+            task, assets, graph, cursor=0, limit=32, candidate_pool=cand_pool,
+        )
+        self.assertEqual(meta['source'], 'candidate_card_pool_d4_screened')
+        self.assertTrue(meta['task_pool_unchanged'])
+        self.assertTrue(low_cursor_cards.isdisjoint(set(selected_ids)))
+        self.assertTrue(set(selected_ids) <= set(screened_cids))
+
+    def test_review_slots_prefers_screened_pool_and_side_prefers_main_cards(self):
+        from ygo_kito.build_pipeline import edit_candidates
+        from ygo_kito.build_semantics import solve_candidates
+        task, assets, graph, _, decks, _ = fixture()
+        base = decks[0]
+        extra_mask = 0x40 | 0x2000 | 0x800000 | 0x4000000
+        outgoing = base.main[0]
+        alt_main = [c for c in task.pool if not (assets.rows[c]['type'] & extra_mask) and c != outgoing]
+        self.assertGreaterEqual(len(alt_main), 2)
+        screened_only = tuple(sorted(set(base.main + base.extra + base.side) | {alt_main[-1]}))
+        rows = edit_candidates(
+            task, assets, base, return_portfolio=True, candidate_ids=screened_only,
+            review_slots=[{'zone': 'main', 'card': outgoing, 'reason': 'proven_no_contribution'}],
+        )
+        # Replacement for the reviewed slot must come from screened_only, not unscreened task.pool[0]
+        edited_cards = {c for r in rows for c in r['deck'].main}
+        self.assertTrue(edited_cards <= set(screened_only))
+
+        # When Main-deck cards are available, MILP side filler prefers Main-deck cards over Extra monsters
+        if task.goal.get('kind') == 'deck_constraints' and task.sizes['side'] > 0:
+            sol = solve_candidates(task, assets, candidate_count=1)
+            if sol['candidates']:
+                side_cards = sol['candidates'][0].side
+                extra_in_side = [c for c in side_cards if assets.rows[c]['type'] & extra_mask]
+                self.assertEqual(extra_in_side, [])
+
 
 if __name__ == '__main__':
     unittest.main()

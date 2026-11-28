@@ -2,9 +2,10 @@
 from copy import deepcopy
 from dataclasses import asdict, replace
 import json
+from math import log2
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from ygo_kito.build_contracts import BuildTask, DeckParts, digest
 from ygo_kito.construction_binding import CatalogBindingAdapter
@@ -56,6 +57,153 @@ def functional_fill():
 
 
 class FunctionalFlowTests(unittest.TestCase):
+    def test_locked_search_is_scored_from_distinct_inventory_without_a_replay(self):
+        from hashlib import sha256
+        from pathlib import Path
+        from ygo_kito.effect_lua import LuaEffectSource
+
+        task, assets, graph, binder, decks, p = fixture()
+        script = b"""function effect.filter(c)
+  return c:IsSetCard(0x2123) and c:IsAbleToHand()
+end
+function effect.target(e,tp,eg,ep,ev,re,r,rp,chk)
+  if chk==0 then return Duel.IsExistingMatchingCard(effect.filter,tp,LOCATION_DECK,0,1,nil) end
+end
+function effect.resolve(e,tp,eg,ep,ev,re,r,rp)
+  local g=Duel.SelectMatchingCard(tp,effect.filter,tp,LOCATION_DECK,0,1,1,nil)
+  if #g>0 then
+    Duel.SendtoHand(g,nil,REASON_EFFECT)
+  end
+end
+"""
+        checksum = sha256(script).hexdigest()
+        lua = LuaEffectSource.__new__(LuaEffectSource)
+        lua._scripts = {"c2.lua": (script, checksum)}
+        lua._constants = dict(EFFECT_TYPE_ACTIVATE=16, EFFECT_TYPE_QUICK_O=256, EFFECT_TYPE_SINGLE=1,
+            EVENT_FREE_CHAIN=1002, EVENT_SUMMON_SUCCESS=1100, EVENT_SPSUMMON_SUCCESS=1102, EVENT_FLIP=1001, LOCATION_DECK=1,
+            LOCATION_HAND=2, TYPE_MONSTER=1, REASON_EFFECT=64)
+        lua.assert_binding = lambda *args: None
+        rule = dict(scope="card", type=1 | 8 | 128, event=1100, range=0, category=1, count_code=2,
+            count_maximum=1, count_persistent=False, callbacks={
+                role: dict(file="c2.lua", sha256=checksum, lines=span)
+                for role, span in (("target", [4, 6]), ("operation", [7, 12]))})
+        assets._lua_assets_verified = True
+        assets._locked_lua_source = lua
+        assets.root = Path(".")
+        assets.rule_authority = "locked_period_core"
+        assets.period_context = {"period_id": "test-period"}
+        assets.construction_rule_trace = None
+        assets.construction_rules = SimpleNamespace(
+            frontier_binding=lambda *args: None, record_quality=lambda *args: None,
+            evaluate=Mock(return_value={"status": "complete", "receipts": [], "pending": []}),
+        )
+        auxiliary = dict(rule, scope="field", category=0, event=999, callbacks={"operation": rule["callbacks"]["operation"]})
+        assets.native_registration_source = SimpleNamespace(for_cards=lambda codes: {
+            code: dict(diagnostics=[], native=[rule, auxiliary] if code == 2 else []) for code in codes
+        })
+        deck = decks[1]
+        missing = DeckParts(tuple(1 if code == 3 else code for code in deck.main))
+        with patch.object(binder.semantic_catalog, "card", side_effect=AssertionError("printed profile")):
+            results = ConstructionLayerAdapter(binder).evaluate(
+                task, graph, [{"deck": deck}, {"deck": missing}], {}, [0, 1], policy=p)[1]
+        supported, short = (results[i]["quality_evaluation"] for i in (0, 1))
+        self.assertTrue(supported["complete"])
+        self.assertEqual(supported["score"]["value"], log2(2))
+        self.assertEqual(supported["static_rules"]["2"]["registrations"][1]["status"], "unknown")
+        self.assertTrue(short["complete"])
+        self.assertEqual(short["score"]["value"], 0)
+        self.assertEqual(short["losses"][0]["lower"], log2(2))
+        self.assertTrue(assets.construction_rules.evaluate.called)
+        self.assertTrue(all(call.kwargs["queries"] == () for call in assets.construction_rules.evaluate.call_args_list))
+
+        from ygo_kito.construction_relations import InputGroup, JointConstraint, Need, RelationContext, Resource, UseRequirement
+
+        send = script.replace(b"IsAbleToHand", b"IsAbleToGrave").replace(
+            b"Duel.SendtoHand(g,nil,REASON_EFFECT)", b"Duel.SendtoGrave(g,REASON_EFFECT)")
+        send_checksum = sha256(send).hexdigest()
+        lua._scripts["c1.lua"] = send, send_checksum
+        send_rule = dict(rule, type=lua._constants["EFFECT_TYPE_QUICK_O"], event=lua._constants["EVENT_FREE_CHAIN"],
+            range=lua._constants["LOCATION_HAND"], count_code=1, callbacks={k: dict(v, file="c1.lua", sha256=send_checksum)
+                                                                          for k, v in rule["callbacks"].items()})
+        rules = {1: [send_rule], 2: [rule]}
+        assets.native_registration_source.for_cards = lambda codes: {
+            code: dict(diagnostics=[], native=rules.get(code, [])) for code in codes}
+        one_object = decks[2]
+        with_spare_object = list(one_object.main)
+        with_spare_object[with_spare_object.index(4)] = 3
+        two_objects = DeckParts(tuple(sorted(with_spare_object)))
+        options = dict(policy=p)
+        ordinary = normalize_function_uses(task, one_object, binder.semantic_catalog, **options)
+        self.assertEqual(len(ordinary["uses"]), 2)
+        self.assertTrue(all(u.self_condition is True for u in ordinary["uses"]))
+        joint_uses = []
+        for use in ordinary["uses"]:
+            row = ordinary["use_details"][use.use_id]
+            use_id = "combined:" + str(row["card_id"])
+            selected = Resource("functional_operation", attributes=(row["relation_fact_id"],))
+            joint_uses.append(UseRequirement(use_id, InputGroup("all", (Need(use_id, selected, mode="presence"),)),
+                "explicitly require both deck movements", required=False, functional_use_ids=(use.use_id,)))
+        constraint = JointConstraint("both", tuple(use.use_id for use in joint_uses), "all", "combined retrieval and send")
+        joint = SimpleNamespace(relations=RelationContext(tuple(joint_uses), (), constraints=(constraint,)))
+        for deck, fits in ((one_object, False), (two_objects, True)):
+            facts = normalize_function_uses(task, deck, binder.semantic_catalog, context=joint, **options)
+            self.assertTrue(all(u.self_condition is True for u in facts["uses"]))
+            self.assertEqual([u.joint_condition for u in facts["uses"]], [fits, fits])
+
+    def test_period_candidate_reaches_gate_without_printed_binding(self):
+        task, assets, graph, binder, decks, p = fixture()
+        assets.rule_authority = "locked_period_core"
+        assets.period_context = {"period_id": "test-period"}
+        assets.construction_rule_trace = None
+        assets.construction_rules = SimpleNamespace(
+            frontier_binding=lambda *args: None,
+            evaluate=lambda *args, **kwargs: {"status": "complete", "receipts": [], "pending": []},
+            record_quality=lambda *args: None,
+        )
+        with (patch("ygo_kito.build_pipeline.edit_candidates", return_value=rows_for(task, decks[:1])),
+              patch.object(binder, "bind", side_effect=AssertionError("printed binding")),
+              patch.object(binder, "reviewer", side_effect=AssertionError("printed review")),
+              patch.object(binder.semantic_catalog, "card", side_effect=AssertionError("printed profile"))):
+            result = fill_with_existing(session_for(task, graph), assets, role="build_optimizer", base=decks[0],
+                binding_provider=binder, text_reviewer=binder.reviewer, quality_policy=p, defer_engine=True)
+            gate = construction_gate(task, decks[0], assets, result["layer_evaluation"],
+                                     policy=p, quality=result["quality_evaluation"])
+        self.assertEqual(result["best_deck"], decks[0].to_dict())
+        self.assertEqual(gate["status"], "pending")
+        self.assertTrue(any(reason.startswith("card_effect_coverage_unresolved:") for reason in gate["reasons"]))
+
+    def test_copy_edit_reuses_unchanged_resources_and_function_pricing(self):
+        from ygo_kito import construction_layer_flow as flow, construction_quality as scoring
+
+        task, assets, graph, binder, decks, p = fixture()
+        assets.rows[4]['desc'] = '①：从自己卡组上面把3张卡送去墓地。'
+        adapter = ConstructionLayerAdapter(binder)
+        reuse = dict(specifications={}, projections={}, family_prices={})
+
+        def evaluate(deck, memo=None):
+            layer = dict(axis=dict(inventory=deck.to_dict(), task=task.to_dict(), logic=graph.to_dict()))
+            result, work, stop = adapter.evaluate_inventory(task, deck, layer, None,
+                policy=p, reuse=memo, should_stop=lambda: None)
+            self.assertIsNone(work)
+            self.assertIsNone(stop)
+            return result
+
+        evaluate(decks[1], reuse)
+        cold_work = reuse['projections']['resident'].data['work']
+        with (patch.object(flow, 'relation_index', wraps=flow.relation_index) as matching,
+              patch.object(scoring, '_price_family', wraps=scoring._price_family) as prices):
+            hot = evaluate(decks[2], reuse)
+            hot_work = reuse['projections']['resident'].data['work']
+            self.assertFalse(matching.called)
+            hot_price_count = prices.call_count
+            self.assertEqual(hot, evaluate(decks[2]))
+            self.assertLess(hot_price_count, prices.call_count - hot_price_count)
+            self.assertEqual(evaluate(decks[0], reuse), evaluate(decks[0]))
+            self.assertFalse(reuse['projections']['resident'].data['work']['incremental'])
+        self.assertTrue(hot_work['incremental'])
+        self.assertLess(hot_work['updates'], cold_work['updates'])
+        self.assertLess(hot_work['allocation_states'], cold_work['allocation_states'])
+
     def test_reference_numeric_boundaries_invalid_zero_and_static_cb_markers(self):
         from tests.test_construction_functional_quality import fixture as qfixture,use
         from ygo_kito.construction_layer_flow import NORMALIZATION_VERSION,functional_asset_version
@@ -218,7 +366,6 @@ class FunctionalFlowTests(unittest.TestCase):
         self.assertIn('candidate.stale_quality_evaluation.slot_ledger',saved['quality_migration']['rebind_paths'])
 
     def test_stale_reference_and_direct_consumers_require_current_normalization(self):
-        from ygo_kito.construction_learning import quality_order
         from ygo_kito.construction_progress import quality_policy
         task,assets,graph,binder,decks,p=fixture()
         p['pass']=dict(mode='reference_ratio',minimum_reference_ratio=.8,
@@ -230,8 +377,6 @@ class FunctionalFlowTests(unittest.TestCase):
         old['evaluation_id']=digest({k:v for k,v in old.items() if k!='evaluation_id'})
         with self.assertRaisesRegex(ContractError,'normalization'):
             construction_gate(task,decks[3],assets,values[3]['layer_evaluation'],policy=p,quality=old,reference_quality=values[3]['quality_evaluation'])
-        with self.assertRaisesRegex(ContractError,'normalization'):
-            quality_order(task,[dict(deck=decks[3].to_dict(),quality_evaluation=old)],[1.])
         candidate=dict(values[2],deck=decks[2].to_dict(),deck_sha256=digest(decks[2].to_dict()))
         state=dict(schema_version=3,task_sha256=task.sha256,logic_sha256=graph.sha256,status='optimizing',iteration=2,
             candidate_version=1,candidate=candidate,quality_policy=p,reference_evaluation=old,gate=None,
@@ -325,6 +470,12 @@ class FunctionalFlowTests(unittest.TestCase):
         self.assertTrue(q['complete']);self.assertEqual(q['score']['value'],1.)
         self.assertEqual(q['side_directions']['going_first']['resident'],[0.,0.])
         side={f['use_details'][u.use_id]['card_id']:u for u in f['uses'] if u.scope_id=='going_first'}
+        self.assertEqual(set(side) & {102, 103}, {102})
+        # Each alternative is legal alone. Read its function identity from a plan that actually uses it.
+        alternative = normalize_function_uses(replace(task, sizes={**task.sizes, 'side':1}),
+            replace(deck, side=(103,)), binder.semantic_catalog, policy=p, context=ctx)
+        side.update({alternative['use_details'][u.use_id]['card_id']: u for u in alternative['uses']
+                     if u.scope_id == 'going_first'})
         uses=tuple(UseRequirement('tool:'+str(c),InputGroup('all',(Need('tool:'+str(c),
             Resource('functional_operation',attributes=('catalog:'+str(c)+':1:op:0',)),mode='presence'),)),
             'explicit joint tools',required=False,functional_use_ids=(side[c].use_id.removesuffix(':going_first'),)) for c in (102,103))
@@ -567,6 +718,22 @@ class FunctionalFlowTests(unittest.TestCase):
         self.assertFalse(evaluated['complete'])
         checks = uncertain['use_details'][caller.use_id]['inventory_checks']['objects']['requirements'][0]['restriction_checks']
         self.assertTrue(all('但可以用指定效果召唤' in c['restriction']['source'] for c in checks))
+
+        assets.rows[3]['desc'] = '「指定之门」的效果才能特殊召唤。' + trigger
+        constrained = normalize_function_uses(task, deck, binder.semantic_catalog, policy=p, context=ctx)
+        result = evaluate_functional_quality(layers, policy=p, facts=constrained)
+        self.assertEqual(next(r for r in result['hard_requirements'] if r['requirement_id'] == 'summon-recipient')['status'],
+                         'unknown')
+        checks = constrained['use_details'][caller.use_id]['inventory_checks']['objects']['unknown_restrictions']
+        self.assertEqual([c['restriction']['kind'] for c in checks], ['special_summon_condition'])
+
+        assets.rows[3]['desc'] = '这张卡不能从墓地特殊召唤。' + trigger
+        grave_blocked = normalize_function_uses(task, deck, binder.semantic_catalog, policy=p, context=ctx)
+        result = evaluate_functional_quality(layers, policy=p, facts=grave_blocked)
+        self.assertEqual(next(r for r in result['hard_requirements'] if r['requirement_id'] == 'summon-recipient')['status'],
+                         'failed')
+        checks = grave_blocked['use_details'][caller.use_id]['inventory_checks']['objects']['requirements'][0]['restriction_checks']
+        self.assertEqual([c['contract']['from_zones'] for c in checks], [['grave']])
 
     def test_conditional_fusion_material_reaches_evaluation_without_global_exclusion(self):
         from ygo_kito.construction_relations import InputGroup, Need, RelationContext, RelationFact, Resource, UseRequirement
@@ -1134,6 +1301,32 @@ class FunctionalFlowTests(unittest.TestCase):
         isolated = normalize_function_uses(task, side_only, binder.semantic_catalog, policy=p, context=ctx)
         self.assertIs(next(r for r in isolated['hard_requirements'] if r['requirement_id'] == 'reuse')['condition'], False)
 
+    def test_forced_self_destruction_only_withdraws_later_field_use(self):
+        from ygo_kito.construction_layer_flow import _bind_mandatory_impacts
+        from ygo_kito.construction_relations import InputGroup, Need, Resource, UseRequirement, JointConstraint, RelationContext
+        from tests.test_construction_functional_quality import fixture as qfixture, use
+
+        source = use('trigger', family='destroy', contributes=False)
+        target = use('draw', family='draw')
+        layer, facts = qfixture([source, target])
+        operation = dict(own_destruction=True, mandatory_trigger=True, subject='this_card')
+        facts.update(coverage_details={}, unpriced_effects=[], use_details={
+            'trigger': dict(restrictions=[], semantics={'kind': 'destroy'}, operation=operation),
+            'draw': dict(restrictions=[], semantics={'kind': 'draw'}, trigger={'zone': 'field'})})
+        requirements = tuple(UseRequirement(k, InputGroup('all', (Need(k, Resource(k)),)),
+                             'effect order', functional_use_ids=(k,)) for k in ('trigger', 'draw'))
+        order = JointConstraint('sequence', ('trigger', 'draw'), 'before', 'effect order')
+        context = SimpleNamespace(relations=RelationContext(requirements, constraints=(order,)))
+        p = policy()
+        p['pass'] = p.pop('pass_')
+        for forced, ctx, expected in ((True, context, 0.), (False, context, 1.), (True, None, 1.)):
+            operation['mandatory_trigger'] = forced
+            facts['impacts'] = []
+            _bind_mandatory_impacts(facts, ctx, lambda key, value, reason, evidence: value)
+            result = evaluate_functional_quality(layer, policy=p, facts=facts)
+            self.assertEqual(result['score']['value'], expected)
+            self.assertEqual(result['stages']['P']['lower'], 1.)
+
     def test_mandatory_restriction_mapping_obeys_whole_turn_and_known_order(self):
         from ygo_kito.construction_layer_flow import _bind_mandatory_impacts
         from ygo_kito.construction_relations import InputGroup, Need, Resource, UseRequirement, JointConstraint, RelationContext
@@ -1161,6 +1354,39 @@ class FunctionalFlowTests(unittest.TestCase):
         arranged=evaluate_functional_quality(layer,policy=p,facts=facts)
         self.assertEqual(arranged['score']['value'],2.)
         self.assertTrue(arranged['complete'])
+
+    def test_unknown_summon_choice_cannot_activate_a_later_restriction(self):
+        from ygo_kito.construction_layer_flow import _bind_mandatory_impacts
+        from ygo_kito.construction_relations import InputGroup, Need, Resource, UseRequirement, JointConstraint, RelationContext
+        from tests.test_construction_functional_quality import fixture as qfixture, use
+
+        layer, facts = qfixture([use("lock", family="draw"), use("summon", family="fusion")])
+        rule = dict(kind="cannot_special_summon", scope="player",
+                    source="这个效果的发动后，直到下次的自己回合的结束时自己不是水属性怪兽不能特殊召唤")
+        facts.update(coverage_details={}, card_properties={"20": {"attribute": 2}, "21": {"attribute": 32}},
+                     use_details={"lock": dict(restrictions=[rule], semantics={"kind": "draw"}),
+                                  "summon": dict(restrictions=[], semantics={"kind": "fusion_summon"},
+                                                 summoned_card_ids=(20, 21))})
+
+        def condition(key, value, reason, evidence):
+            if value is not None:
+                return value
+            facts["variables"][key] = None
+            return key
+
+        requirements = tuple(UseRequirement(k, InputGroup("all", (Need(k, Resource(k)),)),
+                             "sourced order", functional_use_ids=(k,)) for k in ("lock", "summon"))
+        p = policy()
+        p["pass"] = p.pop("pass_")
+        for ordered, expected in (((), (2., 2.)), (("summon", "lock"), (2., 2.)), (("lock", "summon"), (1., 2.))):
+            with self.subTest(order=ordered):
+                order = (JointConstraint("order", ordered, "before", "reviewed"),) if ordered else ()
+                context = SimpleNamespace(relations=RelationContext(requirements, constraints=order))
+                facts["impacts"] = []
+                _bind_mandatory_impacts(facts, context, condition)
+                normalized = {key: value for key, value in facts.items() if key != "card_properties"}
+                score = evaluate_functional_quality(layer, policy=p, facts=normalized)["score"]
+                self.assertEqual((score["lower"], score["upper"]), expected)
 
     def test_printed_processing_order_does_not_cross_cards_with_equal_local_block_ids(self):
         from ygo_kito.construction_layer_flow import _bind_mandatory_impacts
@@ -1282,11 +1508,11 @@ class FunctionalFlowTests(unittest.TestCase):
         self.assertTrue(all('side:3:1' in v['excluded_source_ids'] for v in facts['side_contexts'].values()))
         self.assertTrue(all(u.self_condition is False for u in facts['uses']))
     def test_quality_order_and_labels_use_final_score_without_a_model(self):
-        from ygo_kito.construction_learning import quality_order, candidate_pairs, validate_pair, SOURCE
+        from ygo_kito.construction_learning import candidate_pairs, validate_pair, SOURCE
         task, _, _, result = functional_fill()
-        contexts = sorted(result['portfolio'], key=lambda row: row['candidate_index'])
-        order = quality_order(task, contexts, [100., 10., 0.])
-        self.assertEqual(order, [2, 1, 0])
+        contexts = result['learning_candidates']
+        winner = max(contexts, key=lambda row: row['quality_evaluation']['score']['value'])
+        self.assertEqual(result['best_deck'], winner['deck'])
         for pair in candidate_pairs(task, result['learning_candidates']):
             validate_pair(task, pair)
             self.assertEqual(pair['source'], SOURCE)
@@ -1340,21 +1566,13 @@ class FunctionalFlowTests(unittest.TestCase):
         with patch('ygo_kito.build_pipeline._goal_candidates', side_effect=AssertionError('no new candidates')), \
              patch('ygo_kito.construction_fill.build_axis_skeleton', side_effect=AssertionError('no new skeleton')):
             final = construction_cycle(session, assets, providers, **options, quality_evidence=review)
-        self.assertEqual(roles, ['build_goal', 'build_optimizer'])
+        self.assertEqual(roles, ['build_goal'])
         self.assertTrue(final['construction_passed'])
         self.assertEqual(final['continuation']['iteration'], 1)
         self.assertEqual(final['continuation']['candidate_cursor'], state['candidate_cursor'])
         self.assertEqual(final['best']['deck'], decks[3].to_dict())
         self.assertFalse(final['basic_cb']['execution_authorized'])
-        from ygo_kito.construction_candidates import select_retained
-        lower = final['retained_candidates'][-1]
-        with self.assertRaisesRegex(ContractError, 'preference'):
-            select_retained(final, lower, assets=assets, selection=dict(source='updated_model_with_quality_order',
-                candidate_deck_sha256=digest(lower['deck'])))
-        wrong_task=deepcopy(final['best']);wrong_task['construction_gate']['task_sha256']='another-task'
-        with self.assertRaisesRegex(ContractError,'task'):
-            select_retained(final,wrong_task,assets=assets,selection=dict(source='updated_model_with_quality_order',
-                candidate_deck_sha256=digest(wrong_task['deck'])))
+        self.assertFalse(final['retained_candidates'])
         from ygo_kito.course_admission_policy import CourseAdmissionPolicy
         course = SimpleNamespace(construction=final, models=SimpleNamespace(kernel=SimpleNamespace(source_binding={'construction_quality_policy': p})))
         receipt = CourseAdmissionPolicy(course).record_completed_construction(task=task,
@@ -1395,20 +1613,24 @@ class FunctionalFlowTests(unittest.TestCase):
             construction_gate(task, decks[2], assets, result[2]['layer_evaluation'], policy=p,
                 quality=result[2]['quality_evaluation'], reference_quality=result[1]['quality_evaluation'])
 
-    def test_fill_evaluates_four_before_retaining_three(self):
-        task, assets, graph, binder, decks, p = fixture()
-        session = session_for(task, graph)
-        with patch('ygo_kito.build_pipeline.edit_candidates', return_value=rows_for(task, decks)):
-            result = fill_with_existing(session, assets, role='build_optimizer', base=decks[0],
-                binding_provider=binder, text_reviewer=binder.reviewer, verifier=None, defer_engine=True,
-                quality_policy=p, quality_evidence=reviewed(binder.semantic_catalog, p))
+    def test_fill_evaluates_four_and_retains_only_the_winner(self):
+        _, _, decks, result = functional_fill()
         self.assertEqual(result['best_deck'], decks[3].to_dict())
-        self.assertEqual(len(result['portfolio']), 3)
-        self.assertEqual(len(result['learning_candidates']), 4)
-        self.assertTrue(all(r['quality_evaluation']['deck_sha256'] == digest(r['deck']) for r in result['portfolio']))
-        evaluations={r['quality_evaluation']['evaluation_id'] for r in result['learning_candidates']}
-        self.assertTrue(all(r['quality_evaluation_id'] in evaluations for r in result['candidate_trace']['candidates']))
-        self.assertTrue(all('quality_evaluation' not in r for r in result['candidate_trace']['candidates']))
+        winner, = result['portfolio']
+        self.assertEqual(winner['deck'], result['best_deck'])
+        self.assertEqual(winner['quality_evaluation'], result['quality_evaluation'])
+        contexts = result['learning_candidates']
+        self.assertCountEqual([row['deck'] for row in contexts], [deck.to_dict() for deck in decks])
+        evaluations = {}
+        for row in contexts:
+            key = digest(row['deck'])
+            self.assertEqual(row['quality_evaluation']['deck_sha256'], key)
+            evaluations[key] = row['quality_evaluation']['evaluation_id']
+        self.assertEqual(len(set(evaluations.values())), len(decks))
+        trace = result['candidate_trace']['candidates']
+        self.assertCountEqual([(digest(row['recognition_inventory']), row['quality_evaluation_id']) for row in trace],
+            evaluations.items())
+        self.assertTrue(all('quality_evaluation' not in row for row in trace))
         json.dumps(result)
 
     def test_fill_pending_json_resumes_without_generation_or_truncation(self):
@@ -1456,16 +1678,37 @@ class FunctionalFlowTests(unittest.TestCase):
 
     def test_identity_ignores_graph_names_and_keeps_real_operations(self):
         task, assets, graph, binder, decks, p = fixture()
-        assets.rows[2]["desc"] = "①：自己从卡组上面把3张卡送去墓地。自己从卡组抽1张。"
-        facts = normalize_function_uses(task, decks[2], binder.semantic_catalog, policy=p)
-        self.assertEqual(len({u.score_family_id for u in facts["uses"]}), 2)
-        self.assertEqual({s for u in facts["uses"] for s in u.source_ids}, {"main:2:1", "main:2:2"})
+        deck = decks[2]
         renamed = replace(graph, logic_id="another-display-name")
         adapter = ConstructionLayerAdapter(binder)
-        row = rows_for(task, [decks[2]])
-        a = adapter.evaluate(task, graph, row, {0: binder(graph, task, decks[2])}, [0], policy=p)[1][0]
-        b = adapter.evaluate(task, renamed, row, {0: binder(renamed, task, decks[2])}, [0], policy=p)[1][0]
-        self.assertEqual(a["quality_evaluation"]["facts_sha256"], b["quality_evaluation"]["facts_sha256"])
+        row = rows_for(task, [deck])
+        for kind, second in (("draw", "自己从卡组抽1张。"), ("search", "从卡组把1张「fixture-4」加入手卡。")):
+            with self.subTest(kind=kind):
+                assets.rows[2]["desc"] = "①：自己主要阶段才能发动。从自己卡组上面把3张卡送去墓地。那之后，" + second
+                facts = normalize_function_uses(task, deck, binder.semantic_catalog, policy=p)
+                uses = facts["uses"]
+                self.assertEqual([facts["use_details"][use.use_id]["semantics"]["kind"] for use in uses],
+                                 ["send_grave", kind])
+                self.assertEqual(len({use.score_family_id for use in uses}), 2)
+                self.assertTrue(all(use.source_ids == ("main:2:1", "main:2:2") for use in uses))
+                original, display_renamed = [
+                    adapter.evaluate(task, logic, row, {0: binder(logic, task, deck)}, [0],
+                                     policy=p)[1][0]["quality_evaluation"]
+                    for logic in (graph, renamed)
+                ]
+                self.assertEqual(original["facts_sha256"], display_renamed["facts_sha256"])
+                self.assertAlmostEqual(original["score"]["value"], 2 * log2(2.9))
+
+    def test_synonymous_draw_uses_share_each_physical_source(self):
+        task, assets, graph, binder, decks, p = fixture()
+        assets.rows[2]["desc"] = "①：自己主要阶段才能发动。自己从卡组抽1张。②：自己主要阶段才能发动。自己抽2张卡。"
+        deck = decks[2]
+        facts = normalize_function_uses(task, deck, binder.semantic_catalog, policy=p)
+        first, second = facts["uses"]
+        self.assertEqual(first.score_family_id, second.score_family_id)
+        adapter = ConstructionLayerAdapter(binder)
+        result = adapter.evaluate(task, graph, rows_for(task, [deck]), {0: binder(graph, task, deck)}, [0], policy=p)[1][0]
+        self.assertAlmostEqual(result["quality_evaluation"]["score"]["value"], log2(2.9))
 
     def test_complete_cost_fails_without_partial_credit_or_optional_hard_requirement(self):
         task, assets, _, binder, decks, p = fixture()

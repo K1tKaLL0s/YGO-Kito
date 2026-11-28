@@ -12,9 +12,16 @@ from pathlib import Path
 import json
 import re
 
-from .build_contracts import DeckParts, digest
+from .build_contracts import DeckParts, ZONES, digest
+from .card_identity import rule_name_id
 from .effect_mechanisms import EXTRA_TYPES, RACES, MechanismCatalog
 from .validation import ContractError
+
+
+_SPECIAL_SUMMON_ACTIONS = frozenset({
+    'special_summon', 'fusion_summon', 'synchro_summon', 'xyz_summon',
+    'link_summon', 'ritual_summon', 'pendulum_summon',
+})
 
 
 def selector(text):
@@ -40,7 +47,9 @@ def selector(text):
     name=None
     while text:
         before=text
-        level = re.match(r"(\d+)星(?P<bound>以上|以下)?(?:的)?", text)
+        level = re.match(r"(\d+)星(?P<bound>以上|以下|以外)?(?:的)?", text)
+        rank = re.match(r'(\d+)阶(?:的)?', text)
+        link = re.match(r'连接(\d+)(?:的)?', text)
         attribute=re.match(r'(地|水|炎|风|光|暗|神)属性(?:的)?',text)
         stat=re.match(r'(攻击力|守备力)(\d+)(以上|以下)(?:的)?',text)
         quoted=re.match(r'「([^」]+)」',text)
@@ -48,10 +57,19 @@ def selector(text):
         race=next((r for r in RACES if text.startswith(r)),None)
         if position and 'face_up' not in query:
             query['face_up']=position[1]=='表侧';text=text[position.end():]
-        elif level and not ('level' in query or 'level_between' in query):
+        elif level and not {'level', 'level_between', 'exclude_level'} & query.keys():
             value=int(level[1]);bound=level['bound']
-            query['level_between' if bound else 'level']=([value,13] if bound=='以上' else [1,value]) if bound else value
+            if bound == '以外':
+                if not 1 <= value <= 255:
+                    return None
+                query['exclude_level'] = value
+            else:
+                query['level_between' if bound else 'level']=([value,13] if bound=='以上' else [1,value]) if bound else value
             text=text[level.end():]
+        elif rank and 'rank' not in query:
+            query['rank']=int(rank[1]);text=text[rank.end():]
+        elif link and 'link_rating' not in query:
+            query['link_rating']=int(link[1]);text=text[link.end():]
         elif attribute and 'attribute_any' not in query:
             query['attribute_any']={'地':1,'水':2,'炎':4,'风':8,'光':16,'暗':32,'神':64}[attribute[1]]
             text=text[attribute.end():]
@@ -68,6 +86,7 @@ def selector(text):
     types = {'怪兽':1, '魔法卡':2, '陷阱卡':4, '魔法·陷阱卡':6, '卡':0, '':0,
         '效果怪兽':0x21,'通常怪兽':0x11,'融合怪兽':0x41,'同调怪兽':0x2001,
         '超量怪兽':0x800001,'连接怪兽':0x4000001,'灵摆怪兽':0x1000001,'仪式怪兽':0x81,
+        '灵魂怪兽':0x201,'同盟怪兽':0x401,'二重怪兽':0x801,'反转怪兽':0x200001,'卡通怪兽':0x400001,
         '场地魔法卡':0x80002,'装备魔法卡':0x40002,'速攻魔法卡':0x10002}
     if text not in types or not query and text == '':
         if text or name is None:return None
@@ -83,7 +102,7 @@ def query_supported(query):
     if set(query) <= {'selector','face_up'} and query.get('selector') != '卡':
         return False
     strings = {'selector', 'exact_name', 'name_contains', 'exclude_name', 'mentions_name'}
-    numbers = {'level', 'setcode', 'type', 'race', 'type_all', 'race_any', 'attribute_any',
+    numbers = {'level', 'exclude_level', 'rank', 'link_rating', 'setcode', 'type', 'race', 'type_all', 'race_any', 'attribute_any',
                'atk_min','atk_max','def_min','def_max'}
     if set(query) - strings - numbers - {'predicate', 'level_between', 'face_up', 'any'}:
         return False
@@ -92,6 +111,8 @@ def query_supported(query):
         return False
     if any(not isinstance(query[k], str) for k in strings & query.keys()) or any(
             type(query[k]) is not int for k in numbers & query.keys()):
+        return False
+    if 'exclude_level' in query and not 1 <= query['exclude_level'] <= 255:
         return False
     if 'face_up' in query and type(query['face_up']) is not bool:
         return False
@@ -126,20 +147,71 @@ def matches(row, query):
         # effect mentioning or searching another archetype does not do so.
         aliases=re.findall(r'规则上也?当作「([^」]+)」',row.get('desc',''))
         if not any(query['name_contains'] in name for name in aliases):return False
+    card_type = row.get('type', 0)
+    has_rank_or_link = card_type & (0x800000 | 0x4000000)
     if 'level' in query and row.get('level', 0) & 255 != query['level']:return False
-    if ('level' in query or 'level_between' in query) and row.get('type',0)&(0x800000|0x4000000):return False
+    if ('level' in query or 'level_between' in query) and has_rank_or_link:return False
+    # The CDB reuses the level column for Xyz rank and Link rating.
+    if 'exclude_level' in query and card_type & 1 and not has_rank_or_link:
+        level = max(1, row.get('level', 0) & 255)
+        if level == query['exclude_level']:
+            return False
+    for field, kind in (('rank', 0x800000), ('link_rating', 0x4000000)):
+        if field in query and (not card_type & kind or row.get('level', 0) & 255 != query[field]):
+            return False
     for stat in ('atk','def'):
         value=row.get(stat)
         if value is not None and value>=0:
             if stat+'_min' in query and value<query[stat+'_min']:return False
             if stat+'_max' in query and value>query[stat+'_max']:return False
-    if not all(key not in query or bool(row.get(key, 0) & query[key]) for key in ('type','race')):
+    if 'type' in query:
+        t_mask = query['type']
+        if t_mask in (1, 2, 3, 4, 5, 6, 7):
+            if not (card_type & t_mask):
+                return False
+        else:
+            # Defend against any compound/subtype mask outside base types {1..7}
+            # silently matching via base-type bit overlap.
+            if (card_type & t_mask) != t_mask:
+                return False
+    if 'race' in query and not (row.get('race', 0) & query['race']):
         return False
     from .build_semantics import matches as predicate_matches
     for key in ('type_all', 'race_any', 'attribute_any', 'level_between'):
         if key in query and not predicate_matches(row, {'field':key,'value':query[key]}):
             return False
     return 'predicate' not in query or predicate_matches(row, query['predicate'])
+
+
+def printed_extra_material_slots(row):
+    """Read complete standard material slots through the existing selectors."""
+    source = row.get('desc', '').partition('\n')[0].strip().rstrip('。')
+    card_type = row.get('type', 0)
+    if card_type & 0x40:
+        parts = re.split(r'\s*[＋+]\s*', source)
+        queries = [selector(part) for part in parts]
+        simple_fields = {'selector', 'type', 'name_contains', 'attribute_any', 'race'}
+        if len(parts) > 1 and all(query and query.get('type') == 1 and query.keys() <= simple_fields
+                                  for query in queries):
+            return [dict(selector_query=query, count=1, source=part, summon_type='fusion')
+                    for part, query in zip(parts, queries)]
+    if card_type & 0x800000:
+        clause = re.fullmatch(r'(?P<selector>.+?)\s*[×x](?P<count>[2-9])(?:只)?(?:以上)?', source)
+        if clause:
+            query = selector(clause['selector'])
+            if query_supported(query):
+                return [dict(selector_query=query, count=int(clause['count']), source=source, summon_type='xyz')]
+    if card_type & 0x4000000:
+        clause = re.fullmatch(r'包含(?P<selector>.+?)在内的怪兽(?P<count>[2-6])只(?:以上)?', source)
+        if clause:
+            selected = clause['selector']
+            ratings = re.fullmatch(r'((?:\d+(?:星|阶)|连接\d+)(?:[·、](?:\d+(?:星|阶)|连接\d+))+)的怪兽', selected)
+            query = dict(any=[selector(part + '怪兽') for part in re.split('[·、]', ratings[1])],
+                         selector=selected) if ratings else selector(selected)
+            if query_supported(query):
+                return [dict(selector_query=query, count=1, source=source, summon_type='link'),
+                        dict(selector_query={'type': 1}, count=int(clause['count'])-1, source=source, summon_type='link')]
+    return []
 
 
 def printed_link_material(row):
@@ -179,6 +251,15 @@ def archetype_names(database_commit, cards_sha256):
         raise ContractError('locked archetype registry is missing or invalid') from error
 
 
+def asset_archetype_names(assets):
+    receipt = assets.receipt
+    commits = receipt.get('source_commits') or {}
+    # The engine version alone does not identify the card database.
+    if 'database' in commits or 'source_lock_sha256' in receipt:
+        return archetype_names(commits.get('database'), receipt.get('resources', {}).get('cards'))
+    return getattr(assets, 'set_names', {}), None
+
+
 _MOVE_ZONES = r'(?:额外卡组|融合卡组|手卡|卡组|墓地|场上|除外状态)(?:[·、／/](?:手卡|卡组|墓地|场上|除外状态))*'
 _MOVE_ACTION = r'送去墓地|加入手卡|特殊召唤|通常召唤|上级召唤|除外|解放|返回卡组|回到卡组|返回额外卡组|回到额外卡组|返回手卡|回到手卡|给对方观看'
 _MOVE = re.compile(r"(?:从|把|将)(?P<owner>自己|对方|双方)?(?:的)?(?P<zone>"+_MOVE_ZONES+r")(?:的)?(?:把|将|选)?"
@@ -189,16 +270,35 @@ _MOVE_POSTFIX = re.compile(r'(?:把|将|选)(?P<selection>.+?)从(?P<owner>自�
 
 def requirement(source, category):
     original_source = source
+    if category == 'operations' and '表侧表示加入' in source:
+        alternate_destination = re.fullmatch(
+            r'(?:(?:攻击|守备)表示[：:])?从(?:自己的?)?卡组选(\d+)[只张](.+?)表侧表示加入(?:自己的?)?额外卡组或送去墓地',
+            source)
+        if alternate_destination:
+            query = selector(alternate_destination[2])
+            quantity = int(alternate_destination[1])
+            if quantity > 0 and query_supported(query):
+                return dict(query=query, minimum=quantity, source=original_source,
+                    origin='deck', origins=['deck'], owner='self', category=category,
+                    action='加入额外卡组或送去墓地', actions=['加入额外卡组','送去墓地'])
     normal = re.fullmatch(r'(?:可以)?(?:自己)?(?:把|将)(\d+只[^。；，]*怪兽)(?:通常)?召唤', source)
     if normal and category == 'operations':
         source = '从手卡把' + normal[1] + '通常召唤'
     either = re.fullmatch(r'从(?:自己)?手卡(?:以及|和)自己场上的表侧表示怪兽之中(?:把|将)(\d+只.+?怪兽)除外', source)
     if either:
         source = '从手卡·场上把' + either[1] + '除外'
+    faceup_send = re.fullmatch(r'从(?:自己)?手卡(?:以及|和)自己场上的表侧表示的卡之中'
+        r'(?P<instruction>(?:选|把|将)\d+张[^。；，]+送去墓地)', source)
+    if faceup_send:
+        source = '从手卡·场上' + faceup_send['instruction']
     if source.endswith('特殊召唤'):
         source = re.sub(r'(?:当作|作为)(?:融合|同调|超量|连接|仪式)召唤(?:处理)?', '', source)
         source = re.sub(r'^除效果怪兽外的(\d+只)(?=.+从(?:自己)?(?:的)?额外卡组特殊召唤$)',
                         r'把\1除效果怪兽外的', source)
+    selected_discard = (re.fullmatch(r'从(?:自己的?)?手卡(?:丢弃|舍弃)(\d+[只张][^。；，]+)', source)
+                        if category == 'costs' else None)
+    if selected_discard:
+        source = '从手卡把' + selected_discard[1] + '送去墓地'
     match = _MOVE.fullmatch(source) or _MOVE_POSTFIX.fullmatch(source)
     if not match:
         discard = re.fullmatch(r"(?:丢弃|舍弃)(\d+)张手卡", source)
@@ -227,8 +327,9 @@ def requirement(source, category):
     return dict(query=query, minimum=quantities[0], source=original_source,
                 origin=origins[0] if len(origins)==1 else 'choice', origins=origins,
                 owner={'自己':'self','对方':'opponent','双方':'both',None:'self'}[match['owner']],
-                category=category, action=match['action'], actions=match['action'].split('或'),
-                **({'origin_states': {'field': 'face_up'}} if either else {}),
+                category=category, action='丢弃' if selected_discard else match['action'],
+                actions=['丢弃'] if selected_discard else match['action'].split('或'),
+                **({'origin_states': {'field': 'face_up'}} if either or faceup_send else {}),
                 **({'exclude_source_copy':True} if other else {}))
 
 
@@ -249,6 +350,68 @@ def effect_matches(record, tags):
     return True
 
 
+def qualified_effect_node(node):
+    return getattr(node, 'requirements', None) is not None or (
+        any(t.dimension in ('field', 'race') for t in node.tags)
+        and any(t.dimension in ('effect', 'effect_type') for t in node.tags))
+
+
+def _operation_matches_tag(record, operation, tag):
+    from .effect_blocks import LABELS
+
+    kind = operation['kind']
+    if tag.dimension == 'effect_type':
+        return kind == tag.value
+    if tag.value == '卡组送墓':
+        return kind in ('mill', 'send_grave') and operation.get('from_zones') == ['deck']
+    if tag.value == '墓地融合':
+        return kind == 'fusion_summon' and record['trigger'].get('event') == 'sent_to_grave'
+    block_id = operation.get('block_id', '')
+    return any(
+        (block_id == b['block_id'] or block_id.startswith(b['block_id'] + ':'))
+        and b['tag']['value'] == tag.value
+        for b in record.get('block_view', {}).get('blocks', ())
+    ) or LABELS.get(kind) == tag.value
+
+
+def _printed_setcode(query, code):
+    if query.get('setcode') == code:
+        return True
+    predicate = query.get('predicate') or {}
+    if predicate == {'field': 'setcode', 'value': code}:
+        return True
+    children = predicate.get('all', ()) or predicate.get('any', ())
+    return any(_printed_setcode({'predicate': child}, code) for child in children) or any(
+        _printed_setcode(child, code) for child in query.get('any', ()))
+
+
+def _activation_target(record, operation, *, availability_timing=None):
+    reference = operation.get('target_ref')
+    if type(reference) is int and 0 <= reference < len(record['targets']):
+        target = record['targets'][reference]
+        if (target.get('timing') == 'activation'
+                and (availability_timing is None or target.get('availability_timing') == availability_timing)):
+            return target
+    return None
+
+
+def _has_self_grave_payment(record):
+    return any(cost.get("subject") == "this_card" and cost.get("requires_arrival")
+               and cost["kind"] == "send_grave" and cost.get("to_zone") == "grave"
+               for cost in record["costs"])
+
+
+def _processing_activation_source(record):
+    query = {'predicate': {'field': 'card_ids', 'value': [record['card_id']]}}
+    source = 'activation source: ' + record['source_text']
+    return dict(query=query, minimum=1, origin='field', owner='self', category='source', source=source)
+
+
+def _field_source_needs_reservation(record, requirements):
+    return record.get('trigger', {}).get('zone') == 'field' and all(
+        'field' not in req.get('origins', (req['origin'],)) for req in requirements)
+
+
 class InventoryDependencies:
     def __init__(self, catalog, *, requirement_limit=1024):
         self.catalog = catalog
@@ -256,19 +419,127 @@ class InventoryDependencies:
         self.requirement_limit = requirement_limit
         self._specifications = {}
         self._processing = {}
-        self.set_names=getattr(catalog.assets,'set_names',{})
-        self.registry_source=None
-        commits=catalog.assets.receipt.get('source_commits')
-        self.strict_names=bool(self.set_names or commits)
-        if commits:
-            self.set_names,self.registry_source=archetype_names(
-                commits.get('database'),catalog.assets.receipt['resources']['cards'])
+        self.native_execution_contracts = {}
+        self.native_fusion_stock = {}
+        self.native_summon_stock = {}
+        self.set_names, self.registry_source = asset_archetype_names(catalog.assets)
+        self.strict_names = bool(self.set_names or self.registry_source)
+
+    def holder_matches(self, code, node, fact_tags=None):
+        from .build_semantics import matches as public_matches
+
+        for tag in node.tags:
+            if tag.dimension not in ('field', 'race'):
+                continue
+            fact = (fact_tags or {}).get(tag)
+            if fact is not None:
+                field, value = fact.field, fact.value
+            else:
+                field = 'setcode' if tag.dimension == 'field' else 'race_any'
+                prefix = field + ':'
+                if tag.value.startswith(prefix):
+                    try:
+                        value = int(tag.value.removeprefix(prefix), 16)
+                    except ValueError:
+                        return False
+                else:
+                    value = (self.set_names if field == 'setcode' else RACES).get(tag.value)
+            if not value or not public_matches(self.rows[code], dict(field=field, value=value)):
+                return False
+        return True
+
+    def draft_matches(self, code, node, *, records=None, fact_tags=None):
+        """Return exact effect/operation pairs that support one draft node."""
+        from .effect_records import operation_record
+
+        tags = tuple(t for t in node.tags if t.dimension in ('effect', 'effect_type'))
+        if not tags or not self.holder_matches(code, node, fact_tags):
+            return ()
+        requirements = getattr(node, 'requirements', None)
+        records = self.catalog.effect_records(code) if records is None else records
+        hits = []
+        if requirements is not None and requirements.reason == 'cost':
+            for record in records:
+                branches = record.get('branch_records') or {None: record}
+                for branch in branches.values():
+                    scoped = dict(record, **branch) if branch is not record else record
+                    for block in scoped['block_view'].get('cost_blocks', ()):
+                        operation = dict(block['qualifiers'], kind=block['kind'], source=block['source'],
+                                         block_id=block['block_id'], reason='cost')
+                        if (all(_operation_matches_tag(scoped, operation, tag) for tag in tags)
+                                and self._draft_requirements(scoped, operation, requirements)):
+                            hits.append((scoped, operation))
+            return tuple(hits)
+        for record in records:
+            branches = record.get('branch_records')
+            for operation in record['operations']:
+                if operation.get('reason') != 'effect':
+                    continue
+                scope = branches.get(operation.get('choice')) if branches else record
+                if scope is None or not _operation_matches_tag(scope, operation, tags[0]):
+                    continue
+                scoped = operation_record(record, operation)
+                if not all(any(op.get('reason') == 'effect' and _operation_matches_tag(scoped, op, tag)
+                               for op in scoped['operations']) for tag in tags[1:]):
+                    continue
+                if requirements is not None and not self._draft_requirements(scoped, operation, requirements):
+                    continue
+                hits.append((scoped, operation))
+        return tuple(hits)
+
+    def draft_operation_query(self, record, operation):
+        from .construction_theme import operation_query
+
+        query = operation_query(operation, self)
+        target_ref = operation.get('target_ref')
+        if query is None and type(target_ref) is int and 0 <= target_ref < len(record['targets']):
+            target = self.item_requirement(record['targets'][target_ref], 'targets')
+            query = target['query'] if target else None
+        return query
+
+    def draft_grave_domain(self, record, operation):
+        """Known own Deck-to-GY domain, including an unrestricted random mill."""
+        if (operation.get('reason') != 'effect' or operation.get('owner') not in ('self', 'both')
+                or 'deck' not in operation.get('from_zones', ()) or operation.get('to_zone') != 'grave'):
+            return None
+        query = self.draft_operation_query(record, operation)
+        return {} if query is None and operation.get('random') else query
+
+    def draft_grave_receiver(self, domain, receiver, record):
+        trigger = record['trigger']
+        return (trigger.get('event') == 'sent_to_grave'
+                and trigger.get('reason') in ('effect', 'not_applicable')
+                and (not domain or matches(self.rows[receiver], domain)))
+
+    def _draft_requirements(self, record, operation, demand):
+        trigger = record['trigger']
+        if (demand.from_zone and demand.from_zone not in operation.get('from_zones', ())
+                or demand.to_zone and demand.to_zone != operation.get('to_zone')
+                or demand.reason and demand.reason != operation.get('reason')
+                or demand.trigger and demand.trigger != trigger.get('event')
+                or demand.trigger_reason and demand.trigger_reason != trigger.get('reason')):
+            return False
+        if demand.selector_setcode:
+            query = self.draft_operation_query(record, operation)
+            if not query or not _printed_setcode(query, demand.selector_setcode):
+                return False
+        if demand.material_setcode:
+            materials = (*record.get('fusion_material_selection', {}).get('materials', ()),
+                         *(operation.get('materials') or ()), *record.get('printed_materials', ()))
+            queries = [row.get('selector_query') or
+                       ({'predicate': row['predicate']} if 'predicate' in row else
+                        {row['kind']: row['value']} if 'kind' in row and 'value' in row else {})
+                       for row in materials if isinstance(row, dict)]
+            if not any(_printed_setcode(self.resolve_query(query), demand.material_setcode) for query in queries):
+                return False
+        return True
 
     def resolve_query(self,query):
         query = deepcopy(query)
         if 'any' in query:query['any']=[self.resolve_query(q) for q in query['any']]
         types = {'monster':1, 'spell':2, 'trap':4, 'fusion':0x41, 'synchro':0x2001,
-                 'xyz':0x800001, 'link':0x4000001, 'ritual':0x81, 'pendulum':0x1000001}
+                 'xyz':0x800001, 'link':0x4000001, 'ritual':0x81, 'pendulum':0x1000001,
+                 'spirit':0x201, 'union':0x401, 'gemini':0x801, 'flip':0x200001, 'toon':0x400001}
         if isinstance(query.get('type'), str) and query['type'] in types:
             query['type_all'] = types[query.pop('type')]
         name=query.get('name_contains')
@@ -290,7 +561,7 @@ class InventoryDependencies:
         query = self.resolve_query(query) if query else None
         if not query_supported(query):
             return None
-        if parsed:
+        if parsed and "lua_target" not in item:
             if item.get('quantity') is not None and item['quantity'] != parsed['minimum']:
                 return None
             return dict(parsed, query=query, source=item.get('source',''),
@@ -298,22 +569,41 @@ class InventoryDependencies:
         origins = item.get('from_zones', item.get('zones', ()))
         quantity = item.get('quantity')
         if (type(quantity) is not int or quantity < 1 or not origins
-                or any(z not in ('hand','deck','grave','field','extra','banished','xyz_material') for z in origins)):
+                or any(z not in ('hand','deck','grave','field','extra','banished','xyz_material','pzone') for z in origins)):
             return None
         return dict(query=query, minimum=quantity, source=item.get('source',''), origin=origins[0] if len(origins)==1 else 'choice',origins=list(origins),
-                    owner=item.get('owner','unknown'), category=category)
+                    owner=item.get('owner','unknown'), category=category,
+                    **{k:item[k] for k in ('source_card_id','exclude_source_copy','lua_target','distinct_names') if k in item})
 
     @lru_cache(maxsize=256)
     def intrinsic_restrictions(self, code):
         from .construction_relations import _INTRINSIC_RESTRICTIONS, _restriction_contract
         # The card dictionary already observes special-summon prohibitions.
         # Its short source must be checked against the entire printed clause.
-        text = self.rows[code].get('desc', '').split('【怪兽效果】')[-1]
+        text = re.split(r'【怪兽(?:效果|描述)】', self.rows[code].get('desc', ''))[-1]
         prelude = re.split(r'[①②③④⑤⑥⑦⑧⑨⑩]\s*[：:]', text, maxsplit=1)[0]
         clauses = [s.strip() for s in re.split(r'[。\n]', prelude) if s.strip()]
         entry = self.catalog.effect_blocks(code)
+        exclusive_methods = {
+            block['source']: set(block.get('qualifiers', {}).get('from_zones', ()))
+            for view in entry['effects'] if view['scope'] == 'monster'
+            for block in (*view['description_blocks'], *view['procedure_blocks'])
+            if block['kind'] in ('summon_condition', 'special_summon')
+            and (re.search(r'才能(?:从(?:手卡|墓地|额外卡组))?特殊召唤$', block['source'])
+                 or re.fullmatch(r'(?:这张卡)?(?:只能|必须)[^。]+特殊召唤', block['source']))
+        }
         observed_rules = list(entry.get('card_restrictions', ()))
         for clause in clauses:
+            grave_lock = '这张卡不能从墓地特殊召唤'
+            if (clause == grave_lock or clause.startswith((grave_lock + '，', grave_lock + ','))) and not any(
+                    r['kind'] == 'cannot_special_summon_this_card' and r['source'] == grave_lock
+                    for r in observed_rules):
+                observed_rules.append(dict(kind='cannot_special_summon_this_card', scope='this_card',
+                    duration='intrinsic', condition='this_card_in_zone', from_zones=['grave'], source=grave_lock))
+            if clause in exclusive_methods and not any(
+                    rule['source'] == clause and _restriction_contract(rule) for rule in observed_rules):
+                observed_rules.append(dict(kind='special_summon_condition', scope='this_card', duration='intrinsic',
+                    condition='summon_method', source=clause, unknown=['summon_method_eligibility']))
             for word,kind in (('通常','normal'),('特殊','special')):
                 if re.fullmatch(r'(?:这张卡)?不能'+word+r'召唤(?:（盖放）|\(盖放\))?',clause):
                     observed_rules.append(dict(kind='cannot_'+kind+'_summon_this_card',scope='this_card',
@@ -325,8 +615,12 @@ class InventoryDependencies:
         understood = {r['source'].strip() for r in observed_rules if _restriction_contract(r)}
         understood.update(limit['source'].strip() for record in entry.get('source_records', ())
             for limit in record['count_limits'] if limit.get('status') == 'known')
-        if self.catalog.card(code).materials and entry.get('summon_material_source'):
+        if entry.get('summon_materials') and entry.get('summon_material_source'):
             understood.add(entry['summon_material_source'].strip())
+        complete_legacy_effect = any(
+            record['source_text'].strip() == text.strip() and record['effect_index'] == 0
+            and record.get('lua_source', {}).get('preselected_grave_summon_status') == 'bound'
+            for record in entry['source_records'])
         rules = []
         for observed in observed_rules:
             if observed['kind'] not in _INTRINSIC_RESTRICTIONS:
@@ -337,7 +631,16 @@ class InventoryDependencies:
                 rule.update(observed_source=rule['source'], source=full[0])
             elif len(full) != 1:
                 rule['unknown'] = ['complete_intrinsic_clause']
-            if any(s not in understood and s not in full for s in clauses):
+            known_grave_lock = (complete_legacy_effect and observed['kind'] == 'cannot_special_summon_this_card'
+                                and observed.get('from_zones') == ['grave'])
+            independent_methods = set()
+            if observed['kind'] == 'cannot_normal_summon_this_card':
+                independent_methods = exclusive_methods.keys()
+            elif observed.get('from_zones'):
+                independent_methods = {source for source, zones in exclusive_methods.items()
+                                       if zones and zones.isdisjoint(observed['from_zones'])}
+            if not known_grave_lock and any(
+                    s not in understood and s not in full and s not in independent_methods for s in clauses):
                 # A second sentence can qualify the first prohibition. Do not
                 # certify that first sentence while dropping its context.
                 rule.update(unknown=[*rule.get('unknown', ()), 'complete_intrinsic_context'], context_source=prelude)
@@ -359,8 +662,8 @@ class InventoryDependencies:
                  set() if material and target is not None else
                  {k for k in ('cannot_be_'+s+'_material' for s in ('fusion','synchro','xyz','link','ritual'))} if material else
                  {'cannot_normal_summon_this_card'} if action in ('normal_summon', 'tribute_summon', 'normal_set') else
-                 {'cannot_special_summon_this_card'} if action in ('special_summon', 'fusion_summon', 'synchro_summon',
-                     'xyz_summon', 'link_summon', 'ritual_summon', 'pendulum_summon') else set())
+                 {'cannot_special_summon_this_card', 'special_summon_condition'}
+                 if action in _SPECIAL_SUMMON_ACTIONS else set())
         if not kinds:
             return True, []
         origins = operation.get('from_zones', ()) if operation else (
@@ -374,6 +677,28 @@ class InventoryDependencies:
             if rule and not (material and target is None):
                 if action == 'normal_set' and not rule.get('includes_set'):
                     allowed = True
+                elif rule['condition'] == 'summon_method':
+                    zones = set(origins)
+                    history = req.get('summon_history') or {}
+                    if action == rule['summon_kind']:
+                        allowed = True
+                    elif zones and zones <= set(rule['from_zones']):
+                        allowed = False
+                    elif zones and not zones & set(rule['from_zones']):
+                        allowed = not rule['revive_limit'] or history.get('properly_summoned') is not False
+                elif rule['condition'] == 'summoned_this_turn':
+                    history = req.get('summon_history')
+                    if history is None or history.get('this_turn') is False:
+                        allowed = True
+                    else:
+                        previous = history.get('kind')
+                        prohibited = rule['summon_kind']
+                        special_methods = ('fusion_summon', 'synchro_summon', 'xyz_summon', 'link_summon',
+                                           'ritual_summon', 'pendulum_summon')
+                        if previous == prohibited or prohibited == 'special_summon' and previous in special_methods:
+                            allowed = False if history.get('this_turn') is True else None
+                        elif previous is not None and not (previous == 'special_summon' and prohibited in special_methods):
+                            allowed = True
                 elif rule.get('from_zones'):
                     zones, applies = set(origins), set(rule['from_zones'])
                     if zones and not zones & applies:
@@ -384,6 +709,10 @@ class InventoryDependencies:
                     # monster-zone state. Keep that state unresolved here.
                 else:
                     allowed = False
+            if allowed is False and action in _SPECIAL_SUMMON_ACTIONS and operation.get('ignore_summon_conditions') is True:
+                # The operation can bypass some summon checks. Its text alone
+                # does not establish that this recipient's restriction is bypassable.
+                allowed = None
             checks.append(dict(card_id=code, target_card_id=target, action=(summon_type or 'unknown')+'_material' if material else action,
                 from_zones=list(origins), controller=operation.get('controller'), allowed=allowed,
                 restriction=deepcopy(restriction), contract=rule))
@@ -394,6 +723,8 @@ class InventoryDependencies:
         event = record['trigger'].get('event')
         actions = ('normal_summon', 'special_summon') if event == 'normal_or_special_summon' else (
             (event,) if event in ('normal_summon', 'tribute_summon', 'special_summon') else ())
+        if record['trigger'].get('summon_kind') == 'pendulum_summon':
+            actions = ('pendulum_summon',)
         candidates = [self.candidate_status(code, dict(category='operations', operation={'kind':action}))
                       for action in actions]
         allowed = True if not candidates or any(s is True for s,_ in candidates) else (
@@ -402,10 +733,13 @@ class InventoryDependencies:
             shortfall=int(allowed is False), restriction_checks=[r for _,checks in candidates for r in checks],
             event=event, access_to_required_zone_verified=False)
 
-    @lru_cache(maxsize=256)
     def specs(self, code):
         if code in self._specifications:
             return self._specifications[code]
+        return self._catalog_specs(code)
+
+    @lru_cache(maxsize=256)
+    def _catalog_specs(self, code):
         profile = self.catalog.card(code)
         effects = []
         from .construction_relations import _INTRINSIC_RESTRICTIONS
@@ -454,12 +788,14 @@ class InventoryDependencies:
                     if rule not in record['card_restrictions']:
                         record['card_restrictions'].append(deepcopy(rule))
             requirements, unknown = [], []
+            required_processing = {block for op in record['operations'] for block in op.get('depends_on', ())}
             for category in ('costs','targets','operations'):
                 for item in record[category]:
                     if category=='operations' and item.get('outcome_requirement'):
                         requirements.append(dict(item['outcome_requirement'],category='outcome',operation=item,
                             source=item['source']))
-                    if category=='operations' and item.get('processing_role')=='auxiliary':
+                    if (category == 'operations' and item.get('processing_role') == 'auxiliary'
+                            and item['block_id'] not in required_processing):
                         continue
                     if category=='operations' and item.get('phase') in ('delayed','replacement'):
                         continue  # Its sourced result identity/timing is retained on the operation.
@@ -483,6 +819,9 @@ class InventoryDependencies:
                             **({'operation':item} if category=='operations' else {})))
                     else:
                         req['source'] = item.get('source','')
+                        if category == 'costs' and req.get('exclude_source_copy'):
+                            item.update(exclude_source_copy=True, source_card_id=code)
+                            req['source_card_id'] = code
                         if item.get('choice'):req['choice']=item['choice']
                         if category == 'operations':req['operation'] = item
                         requirements.append(req)
@@ -550,6 +889,10 @@ class InventoryDependencies:
         searching an operation sequence. The existing integer matcher assigns
         the remaining material slots after this card occupies one legal slot.
         """
+        if "fusion_stock_location" in record:
+            results = self.native_fusion_stock.get((tuple(deck.main), tuple(deck.extra)), {})
+            return results.get(record["effect_key"], dict(status="unknown", options=[], shortfall=0,
+                uncovered_targets=[], actual_duel_state_required=False))
         selection=record.get('fusion_material_selection')
         if not selection:
             return None
@@ -589,6 +932,214 @@ class InventoryDependencies:
             shortfall=0 if options or unresolved else 1,options=options,uncovered_targets=sorted(set(unresolved)),
             source=selection['source'],actual_duel_state_required=False)
 
+    def ritual_check(self, deck, code, record):
+        """Return native ritual summon stock results for a ritual spell record."""
+        if not any(op.get("ritual_stock_query") for op in record.get("operations", ())):
+            return None
+        results = self.native_summon_stock.get((tuple(deck.main), tuple(deck.extra)), {}).get("ritual", {})
+        hit = results.get(record["effect_key"])
+        if hit is None:
+            return dict(status="unknown", options=[], shortfall=0, uncovered_targets=[], actual_duel_state_required=False)
+        options = hit.get("options", ())
+        status = "inventory_present" if options else hit.get("status", "missing")
+        if status not in ("inventory_present", "unknown", "missing"):
+            status = "inventory_present" if options else "missing"
+        return dict(
+            status=status,
+            shortfall=0 if options else hit.get("shortfall", 1),
+            options=options,
+            uncovered_targets=hit.get("uncovered_targets", []),
+            actual_duel_state_required=bool(hit.get("actual_duel_state_required", False)),
+        )
+
+    def simultaneous_processing(self, deck, record, selected=None, *, card_id=None):
+        """Check the distinct summon and target of one simultaneous processing."""
+        if selected is not None and not selected.get('simultaneous_group'):
+            return None
+        if len(record['operations']) != 2 or record['costs']:
+            return None
+        summon, send = record['operations']
+        group = summon.get('simultaneous_group')
+        if (not group or group != send.get('simultaneous_group')
+                or summon['kind'] != 'special_summon' or send['kind'] != 'send_grave'
+                or send.get('target_ref') is None or send.get('depends_on') != [summon['block_id']]):
+            return None
+        requirements = [self.item_requirement(op, 'operations') for op in (summon, send)]
+        if any(req is None or req['owner'] != 'self' for req in requirements):
+            return dict(status='unknown', reason='simultaneous_processing_selector')
+        for req, operation in zip(requirements, (summon, send)):
+            req['operation'] = operation
+        if record['trigger'].get('zone') == 'field':
+            # The activating card can be the field target, but its physical
+            # copy cannot also be summoned from the hand or Graveyard.
+            requirements[0].update(source_card_id=record['card_id'], exclude_source_copy=True)
+        if card_id is not None:
+            req = requirements[0 if selected is summon or selected == summon else 1]
+            predicate = {'field': 'card_ids', 'value': [card_id]}
+            query = req['query']
+            if 'predicate' in query:
+                predicate = {'all': [query['predicate'], predicate]}
+            req['query'] = dict(query, predicate=predicate)
+        proof = self._check(deck, requirements, distinct=True)
+        return dict(status=proof['status'], reason='simultaneous_processing_entities', checks=[proof])
+
+    def _handler_grave_processing(self, resident, extra, record, selected=None):
+        if not any(target.get('availability_timing') == 'before_activation_payment' for target in record['targets']):
+            return None
+        handler, summon = record['operations']
+        if selected is not None and selected.get('block_id') == summon['block_id']:
+            summon = selected
+        target = _activation_target(record, summon, availability_timing='before_activation_payment')
+        cost, = record['costs']
+        payment = self.item_requirement(cost, 'costs')
+        source = dict(self.item_requirement(handler, 'operations'), operation=handler)
+        chosen = self.item_requirement(summon, 'operations')
+        grave = self.item_requirement(target, 'targets')
+        # The handler is still on the field during both activation callbacks.
+        existing = self._check_counts(resident, extra, [source, payment, dict(chosen, operation=summon)],
+                                      distinct=True)
+        original = {key: value for key, value in grave['query'].items() if key != 'selector'}
+        proposed = {key: value for key, value in chosen['query'].items() if key != 'selector'}
+        if existing['status'] == 'inventory_present' or proposed == original:
+            return existing
+
+        # With a narrowed choice, the paid card may be the actual target.
+        # Another copy must already satisfy the pre-payment Graveyard check.
+        paid = dict(payment, category='operations', operation=summon,
+                    query=dict(payment['query'], any=[chosen['query']]))
+        prechecked = dict(grave, category='operations', operation=summon)
+        after_payment = self._check_counts(resident, extra, [source, paid, prechecked], distinct=True)
+        if after_payment['status'] == 'inventory_present' or (
+                existing['status'] == 'missing' and
+                (after_payment['status'] == 'unknown' or after_payment['shortfall'] < existing['shortfall'])):
+            return after_payment
+        return existing
+
+    def summon_choice_check(self, deck, record, operation, allowed, *, physical_inventory):
+        '''Check one printed summon with the legal object range already applied.'''
+        requirement = self.item_requirement(operation, 'operations')
+        if requirement is None or requirement['owner'] != 'self':
+            return None
+        query = requirement['query']
+        predicate = {'field': 'card_ids', 'value': list(allowed)}
+        if 'predicate' in query:
+            predicate = {'all': [query['predicate'], predicate]}
+        query = dict(query, predicate=predicate)
+        checked = self._check(deck, [dict(requirement, query=query, operation=operation)])
+        if checked['status'] != 'inventory_present':
+            return False if checked['status'] == 'missing' else None
+        narrowed = dict(operation, selector_query=query)
+        scoped = dict(record, operations=[narrowed if op == operation else op for op in record['operations']])
+        processing = self.processing_check(deck, scoped, narrowed, physical_inventory=physical_inventory)
+        return True if processing is None or processing['status'] == 'inventory_present' else (
+            False if processing['status'] == 'missing' else None)
+
+    def _type_matched_deck_inventory(self, resident, extra, record, selected=None):
+        """Allocate the target, Deck send, hand handler and optional revival together."""
+        binding = record['type_matched_deck_send']
+        operations = {op['block_id']: op for op in record['operations']}
+        move = operations[binding['send']]
+        handler = operations[binding['handler']]
+        target = self.item_requirement(record['targets'][0], 'targets')
+        sender = dict(self.item_requirement(move, 'operations'), operation=move)
+        activating = dict(self.item_requirement(handler, 'operations'), operation=handler)
+        revival = (dict(self.item_requirement(selected, 'operations'), operation=selected)
+                   if selected and selected['block_id'] == binding.get('revival') else None)
+        source = getattr(self.catalog.assets, 'effect_lua_source', None)
+        main = {code for code in resident if resident[code] > extra[code]}
+        rows = {code: self.rows[code] for code in resident}
+        mask = binding['base_type_mask']
+        best = None
+        send_cards = set()
+        rank = {'inventory_present': 0, 'unknown': 1, 'missing': 2}
+
+        for kind in (1, 2, 4):
+            if not mask & kind:
+                continue
+            target_query = dict(target['query'], type=kind)
+            if kind == 2:
+                # Pendulum cards retain their printed monster type in Deck and
+                # can supply a face-up Spell target in a Pendulum Zone.
+                del target_query['type']
+                target_query['any'] = [{'type': kind}, {'type_all': 0x1000001}]
+            field = dict(target, query=target_query)
+            send_query = dict(sender['query'], type=mask ^ kind)
+            candidates = sorted(code for code in main if matches(rows[code], send_query))
+            for code in candidates or [None]:
+                query = dict(send_query, predicate={'field': 'card_ids', 'value': [code]}) if code else send_query
+                requirements = [field, dict(sender, query=query), activating]
+                if revival:
+                    name = rule_name_id(rows, code) if code else None
+                    exclusion = source.inventory_query({'exclude_rule_codes': [name]}, rows) if name and source else None
+                    revived_query = dict(revival['query'], any=[exclusion]) if exclusion else {'unresolved_name': True}
+                    requirements.append(dict(revival, query=revived_query))
+                value = self._check_counts(resident, extra, requirements, distinct=True)
+                if code and value['status'] != 'missing':
+                    send_cards.add(code)
+                if best is None or (rank[value['status']], value['shortfall']) < (
+                        rank[best['status']], best['shortfall']):
+                    best = value
+        return dict(best, reason='complete_processing_different_base_types',
+                    possible_send_card_ids=sorted(send_cards))
+
+    def witnessed_processing(self, deck, record, operation, *, inventory, scope="resident"):
+        """Allocate an actual native settlement against this configuration."""
+        if operation is None or not self.native_execution_contracts:
+            return None
+        key = record["card_id"], record["effect_key"], operation["block_id"]
+        exact = self.native_execution_contracts.get(key, ())
+        if not exact:
+            return None
+        inventory_sha = digest(inventory.to_dict())
+        available = Counter((zone, code) for zone in ("main", "extra") for code in getattr(deck, zone))
+        proofs = []
+        for branch in exact:
+            execution = branch["execution"]
+            if branch["deck"] != inventory_sha:
+                continue
+            active = branch["active_deck"]
+            if active is not None:
+                if scope != "going_first" or Counter((zone, code) for zone in ("main", "extra")
+                                                     for code in active[zone]) - available:
+                    continue
+            stock = {(row["zone"], row["card"]): row["quantity"] for row in execution["stock"]}
+            if Counter(stock) - available:
+                continue
+            operations = branch["operations"]
+            used = {move["entity"]: (move["stock"], move["card"])
+                    for move in (*execution["card_payments"], *execution["movements"])
+                    if move["owner"] == execution["actor"]["seat"] and move["stock"] in (1, 64)
+                    and (move["reason"] & 0x88)}
+            used = Counter(("main" if zone == 1 else "extra", card) for zone, card in used.values())
+            claims = [dict(zone=zone, card=card, quantity=count) for (zone, card), count in sorted(used.items())]
+            targets = execution["targets"]
+            proof = dict(status="inventory_present", authority="native", reason="native_settled_construction_use",
+                receipt=branch["receipt"], rule_id=execution["rule_id"], scope=scope, observed_moves=operations,
+                observed_card_ids=[move["card"] for move in operations if move.get("card")],
+                observed_target_ids=[target["card"] for target in targets if target["card"]],
+                observed_external_target_ids=[target["card"] for target in targets if target["card"]
+                                              and target["owner"] != execution["actor"]["seat"]],
+                stock=execution["stock"], stock_claims=claims, chain=branch["chain"], registration=execution["registration"],
+                issuer=execution["resolved_registration"]["issuer"], payments=execution["payments"],
+                card_payments=execution["card_payments"],
+                evaluated_conditions=branch["evaluated_conditions"],
+                actor_entity=execution["actor"]["entity"],
+                actor_zone=record["trigger"]["zone"],
+                applicability=dict(branch["prepared"], resources=branch["resources"], inventory=inventory_sha,
+                    query=branch["query"], turn=branch["chain"]["turn"], phase=branch["chain"]["phase"],
+                    registration=execution["registration"], event=execution["event"],
+                    configuration=digest(active) if active is not None else inventory_sha,
+                    side_swaps=branch["query"].get("side_swaps", [])))
+            proofs.append(proof)
+        if proofs:
+            return dict(proofs[0], alternatives=list(dict.fromkeys(proof["receipt"] for proof in proofs)),
+                        native_paths=[dict(receipt=proof["receipt"], opened=proof["chain"]["opened"],
+                            solved=proof["chain"]["solved"], actor=proof["actor_entity"], zone=proof["actor_zone"],
+                            moves=proof["observed_moves"])
+                            for proof in proofs],
+                        configurations=sorted({proof["applicability"]["configuration"] for proof in proofs}))
+        return None
+
     def processing_check(self, deck, record, selected=None, *, physical_inventory=None):
         """Allocate the printed complete processing, not a duel starting hand.
 
@@ -605,6 +1156,31 @@ class InventoryDependencies:
                       record,(selected or {}).get('block_id')])
         if key in self._processing:
             return self._processing[key]
+        trigger = record.get('trigger', {})
+        if trigger.get('excludes_handler') and trigger.get('event') == 'own_monster_destroyed_by_battle':
+            subject = next(op for op in record['operations'] if op['kind'] == 'special_summon')
+            handler = dict(self.item_requirement(subject, 'operations'), operation=subject)
+            witness = dict(category='event', origin='field', minimum=1, owner='self', source=trigger['source'],
+                           query={'type': 1, 'race_any': trigger['previous_race']})
+            proof = self._check(deck, [handler, witness], distinct=True)
+            self._processing[key] = dict(proof, reason='distinct_own_monster_destroyed_by_battle')
+            return self._processing[key]
+        if record.get('type_matched_deck_send'):
+            proof = self._type_matched_deck_inventory(Counter(deck.main + deck.extra), Counter(deck.extra), record, selected)
+            self._processing[key] = proof
+            return proof
+        targets = record.get('targets', ())
+        if 'targets' not in record and any(op.get('target_ref') is not None for op in record['operations']):
+            raise KeyError('targets')
+        if any(target.get('availability_timing') == 'before_activation_payment' for target in targets):
+            proof = self._handler_grave_processing(Counter(deck.main + deck.extra), Counter(deck.extra), record, selected)
+            self._processing[key] = dict(status=proof['status'], reason='complete_processing_preselected_grave_target',
+                                         checks=[proof])
+            return self._processing[key]
+        simultaneous = self.simultaneous_processing(deck, record, selected)
+        if simultaneous is not None:
+            self._processing[key] = simultaneous
+            return simultaneous
         # Bind a printed name comparison to the payment's chosen entity. Each
         # finite name branch still uses the same integer processing allocator.
         comparisons = {(field, op[field]) for op in record['operations']
@@ -624,7 +1200,7 @@ class InventoryDependencies:
             else:
                 check = self._check(deck,[req])
                 codes = sorted(set(deck.main + deck.extra))
-                rule_names = {code: self.rows.get(self.rows[code].get('alias'), self.rows[code])['name'] for code in codes}
+                rule_names = {code: self.rows.get(rule_name_id(self.rows, code), self.rows[code])['name'] for code in codes}
                 names = sorted({rule_names[code] for code in check['requirements'][0]['matching_card_ids']})
                 def restrict(query, predicate):
                     if 'predicate' in query:
@@ -661,24 +1237,34 @@ class InventoryDependencies:
         parts = []
         for category in ('costs', 'operations'):
             for item in record[category]:
-                if item.get('optional') and item != selected:
+                if item.get('phase') == 'delayed' or item.get('optional') and item != selected:
                     continue
                 req = self.item_requirement(item, category)
                 if req and req['owner'] == 'self' and item.get('to_zone') and not item.get('random'):
                     if category == 'operations':
                         req['operation'] = item
                     parts.append((req, item))
-        if (parts and record.get('trigger',{}).get('zone')=='field'
-                and all('field' not in req.get('origins',(req['origin'],)) for req,_ in parts)):
+        self_paid = _has_self_grave_payment(record)
+        if self_paid:
+            bound_targets = [target for req, item in parts if req['category'] == 'operations'
+                             and (target := _activation_target(record, item)) is not None]
+            # Stats, negation and other non-moving effects can still have a
+            # formal target. Allocate it once, separately from the paid copy.
+            for target in targets:
+                if target in bound_targets or target.get('selection_timing') != 'after_activation_payment':
+                    continue
+                requirement = self.item_requirement(target, 'targets')
+                if requirement and requirement['owner'] == 'self':
+                    parts.append((requirement, target))
+        if parts and not self_paid and _field_source_needs_reservation(record, (req for req, _ in parts)):
             # The activating entity is already on the field. Reserving it in
             # the same allocator prevents paying/receiving that very copy in
             # hand or grave. Explicit field movements keep their existing
             # transfer/recovery checks instead of this stationary reservation.
-            query={'predicate':{'field':'card_ids','value':[record['card_id']]}}
-            source='activation source: '+record['source_text']
-            item=dict(kind='activation_source',source=source,from_zones=['field'],to_zone=None,
-                quantity=1,owner='self',random=False,selector_query=query,reason='effect')
-            parts.insert(0,(dict(query=query,minimum=1,origin='field',owner='self',category='source',source=source),item))
+            req = _processing_activation_source(record)
+            item = dict(kind='activation_source', source=req['source'], from_zones=['field'], to_zone=None,
+                        quantity=1, owner='self', random=False, selector_query=req['query'], reason='effect')
+            parts.insert(0, (req, item))
         if len(parts) < 2:
             self._processing[key] = None
             return None
@@ -707,7 +1293,8 @@ class InventoryDependencies:
                              ResourcePool(name, req['source'], capacity=0))
                 move = dict(item, owner='self', controller='self', from_zones=list(origins),
                     selector_query=req['query'], random=False)
-                transfer = None if req['category']=='source' else _operation_transfer(move, req['source'], members, self, 'self', record)
+                transfer = (None if req['category'] in ('source', 'targets') else
+                            _operation_transfer(move, req['source'], members, self, 'self', record))
                 fid = name+':move'
                 facts.append(RelationFact(fid, fid, Resource('processing_movement', attributes=(name,)),
                     req['source'], quantity=req['minimum'], transfer=transfer))
@@ -717,8 +1304,11 @@ class InventoryDependencies:
                 if transfer is None:
                     continue
                 recoveries = tuple(PoolRecovery(fid, a.need_id, b.need_id, 'before')
-                    for j,(_, _, after) in enumerate(transfers[i+1:],i+1) for a in before for b in after
-                    if transfer.inventory is None or set(transfer.inventory)&set(pools[j].inventory)
+                    for j, (_, _, after) in enumerate(transfers[i+1:], i+1)
+                    # A target picked at activation must exist before any resolution movement.
+                    if parts[j][0]['category'] != 'targets' and _activation_target(record, parts[j][1]) is None
+                    for a in before for b in after
+                    if transfer.inventory is None or set(transfer.inventory) & set(pools[j].inventory)
                     if _zone_support(transfer.destination, b.resource.zone) is True)
                 if recoveries:
                     pools[i] = replace(pools[i], recoveries=recoveries)
@@ -727,16 +1317,82 @@ class InventoryDependencies:
             index = relation_index(None, context)
             counts = Counter((z, c) for z in ('main', 'extra') for c in getattr(deck, z))
             relation = evaluate_relations(SkeletonSpec(physical_inventory, ()), context, index,
-                inventory_counts=counts).to_dict()['joint_required']
+                inventory_counts=counts, existential=True).to_dict()['joint_required']
             result = dict(status={'supported':'inventory_present','missing':'missing','unknown':'unknown'}[relation['status']],
                 reason='complete_processing_entities', checks=checks, relation=relation)
+        if self_paid and selected and result['status'] != 'inventory_present':
+            target = _activation_target(record, selected)
+            if target and target.get('payment_may_supply_target'):
+                result = self._after_grave_payment_target(deck, parts, target, selected, result)
         self._processing[key] = result
         return result
 
+    def _after_grave_payment_target(self, deck, parts, target, selected, existing):
+        """A newly paid card may be selected if another legal object existed."""
+        before = self.item_requirement(target, 'targets')
+        chosen = self.item_requirement(selected, 'operations')
+        if (not before or not chosen or before['owner'] != 'self' or chosen['owner'] != 'self'
+                or before['origin'] != 'grave' or chosen['origin'] != 'grave'
+                or before['minimum'] != 1 or chosen['minimum'] != 1):
+            return existing
+        for paid, movement in parts:
+            if (paid['category'] != 'costs' or movement.get('to_zone') != 'grave'
+                    or not movement.get('requires_arrival') or paid['minimum'] != 1):
+                continue
+            if 'any' in paid['query']:
+                continue
+            same_card = dict(paid, category='operations', operation=selected,
+                             query=dict(paid['query'], any=[chosen['query']]))
+            precheck = dict(before, category='operations', operation=selected)
+            others = [req for req, item in parts if req is not paid and item != selected]
+            proof = self._check(deck, [same_card, precheck, *others], distinct=True)
+            if proof['status'] == 'inventory_present' or (proof['status'] == 'unknown' and existing['status'] == 'missing'):
+                return dict(status=proof['status'], reason='complete_processing_entities', checks=[proof])
+        return existing
+
     def _check(self, deck, specs, *, joint=False, target=None, distinct=False):
+        return self._check_counts(Counter(deck.main + deck.extra), Counter(deck.extra), specs,
+                                  joint=joint, target=target, distinct=distinct)
+
+    def summon_material_check(self, deck, code, *, costs=()):
+        return self._summon_material_check_counts(Counter(deck.main + deck.extra), Counter(deck.extra), code, costs=costs)
+
+    def _summon_material_check_counts(self, resident, extra, code, *, costs=()):
+        """Test each printed material method independently and stop at a legal assignment."""
+        effects, materials = self.specs(code)
+        def check(rows):
+            return self._check_counts(resident, extra, [*costs, *rows], joint=not costs,
+                                      target=code, distinct=bool(costs))
+
+        best = check(materials) if materials else None
+        if best and best['status'] == 'inventory_present':
+            return best
+        for effect in effects:
+            procedure = effect['record'].get('summon_procedure', {})
+            if procedure.get('kind') != 'xyz_overlay':
+                continue
+            material = procedure['material']
+            query = self.resolve_query(material['query'])
+            checked = check([dict(material, query=query)])
+            checked['summon_procedure'] = procedure
+            if checked['status'] == 'inventory_present':
+                family = rule_name_id(self.rows, code)
+                bases = checked['requirements'][-1]['matching_card_ids']
+                if all(rule_name_id(self.rows, base) == family for base in bases):
+                    checked.update(status='unknown', unknown_restrictions=[dict(category='material',
+                        source=procedure['source'], reason='overlay_base_requires_independent_access')])
+            if checked['status'] == 'inventory_present':
+                return checked
+            if (best is None or checked['status'] == 'unknown' and best['status'] == 'missing'
+                    or checked['status'] == best['status'] and checked['shortfall'] < best['shortfall']):
+                best = checked
+        return best
+
+    def _check_counts(self, resident, extra, specs, *, joint=False, target=None, distinct=False, bound_targets=(),
+                      shared_categories=()):
         # Printed materials are distinct physical monsters; one card cannot
         # satisfy both an exact-name slot and an overlapping race slot.
-        copies = [(code, i) for code,n in Counter(deck.main + deck.extra).items() for i in range(n)]
+        copies = [(code, i) for code, n in resident.items() for i in range(n)]
         if joint:
             copies = [(c,i) for c,i in copies if self.rows[c]['type'] & 1
                       and not (c == target and i == 0)]
@@ -748,7 +1404,7 @@ class InventoryDependencies:
             candidates = [(c,i) for c,i in copies if matches(self.rows[c], req['query'])
                          and not (req.get('exclude_source_copy') and (c,i)==(req.get('source_card_id'),0))
                          and (req['origin'] not in ('hand','deck') or not self.rows[c]['type'] & EXTRA_TYPES)
-                         and (req['origin'] != 'extra' or c in deck.extra)
+                         and (req['origin'] != 'extra' or extra[c] > 0)
                          and (req['category'] != 'material' or (self.rows[c]['type'] & 1
                               and not (c == target and i == 0)))]
             external = req.get('owner', 'self') != 'self'
@@ -765,14 +1421,35 @@ class InventoryDependencies:
                 # An unknown external supply is not an own-deck shortage or a
                 # physical card witness. Distinct placeholders only bound it.
                 available = [('external:'+str(len(result)),i) for i in range(req['minimum'])]
-            result.append(dict(req, available=len(available), matching_card_ids=sorted({c for c,_ in available}),
-                confirmed_available=len(confirmed), restriction_checks=[r for c in sorted(statuses) for r in statuses[c][1]],
-                shortfall=max(0,req['minimum']-len(available)), external_supply_unknown=external))
+            if not external and req.get('distinct_names'):
+                seen_names = set()
+                avail_reps = []
+                for pair in available:
+                    nid = rule_name_id(self.rows, pair[0])
+                    if nid not in seen_names:
+                        seen_names.add(nid)
+                        avail_reps.append(pair)
+                seen_conf = set()
+                conf_reps = []
+                for pair in confirmed:
+                    nid = rule_name_id(self.rows, pair[0])
+                    if nid not in seen_conf:
+                        seen_conf.add(nid)
+                        conf_reps.append(pair)
+                slot_avail, slot_conf = avail_reps, conf_reps
+                avail_count, conf_count = len(avail_reps), len(conf_reps)
+            else:
+                slot_avail, slot_conf = available, confirmed
+                avail_count, conf_count = len(available), len(confirmed)
+            result.append(dict(req, available=avail_count, matching_card_ids=sorted({c for c,_ in available}),
+                confirmed_available=conf_count, restriction_checks=[r for c in sorted(statuses) for r in statuses[c][1]],
+                shortfall=max(0,req['minimum']-avail_count), external_supply_unknown=external))
             if external:
                 result[-1]['matching_card_ids'] = []
-            if joint or distinct:
-                slots.extend([available]*req['minimum'])
-                confirmed_slots.extend([confirmed]*req['minimum'])
+            if ((joint or distinct) and req['category'] not in shared_categories
+                    and not (req['category'] == 'targets' and req['source'] in bound_targets)):
+                slots.extend([slot_avail]*req['minimum'])
+                confirmed_slots.extend([slot_conf]*req['minimum'])
         def shortage_for(groups):
             owners = {}
             def assign(slot, seen):
@@ -797,9 +1474,13 @@ class InventoryDependencies:
                     execution_status='unknown', access_to_required_zone_verified=False)
 
     def evaluate(self, deck, graph=None, *, codes=None):
-        selected = sorted(set(deck.main + deck.extra) if codes is None else set(codes))
+        return self.evaluate_counts(Counter(deck.main), Counter(deck.extra), graph, codes=codes)
+
+    def evaluate_counts(self, main, extra, graph=None, *, codes=None):
+        resident = main + extra
+        selected = sorted(resident if codes is None else set(codes))
         evaluations, deficits, scoped, unknowns = {}, {}, {}, {}
-        uncovered = set(deck.main+deck.extra)-set(selected)
+        uncovered = set(resident) - set(selected)
         remaining = self.requirement_limit
         for code in selected:
             if remaining <= 0:
@@ -822,7 +1503,28 @@ class InventoryDependencies:
                 for scope, (tags, nodes) in groups.items():
                     requirements = [req for req in effect['requirements'] if not tags or 'operation' not in req or
                         effect_matches(dict(effect['record'], operations=[req['operation']]),tags)]
-                    value = self._check(deck, requirements)
+                    dependencies = {ref for req in requirements for ref in req.get('operation', {}).get('depends_on', ())}
+                    record = effect['record']
+                    proof = (self._type_matched_deck_inventory(resident, extra, record)
+                             if record.get('type_matched_deck_send') else
+                             self._handler_grave_processing(resident, extra, record))
+                    if proof is not None:
+                        value = proof
+                    else:
+                        hand_sends = [req for req in effect['requirements'] if (op := req.get('operation'))
+                            and op['block_id'] in dependencies and op.get('processing_role') == 'auxiliary'
+                            and op['kind'] == 'send_grave' and op.get('from_zones') == ['hand']]
+                        requirements.extend(req for req in hand_sends if req not in requirements)
+                        bound_targets = {target['source'] for req in requirements
+                            if (target := _activation_target(effect['record'], req.get('operation', {}))) is not None}
+                        record = effect['record']
+                        self_paid = _has_self_grave_payment(record)
+                        if hand_sends and not self_paid and (bound_targets or _field_source_needs_reservation(record, requirements)):
+                            # The activating entity and the two moved cards occupy different zones.
+                            requirements.insert(0, _processing_activation_source(record))
+                        value = self._check_counts(resident, extra, requirements,
+                            distinct=bool(hand_sends) or self_paid, bound_targets=bound_targets,
+                            shared_categories=('conditions', 'outcome') if self_paid else ())
                     key = effect['key'] + ':' + scope
                     unresolved=[r for r in effect['unknown'] if not tags or 'operation' not in r or
                         effect_matches(dict(effect['record'],operations=[r['operation']]),tags)]
@@ -835,18 +1537,18 @@ class InventoryDependencies:
                     if value['shortfall']:
                         target_deficits=deficits if scope=='candidate_component' else scoped
                         target_deficits[key+':shortfall'] = value['shortfall']
-                        target_deficits[key+':blocked_copies'] = (deck.main+deck.extra).count(code)
-            material = self._check(deck, materials, joint=True, target=code) if materials else None
+                        target_deficits[key+':blocked_copies'] = resident[code]
+            material = self._summon_material_check_counts(resident, extra, code)
             if material and (material['unknown_selectors'] or material['unknown_restrictions']):
                 unknowns[f'materials:{code}']=[*material['unknown_selectors'], *material['unknown_restrictions']]
             formula=next((s.strip() for s in self.rows[code].get('desc','').splitlines() if '＋' in s or '+' in s),'')
-            if code in deck.extra and self.rows[code]['type'] & 0x40 and formula and not materials:
+            if extra[code] and self.rows[code]['type'] & 0x40 and formula and not materials:
                 unknowns[f'materials:{code}']=[dict(category='material',source=formula)]
                 material=dict(status='unknown',requirements=[],shortfall=0,
                     execution_status='unknown',access_to_required_zone_verified=False)
             if material and material['shortfall']:
                 deficits[f'materials:{code}:shortfall']=material['shortfall']
-                deficits[f'materials:{code}:blocked_copies']=deck.extra.count(code)
+                deficits[f'materials:{code}:blocked_copies']=extra[code]
             evaluations[str(code)] = dict(effects=rows, materials=material)
         return dict(kind='static_necessary_inventory_dependencies', cards=evaluations,
                     known_deficits=deficits, scoped_deficits=scoped,
@@ -913,7 +1615,7 @@ def recall_dependencies(catalog, pool, available, *, limit=16, rounds=3, checks=
         main=[];extra=[]
         for code in sorted(current):
             zone = extra if catalog.assets.rows[code]['type'] & EXTRA_TYPES else main
-            zone.extend([code]*catalog.assets.limits.get(catalog.assets.rows[code].get('alias') or code,3))
+            zone.extend([code]*catalog.assets.limits.get(rule_name_id(catalog.assets.rows, code),3))
         # A pool can exceed deck section limits. It is a supply bound, never
         # a DeckParts proposal; actual candidates still pass assets.validate.
         analysis=dependencies.evaluate(SimpleNamespace(main=tuple(main),extra=tuple(extra),side=()))
@@ -940,19 +1642,24 @@ def recall_dependencies(catalog, pool, available, *, limit=16, rounds=3, checks=
     return tuple(sorted(current)),dict(events=events,checks=work,truncated=False)
 
 
-def repair_candidates(task, assets, base, *, graph=None, limit=6, checks=128):
-    """Propose sourced missing-component edits, never a theme/card recipe.
+def repair_ideas(task, assets, base, *, graph=None, limit=6, checks=128, edits=None):
+    """Yield cumulative edits to repair known shortages, deepest repair first."""
+    from .build_pipeline import DeckEdits
 
-    Each step preserves the original task and reduces a known deficit vector.
-    The normal portfolio budget, models and layers decide whether to retain it.
-    """
+    if limit <= 0 or checks <= 0:
+        return
     catalog = InventoryDependencies(MechanismCatalog(assets, task.pool))
-    current = base
+    editor = edits if edits is not None else DeckEdits(task, assets, base)
+    original = editor.counts
+    current = original
+    pool = sorted(task.pool)
+    names = {code: rule_name_id(assets.rows, code) for code in pool}
+    analysis = catalog.evaluate_counts(current['main'], current['extra'], graph)
+    ideas = []
     for step in range(limit):
-        analysis = catalog.evaluate(current, graph)
-        if analysis['uncovered_cards']:return
         old = analysis['known_deficits']
-        if not old:return
+        if analysis['uncovered_cards'] or not old:
+            break
         requests = []
         affected = set()
         for code, row in analysis['cards'].items():
@@ -961,8 +1668,15 @@ def repair_candidates(task, assets, base, *, graph=None, limit=6, checks=128):
                 affected.add(int(code))
                 requests.extend(r for r in value['requirements'] if r['shortfall'])
         # First try the actual requested support; then alternative components.
-        recalled = list(dict.fromkeys(c for req in requests for c in sorted(task.pool) if matches(assets.rows[c],req['query'])))
-        incoming = recalled + [c for c in sorted(task.pool) if c not in recalled]
+        recalled = dict.fromkeys(c for req in requests for c in pool if matches(assets.rows[c], req['query']))
+        incoming = [*recalled, *(c for c in pool if c not in recalled)]
+        name_counts = Counter()
+        for counts in current.values():
+            for code, count in counts.items():
+                name_counts[names[code]] += count
+        cumulative = {z: counts.copy() for z, counts in current.items()}
+        for z, delta in cumulative.items():
+            delta.subtract(original[z])
         accepted = None
         attempts = 0
         for new in incoming:
@@ -970,29 +1684,37 @@ def repair_candidates(task, assets, base, *, graph=None, limit=6, checks=128):
             # Unrelated Main substitutions cannot consume the budget needed
             # for an Extra-only gap. Supports may come from another zone;
             # alternative consumers replace an actually affected component.
-            outgoing = sorted({c for c in getattr(current,zone) if c in affected or new in recalled},
+            outgoing = sorted((c for c in current[zone] if c in affected or new in recalled),
                               key=lambda c:(c not in affected,c))
             for old_card in outgoing:
                 if new == old_card:continue
                 attempts += 1
                 if attempts > checks:break
-                parts = current.to_dict()
-                parts[zone].remove(old_card);parts[zone].append(new)
-                total = sum(values.count(new) for values in parts.values())
-                max_copies = assets.limits.get(new,3)
-                if total > max_copies and new in parts['side']:
-                    parts['side'].remove(new);parts['side'].append(old_card)
-                parts = {z:sorted(values) for z,values in parts.items()}
-                candidate = DeckParts.from_dict(parts)
-                if not assets.accepts(task,candidate):continue
-                updated = catalog.evaluate(candidate, graph)
+                changed = {zone: Counter({old_card: -1, new: 1})}
+                name = names[new]
+                if names[old_card] != name and name_counts[name] >= assets.limits.get(name, 3):
+                    side_copy = next((c for c in sorted(current['side'], key=lambda c: (c != new, c))
+                                      if names[c] == name), None)
+                    if side_copy is not None:
+                        changed['side'] = Counter({side_copy: -1, old_card: 1})
+                changes = {}
+                for z in ZONES:
+                    delta = cumulative[z].copy()
+                    delta.update(changed.get(z, {}))
+                    changes[z] = dict(added=sorted((+delta).elements()), removed=sorted((-delta).elements()))
+                if editor.rejection(changes) is not None:
+                    continue
+                next_counts = editor.inventory(changes)
+                updated = catalog.evaluate_counts(next_counts['main'], next_counts['extra'], graph)
                 if dependency_improves(analysis,updated):
-                    accepted=candidate;break
+                    accepted = next_counts, updated, changes
+                    break
             if accepted is not None or attempts > checks:break
-        if accepted is None:return
-        yield dict(deck=accepted,strategy='dependency:inventory',
-                   proposal_basis='source_scoped_necessary_inventory_repair',
-                   proposal_source='public_effect_records_and_printed_materials',
-                   dependency_repair=dict(step=step+1,checks=attempts,before=old,
-                                          after=catalog.evaluate(accepted, graph)['known_deficits']))
-        current = accepted
+        if accepted is None:
+            break
+        current, analysis, changes = accepted
+        ideas.append(dict(changes=changes, strategy='dependency:inventory',
+            proposal_basis='source_scoped_necessary_inventory_repair',
+            proposal_source='public_effect_records_and_printed_materials',
+            dependency_repair=dict(step=step+1, checks=attempts, before=old, after=analysis['known_deficits'])))
+    yield from reversed(ideas)

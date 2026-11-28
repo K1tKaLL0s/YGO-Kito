@@ -14,8 +14,11 @@ import re
 import time
 
 from .build_contracts import BuildTask, DeckParts, digest
-from .contracts import DecisionRequest
+from .contracts import CardView, DecisionRequest
 from .duel_effect_limits import EffectLimitTracker, RULES
+from .duel_cb import LiveComboBinding
+from .duel_response import OPERATIONS, ResponseBelief, ResponseLikelihoods, context_for
+from .duel_timing import VIRTUAL_CLIENT
 from .rule_references import library_reference
 from .normal_duel import request_digest
 from .native_protocol import public_operation
@@ -31,12 +34,15 @@ class PlanningBudget:
     roots: int = 12
     seconds: float = .025
     strength: float = 1.5
+    turn_seconds: float = .5
 
     def __post_init__(self):
         for name, maximum in (("nodes", 512), ("depth", 6), ("roots", 32)):
             integer(getattr(self, name), "planning " + name, 1, maximum)
         if not 0 < self.seconds <= 1 or not math.isfinite(self.seconds):
             raise ContractError("planning seconds must be finite and within (0,1]")
+        if not 0 < self.turn_seconds <= 3 or not math.isfinite(self.turn_seconds):
+            raise ContractError("planning turn seconds must be finite and within (0,3]")
         if not 0 < self.strength <= 4 or not math.isfinite(self.strength):
             raise ContractError("bounded planning strength required")
 
@@ -218,7 +224,6 @@ class _State:
     cards: tuple  # (card_id, zone, attack); OWN visible cards only
     cursors: tuple
     normal_used: bool = False
-    damage: float = 0.
     enabled_search: bool = False
     unverified_retries: tuple = ()  # future projection uncertainty, NOT a rule prohibition
     limit_spends: tuple = ()  # (verified shared counter subject, hypothetical additional uses)
@@ -229,6 +234,7 @@ class _State:
     effect_events: tuple = ()  # (card, trigger event, reason)
     phase: str | None = None
     life_points: int | None = None
+    overlay_hosts: tuple = ()  # (projected material index, projected host index)
 
 
 @dataclass(frozen=True)
@@ -246,16 +252,111 @@ class _Projection:
     effect_description: int | None = None
 
 
+@dataclass(frozen=True)
+class _Line:
+    state: _State
+    branches: tuple = ()
+
+    def states(self):
+        yield self.state
+        for _, success, response in self.branches:
+            yield from success.states()
+            if response is not None:
+                yield from response.states()
+
+
+def _chance(success, response, probability):
+    if not probability:
+        return success
+    if probability == 1.:
+        return response
+    if success is None or response is None:
+        return None
+    return tuple((1-probability)*a+probability*b for a, b in zip(success, response, strict=True))
+
+
+def _estimate(line, value_of, *, resource_projection):
+    stop = value_of(line.state)
+    best, path = stop, []
+    for step, success_line, response_line in line.branches:
+        success, suffix = _estimate(success_line, value_of, resource_projection=resource_projection)
+        response = _estimate(response_line, value_of, resource_projection=resource_projection)[0] if response_line else None
+        if response_line is None and resource_projection:
+            response = stop
+        expected = _chance(success, response, step["response_probability"])
+        if expected is not None and (best is None or expected[-1] > best[-1]):
+            best, path = expected, [dict(step, success_value=None if success is None else success[-1],
+                                        response_value=None if response is None else response[-1])] + suffix
+    return best, path
+
+
+def _projected_observation(obs, root, state):
+    """Render just the seat-known resource changes; future menus and deck order are absent."""
+    if state == root:
+        return obs
+    seat = obs.observer
+    own = [c for c in obs.cards if c.controller == seat and c.card_id is not None]
+    old_index = {card.ref: i for i, card in enumerate(own)}
+    refs = [own[i].ref if i < len(own) else f"projected-{i}" for i in range(len(state.cards))]
+    hosts = dict(state.overlay_hosts)
+    cards = []
+
+    def visible(i, previous=None):
+        code, zone, _ = state.cards[i]
+        if zone == "deck":
+            return None
+        if previous is not None and previous.zone == zone and (zone != "overlay" or i not in hosts):
+            return previous
+        if zone == "overlay" and i not in hosts:
+            raise ContractError("unbound projected material host")
+        visibility = "observer" if zone in ("hand", "extra", "banished") else "public"
+        return CardView(refs[i], seat if previous is None else previous.owner, seat, zone, visibility,
+                        code, attached_to=refs[hosts[i]] if zone == "overlay" else None)
+
+    try:
+        cards.extend(visible(old_index[c.ref], c) if c.ref in old_index else c for c in obs.cards)
+        cards.extend(visible(i) for i in range(len(own), len(state.cards)) if state.cards[i][1] != "deck")
+        cards = [c for c in cards if c is not None]
+        attachments = Counter(c.attached_to for c in cards if c.zone == "overlay")
+        # Encode each host before the materials referring to it.
+        cards = [replace(c, material_count=attachments[c.ref]) if c.zone == "monster" and
+                 (c.material_count is not None or c.ref in attachments) else c for c in cards]
+        cards.sort(key=lambda c: c.zone == "overlay")
+        hand, deck, lp = (list(values) for values in (obs.hand_counts, obs.deck_counts, obs.life_points))
+        delta = Counter(z for _, z, _ in state.cards)
+        delta.subtract(z for _, z, _ in root.cards)
+        hand[seat] += delta["hand"]
+        deck[seat] += delta["deck"]
+        if state.life_points is not None:
+            lp[seat] = state.life_points
+        return replace(obs, cards=tuple(cards), hand_counts=tuple(hand), deck_counts=tuple(deck), life_points=tuple(lp))
+    except ContractError:
+        # A branch with an unresolved representation (e.g. an old host leaving
+        # with no modeled material movement) is unavailable to the value head.
+        return None
+
+
 class DuelPlanner:
-    def __init__(self, *, own_deck=(), plans=(), facts=None, responses=None, budget=None,effect_limit_bindings=(),effect_records=None):
+    def __init__(self, *, own_deck=(), plans=(), facts=None, responses=None, budget=None,effect_limit_bindings=(),effect_records=None,
+                 response_likelihoods=None, fixed_response_probability=None, live_cb=False):
         self.inventory = Counter(own_deck)  # own unordered contents only
         self.plans = tuple(plans)
         if (len(self.plans) > 8 or any(not isinstance(p, ComboPlan) for p in self.plans) or
                 len({p.plan_id for p in self.plans}) != len(self.plans)):
             raise ContractError("typed bounded own CB plans required")
+        self.live_cb = LiveComboBinding(self.plans) if live_cb and self.plans else None
         self.facts = {c: {k: row[k] for k in ("type", "level", "attack", "defense") if k in row}
                       for c, row in (facts or {}).items()}
         self.responses, self.budget = dict(responses or {}), budget or PlanningBudget()
+        if response_likelihoods is not None and not isinstance(response_likelihoods, ResponseLikelihoods):
+            raise ContractError("planning requires fitted response likelihoods")
+        self.response_likelihoods = response_likelihoods
+        if (fixed_response_probability is not None and
+                (type(fixed_response_probability) not in (int, float) or not 0 <= fixed_response_probability <= 1)):
+            raise ContractError("fixed response probability must lie within [0,1]")
+        self.fixed_response_probability = fixed_response_probability
+        self.response_belief = None
+        self._response_identity = None
         # Consume individual parsed effects, independently of the coarse model
         # vector. Explicit descriptions bind multi-effect cards; never infer an
         # effect number from its native string-table position.
@@ -369,6 +470,8 @@ class DuelPlanner:
             m.selected.clear()
         if obs.hand_counts[1-obs.observer] == 0:
             m.known_hand.clear(); m.possible_hand.clear()
+        if self.live_cb is not None:
+            self.live_cb.observe(request, self.limits.view())
 
     def _belief(self, request):
         obs, m = request.observation, self.memory
@@ -398,7 +501,7 @@ class DuelPlanner:
         return max(0, self.facts.get(code, {}).get("attack", 0))/2000
 
     def _value(self, state):
-        value = state.damage/4000
+        value = 0.
         for code, zone, attack in state.cards:
             value += (max(0, attack)/2000+.3 if zone == "monster" else
                       .2 if zone == "hand" else .06 if zone == "graveyard" else .03)
@@ -414,7 +517,7 @@ class DuelPlanner:
         if len(records)==1 and records[0].get('effect_description') is None:return records[0]
         return None
 
-    def _pay_effect(self,state,code,record,*,root):
+    def _pay_effect(self,state,code,record,*,root,entity_index):
         """Known payments/locks only; None means unmodeled, never illegal."""
         knowledge=record.get('knowledge',{})
         if knowledge.get('costs') not in ('observed','not_observed_in_recognized_activation'):
@@ -449,7 +552,8 @@ class DuelPlanner:
             generic_discard=re.fullmatch(r'(?:\u4e22\u5f03|\u820d\u5f03)\d+\u5f20\u624b\u5361',cost.get('source',''))
             if not self_cost and selectors is None and cost.get('selector')!='any' and not generic_discard:return None
             choices=[i for i,(c,z,_) in enumerate(cards) if z in origins and
-                     (not self_cost or c==code) and (selectors is None or c in selectors)]
+                     (not self_cost or (i == entity_index if entity_index is not None else c == code)) and
+                     (selectors is None or c in selectors)]
             if len(choices)<quantity:return None
             chosen=sorted(choices,key=lambda i:(self._power(cards[i][0]),i))[:quantity]
             for i in chosen:
@@ -466,7 +570,7 @@ class DuelPlanner:
             if kind not in locks:locks.append(kind)
         return replace(state,cards=tuple(cards),summon_locks=tuple(sorted(locks)),life_points=lp),tuple(paid)
 
-    def _project(self, state, operation, codes, *, root=False,effect_description=None):
+    def _project(self, state, operation, codes, *, root=False, effect_description=None, entity_index=None):
         """Separate committed resources from hypothetical resolution benefits.
 
         None can mean unmodeled/unknown, not a ruling that a real action is
@@ -492,7 +596,7 @@ class DuelPlanner:
         if operation=='activate':
             effect=self._effect_record(codes[0],effect_description)
             if effect is None:return None
-            payment=self._pay_effect(with_counts,codes[0],effect,root=root)
+            payment=self._pay_effect(with_counts,codes[0],effect,root=root,entity_index=entity_index)
             if payment is None:return None
             with_counts,effect_paid=payment
         cards = list(with_counts.cards); used = state.normal_used
@@ -506,16 +610,20 @@ class DuelPlanner:
                 cards[i] = (code, "hand", cards[i][2])
             resolved = replace(state, cards=tuple(cards), enabled_search=False,effect_events=())
             return _Projection(state,resolved,operation,tuple(codes),"effect_before_resolution")
-        i = find(codes[0], ("hand",) if operation == "summon" else
+        zones = (("hand",) if operation == "summon" else
                  ("extra", "hand", "graveyard") if operation == "special_summon" else
                  ("hand", "monster", "spell_trap", "graveyard", "banished"))
+        i = find(codes[0], zones) if entity_index is None else entity_index
         if i is None: return None
         code, zone, attack = cards[i]
+        if zone not in zones:
+            return None
         if (not root and operation == "special_summon" and zone != "extra" and
                 self.facts.get(code,{}).get("type",0)&(0x40|0x2000|0x800000|0x4000000)):
             return None  # revival procedure unmodeled; await a real legal window
         committed = with_counts; paid = (); chosen = (); material_kind=None
         resolved_events=state.material_events;stage = "response_timing_unknown"
+        overlay_hosts = state.overlay_hosts
         if operation == "summon":
             if not root and 'cannot_normal_summon' in state.summon_locks:return None
             if not root and any(r.get('kind')=='cannot_normal_summon_this_card'
@@ -543,6 +651,8 @@ class DuelPlanner:
                 material_kind=('xyz' if kind&0x800000 else 'synchro' if kind&0x2000 else
                                'link' if kind&0x4000000 else 'fusion' if kind&0x40 else 'unknown')
                 for j in chosen: cards[j] = (cards[j][0],"overlay" if material_kind=='xyz' else "graveyard",cards[j][2])
+                if material_kind == "xyz":
+                    overlay_hosts = tuple(sorted(dict(overlay_hosts + tuple((j, i) for j in chosen)).items()))
                 paid = tuple(cards[j][0] for j in chosen)
                 attempt_events=tuple((c,material_kind,'committed_for_summon_attempt') for c in paid)
                 resolved_events=state.material_events+tuple((c,material_kind,'successful_summon_material_use') for c in paid)
@@ -566,7 +676,7 @@ class DuelPlanner:
             if operation=='special_summon':effect_events+=((code,'special_summon','not_applicable'),)
         resolved = replace(with_counts,cards=tuple(cards),normal_used=used,
                            enabled_search=bool(effect and any(o.get('kind')=='search_or_recover' for o in effect.get('operations',()))),
-                           material_events=resolved_events,effect_events=effect_events)
+                           material_events=resolved_events,effect_events=effect_events,overlay_hosts=overlay_hosts)
         if operation=='activate':paid=effect_paid
         return _Projection(committed,resolved,operation,tuple(codes),stage,i,paid,bindings,tuple(chosen),material_kind,effect_description)
 
@@ -607,8 +717,9 @@ class DuelPlanner:
                            (projection.paid_materials if projection.material_kind is not None else ()))
 
     def _continuation(self, state, depth, risk):
-        best, path = self._value(state), []  # stopping/reserving is a real alternative
-        if depth == 0 or self._exhausted(): return best, path
+        if depth == 0 or self._exhausted():
+            return _Line(state)
+        branches = []
         seen=set()
         for n, plan in enumerate(self.plans):
             cursor = state.cursors[n]
@@ -626,27 +737,28 @@ class DuelPlanner:
             key=(replace(projection,resolved=projected),tuple(cursors))
             if key in seen:continue
             seen.add(key);self._nodes += 1
-            good, suffix = self._continuation(projected, depth-1, risk)
+            good = self._continuation(projected, depth-1, risk)
             p = risk if operation in ("activate", "summon", "special_summon") else 0.
-            bad = self._value(state)
+            bad = None
             if p and not self._exhausted():
                 self._nodes += 1
                 failed = self._failure(projection)
-                if failed is not None: bad, _ = self._continuation(failed, depth-1, 0.)
-            expected = (1-p)*good+p*bad
-            if expected > best:
-                best, path = expected, [{"plan": plan.plan_id, "operation": operation, "card_ids": list(codes),
-                    "effect_description":description,
-                    "success_value": good, "response_value": bad, "response_probability": p,
-                    "response_stage":projection.stage,"committed_materials":list(projection.paid_materials)
-                        if projection.stage == "summon_attempt_after_material_commitment" else [],
-                    "retry_rule_status":"unknown_requires_engine"}] + suffix
-        return best, path
+                if failed is not None:
+                    bad = self._continuation(failed, depth-1, 0.)
+            step = {"plan": plan.plan_id, "operation": operation, "card_ids": list(codes),
+                    "effect_description": description, "response_probability": p,
+                    "response_stage": projection.stage, "committed_materials": list(projection.paid_materials)
+                    if projection.stage == "summon_attempt_after_material_commitment" else [],
+                    "retry_rule_status": "unknown_requires_engine"}
+            branches.append((step, good, bad))
+        return _Line(state, tuple(branches))
 
     def _exhausted(self):
         return self._nodes >= self._root_limit or time.perf_counter() >= self._deadline
 
     def _cursors(self, request):
+        if self.live_cb is not None:
+            return self.live_cb.live_cursors
         m = self.memory
         result = []
         own = Counter((c.card_id,c.zone) for c in request.observation.cards if c.controller == request.observation.observer)
@@ -709,31 +821,67 @@ class DuelPlanner:
         return [n for n,p in enumerate(self.plans)
                 if self._step_matches(p,state.cursors[n],operation,codes,effect_description)]
 
-    def evaluate(self, request, neural_logits):
+    def _root_matches(self, request, action, codes, state):
+        if self.live_cb is not None:
+            return [index for index, _ in self.live_cb.by_action.get(action.action_id, ())]
+        return self._matches(self._operation(request, action), codes, state,
+                             effect_description=None if action.details is None else action.details.description)
+
+    def observe_responses(self, request, response_windows):
+        obs = request.observation
+        if self.response_likelihoods is not None:
+            identity = (request.context.run_id, request.duel_id, obs.observer)
+            if identity != self._response_identity:
+                self._response_identity = identity
+                self.response_belief = ResponseBelief(self.response_likelihoods, obs.observer)
+            for window in response_windows:
+                if window.context.platform != VIRTUAL_CLIENT or window.turn > obs.turn:
+                    raise ContractError("response evidence is outside the active client or public turn")
+                self.response_belief.observe(window)
+        elif response_windows:
+            raise ContractError("response windows require the observing seat's likelihood model")
+
+    def evaluate(self, request, neural_logits, *, response_windows=(), leaf_evaluator=None, deadline=None):
         import torch
         if not isinstance(request, DecisionRequest): raise ContractError("validated player request required")
         if request.context.seed is not None: raise ContractError("controller duel seeds cannot enter planning")
         if neural_logits.ndim != 1 or len(neural_logits) != len(request.actions): raise ContractError("complete root logits required")
-        self._nodes = 0; self._deadline = time.perf_counter()+self.budget.seconds
+        started = time.perf_counter()
+        self._nodes = 0; self._deadline = started + self.budget.seconds
+        if deadline is not None:
+            self._deadline = min(self._deadline, deadline)
+        complete_by = self._deadline
+        resource_projection = leaf_evaluator is None
+        if not resource_projection:
+            # Reserve half of the available window for the single outcome batch.
+            self._deadline = (started + complete_by) / 2
         self._root_limit = self.budget.nodes
         self._observe(request)
+        self.observe_responses(request, response_windows)
         obs, m = request.observation, self.memory
         visible = {c.ref: c for c in obs.cards}
         ids = {r:c.card_id for r,c in visible.items() if c.card_id is not None}
         ids.update({c.ref:c.card_id for c in request.search_choices})
         ids.update({c.ref:c.card_id for c in request.selection_choices if c.card_id is not None})
+        owned = [c for c in obs.cards if c.controller == obs.observer and c.card_id is not None]
+        own_indices = {c.ref: i for i, c in enumerate(owned)}
         cards = [(c.card_id,c.zone,c.attack if c.attack is not None else self.facts.get(c.card_id,{}).get("attack",0))
-                 for c in obs.cards if c.controller == obs.observer and c.card_id is not None]
+                 for c in owned]
         counts = Counter(c for c,_,_ in cards)
         for code,n in (self.inventory-counts).items(): cards.extend([(code,"deck",self.facts.get(code,{}).get("attack",0))]*n)
         state = _State(tuple(cards), self._cursors(request),normal_used=m.normal_used,phase=obs.phase,
                        summon_locks=tuple(sorted(m.summon_locks)),life_points=obs.life_points[obs.observer])
-        belief = self._belief(request); risk = belief["response_probability"]
+        belief = self._belief(request); fixed_risk = belief["response_probability"]
+        if self.fixed_response_probability is not None:
+            fixed_risk = self.fixed_response_probability
+            belief.update(response_probability=fixed_risk, probability_status="declared_fixed_probability")
+        if self.response_belief is not None:
+            belief.update(probability_status="window_conditioned_bayesian", fixed_response_probability=fixed_risk,
+                          response_probability=None, window_estimates={})
         values = neural_logits.detach().cpu().tolist()
         def rank(i):
             a = request.actions[i]; codes = tuple(ids[r] for r in a.card_refs if r in ids)
-            matches = self._matches(self._operation(request,a), codes, state,
-                                    effect_description=None if a.details is None else a.details.description)
+            matches = self._root_matches(request, a, codes, state)
             return values[i]+(2. if matches else 0.)
         # Keep a neural shortlist plus CB-compatible roots found within the
         # SAME time budget. Large declaration/selection windows cannot turn a
@@ -745,19 +893,28 @@ class DuelPlanner:
                 if scanned >= 1024 or time.perf_counter() >= self._deadline: break
                 scanned += 1
                 codes = tuple(ids[r] for r in a.card_refs if r in ids)
-                if self._matches(self._operation(request,a),codes,state,
-                        effect_description=None if a.details is None else a.details.description): pool.add(i)
+                if self._root_matches(request, a, codes, state): pool.add(i)
         roots = sorted(pool,key=lambda i:(-rank(i),i))[:self.budget.roots]
-        baseline = self._value(state); scores = {}; branches = []
+        root = _Line(state)
+        candidates = []
         for i in roots:
             if self._nodes >= self.budget.nodes or time.perf_counter() >= self._deadline: break
             self._root_limit = min(self.budget.nodes,self._nodes+max(1,self.budget.nodes//len(roots)))
             self._nodes += 1
             a = request.actions[i]; codes = tuple(ids[r] for r in a.card_refs if r in ids)
             operation = self._operation(request,a)
+            risk = fixed_risk
+            if self.response_belief is not None and operation in OPERATIONS:
+                if operation not in belief["window_estimates"]:
+                    ctx = context_for(request, VIRTUAL_CLIENT, operation)
+                    belief["window_estimates"][operation] = self.response_belief.probability(ctx, obs.turn)
+                risk = belief["window_estimates"][operation]["probability"]
             description=None if a.details is None else a.details.description
-            projection = self._project(state,operation,codes,root=True,effect_description=description) if codes and operation in ("summon","special_summon","activate","search") else None
-            matching = self._matches(operation, codes, state,effect_description=description)
+            entity_index = own_indices.get(a.card_refs[0]) if a.card_refs else None
+            projection = (self._project(state, operation, codes, root=True, effect_description=description,
+                                        entity_index=entity_index)
+                          if codes and operation in ("summon", "special_summon", "activate", "search") else None)
+            matching = self._root_matches(request, a, codes, state)
             if operation == "activate" and not matching:
                 # Unsupported effect semantics retain the neural prior. A cost
                 # without its unknown benefit would systematically suppress it.
@@ -766,20 +923,70 @@ class DuelPlanner:
             for n in matching if projection is not None else ():
                 cursors = list(projected.cursors); cursors[n] += 1
                 projected = replace(projected,cursors=tuple(cursors))
-            good, path = (self._continuation(projected,self.budget.depth-1,risk)
-                          if projected is not state else (baseline,[]))
+            good_line = self._continuation(projected, self.budget.depth-1, risk) if projected is not state else root
             p = risk if projected is not state and codes and operation in ("summon","special_summon","activate") else 0.
-            bad = baseline
-            response_status = "not_evaluated"; recovery = []
+            bad_line = None
+            response_status = "not_evaluated"
             if p and projection is not None and not self._exhausted():
                 self._nodes += 1
                 failed = self._failure(projection)
                 response_status = "unknown_requires_engine" if failed is None else "stage_conditioned_resource_projection"
                 if failed is not None:
-                    bad,recovery = self._continuation(failed,self.budget.depth-1,0.)
-            value = (1-p)*good+p*bad-baseline
+                    bad_line = self._continuation(failed, self.budget.depth-1, 0.)
+            candidates.append((i, operation, codes, risk, description, projection, good_line, bad_line, p, response_status))
+
+        projection_exhausted = self._exhausted()
+        self._deadline = complete_by
+        observation_count = 0
+        if resource_projection:
+            def value_of(s):
+                return (self._value(s),)
+        else:
+            projected_states = {state: obs}
+            for _, _, _, _, _, projection, success, response, _, _ in candidates:
+                if projection is not None:
+                    for line in (success, response):
+                        if line is None:
+                            continue
+                        for leaf in line.states():
+                            if leaf not in projected_states:
+                                projected_states[leaf] = _projected_observation(obs, state, leaf)
+            # Several legal paths can reach the same observation with different
+            # future eligibility. Keep their nodes, share the head evaluation.
+            indices, lookup = {}, {}
+            for leaf, observation in projected_states.items():
+                if observation is not None:
+                    key = (observation.cards, observation.hand_counts, observation.deck_counts, observation.life_points)
+                    lookup[leaf] = indices.setdefault(key, (len(indices), observation))[0]
+            estimates = {}
+            if len(projected_states) > 1 and time.perf_counter() < complete_by:
+                batch = tuple(observation for _, observation in indices.values())
+                outcomes = leaf_evaluator(batch)
+                if (len(outcomes) != len(batch) or any(len(row) != 3 or
+                        any(not math.isfinite(x) or not 0. <= x <= 1. for x in row) or
+                        abs(sum(row)-1.) > 1e-5 for row in outcomes)):
+                    raise ContractError("the outcome model must return loss/draw/win for every projected observation")
+                observation_count = len(batch)
+                if time.perf_counter() < complete_by:
+                    estimates = {leaf: outcomes[index] for leaf, index in lookup.items()}
+            value_of = estimates.get
+
+        baseline = value_of(state)
+        scores, branches = {}, []
+        evaluated_roots = 0
+        for i, operation, codes, risk, description, projection, good_line, bad_line, p, response_status in candidates:
+            a = request.actions[i]
+            good, path = _estimate(good_line, value_of, resource_projection=resource_projection)
+            if bad_line is None:
+                bad, recovery = (baseline if resource_projection else None), []
+            else:
+                bad, recovery = _estimate(bad_line, value_of, resource_projection=resource_projection)
+            estimate = _chance(good, bad, p)
+            evaluated = baseline is not None and estimate is not None and (resource_projection or projection is not None)
+            evaluated_roots += int(evaluated)
+            value = estimate[-1]-baseline[-1] if evaluated else 0.
             combat = []
-            if operation == "attack" and a.card_refs:
+            if resource_projection and operation == "attack" and a.card_refs:
                 attacker = visible.get(a.card_refs[0]); target = visible.get(a.card_refs[1]) if len(a.card_refs)>1 else None
                 attack = max(0,attacker.attack or 0) if attacker else 0
                 defending = bool(target and (target.position or 0)&10)
@@ -793,18 +1000,21 @@ class DuelPlanner:
                     combat.append({"defending_stat":defense,"probability":probability,
                                    "gain":gain,"status":"unknown-stat-prior" if unknown else "visible-stat-projection"})
                     value += (1-risk)*probability*gain
-            if request.prompt and request.prompt.message in (15,20,23,26) and operation == "select":
+            if resource_projection and request.prompt and request.prompt.message in (15,20,23,26) and operation == "select":
                 # Keep the chosen goal and materials through incremental windows;
                 # rank legal alternatives by opportunity cost of remaining fuel.
                 reserved = set(c for plan in self.plans for op,cs in plan.steps[state.cursors[self.plans.index(plan)]:] for c in cs if op != "special_summon")
                 value -= sum(self._power(c)*.15 + (.45 if c in reserved else 0.) for c in codes)
                 if m.goal in codes: value += 2.
                 if a.details and a.details.operation == "remove": value -= .6
-            if not request.search_choices and request.prompt and request.prompt.message in (15,20,23,26):
+            if resource_projection and not request.search_choices and request.prompt and request.prompt.message in (15,20,23,26):
                 value += self._materials(request,a,ids)
-            if a.details and a.details.operation == "shuffle": value -= 2.
+            if resource_projection and a.details and a.details.operation == "shuffle": value -= 2.
             scores[i] = 4*math.tanh(value*self.budget.strength/4)
-            branches.append({"action_index":i,"projected_gain":value,"success_value":good,"response_value":bad,
+            branches.append({"action_index":i,"projected_gain":value,
+                             "success_value":None if good is None else good[-1],
+                             "response_value":None if bad is None else bad[-1],
+                             "outcome_loss_draw_win":estimate if not resource_projection and evaluated else None,
                              "effect_description":description,
                              "effect_projection_status":('unknown_costs_conditions_or_restrictions' if
                                  operation=='activate' and projection is None else 'conditional'),
@@ -825,19 +1035,24 @@ class DuelPlanner:
                 "use_vs_activation_counts_inferred":False,"root_legality":"engine_provided",
                 "counter_queries":self.limits.view(),"reference_library":library_reference(),
                 "standard_named_card_activation_limit":"pending_direct_official_evidence"},
-            "projection_revision":3,
+            "projection_revision":4,
             "nodes":self._nodes,"node_limit":self.budget.nodes,"depth_limit":self.budget.depth,
             "cb_roots_scanned":scanned,"cb_scan_limit":1024,
-            "root_count":len(branches),"budget_exhausted":self._nodes >= self.budget.nodes or time.perf_counter() >= self._deadline,"branches":branches,
+            "root_count":len(branches),"evaluated_roots":evaluated_roots,"outcome_observations":observation_count,
+            "budget_exhausted":projection_exhausted or time.perf_counter() >= self._deadline,"branches":branches,
             "projection_status":"conditional-approximate-not-core-verified",
             "starting_conditions":{p.plan_id:{"required":list(p.opening),
                 "currently_in_hand": all(Counter(c for c,z,_ in cards if z == "hand")[c]>=n for c,n in Counter(p.opening).items())}
                 for p in self.plans}}
+        if not resource_projection:
+            receipt["baseline_loss_draw_win"] = baseline
         self.last_receipt = receipt
         return neural_logits + neural_logits.new_tensor(bias), receipt
 
     def accepted(self, request, action):
         """Called only AFTER actual engine.submit returned successfully."""
+        if self.live_cb is not None:
+            self.live_cb.accepted(request, action)
         ids = {c.ref:c.card_id for c in request.observation.cards if c.card_id is not None}
         ids.update({c.ref:c.card_id for c in request.search_choices})
         ids.update({c.ref:c.card_id for c in request.selection_choices if c.card_id is not None})

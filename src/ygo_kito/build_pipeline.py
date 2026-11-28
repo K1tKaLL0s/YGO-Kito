@@ -6,12 +6,14 @@ Card-list legality, conditional route success and quality are separate results.
 
 from collections import Counter
 from dataclasses import asdict
-from pathlib import Path
+from functools import cached_property
+from pathlib import Path, PurePosixPath
 import sqlite3
 import time
 import math
 
 from .build_contracts import BuildTask, DeckParts, ZONES, digest
+from .card_identity import native_card_identity, rule_name_id
 from .contracts import ActionSelection, Versions
 from .deck_profile import validate_deck_parts
 from .native import NativeError, NativeNormalEngine, banlist_limits
@@ -19,13 +21,80 @@ from .native_assets import verify_resources
 from .normal_duel import request_digest
 from .validation import ContractError, fields, integer
 
+ROUND_CANDIDATE_LIMIT = 5
+
 EXTRA_TYPES = 0x40 | 0x2000 | 0x800000 | 0x4000000
+
+
+class MissingNativeScript(NativeError):
+    def __init__(self, files):
+        self.files = tuple(files)
+        super().__init__("missing locked Lua source: " + ", ".join(self.files))
+
+
+class CatalogNativeEngine(NativeNormalEngine):
+    """Use the rule-name field of the locked client/core card-data contract."""
+
+    def __init__(self, assets, **options):
+        self._catalog_assets = assets
+        self._failed_scripts = set()
+        super().__init__(assets.root, **options)
+
+    def _deck_limits(self):
+        # The base reader also keeps rows without display text for generated
+        # entities. The joined catalog supplies the printed-identity evidence.
+        self._rows.update(self._catalog_assets.rows)
+        return dict(self._catalog_assets.limits)
+
+    def _install_callbacks(self):
+        super()._install_callbacks()
+        overrides = self._catalog_assets.native_code_overrides
+        original_script, original_card, log_handler = self._callbacks
+
+        def read_script(name, length):
+            result = original_script(name, length)
+            if not result and name:
+                try:
+                    relative = name.decode().removeprefix("./").removeprefix("script/")
+                except UnicodeDecodeError:
+                    return result
+                path = PurePosixPath(relative)
+                if (path.suffix == ".lua" and not path.is_absolute() and ".." not in path.parts
+                        and "\\" not in relative and path.as_posix() == relative):
+                    self._failed_scripts.add(relative)
+            return result
+
+        def read_card(code, target):
+            result = original_card(code, target)
+            if identity := overrides.get(code):
+                printed, rule_name = identity
+                target.contents.alias = printed if printed != code else 0
+                target.contents.rule_code = rule_name if rule_name != printed else 0
+            return result
+
+        script_reader = self._script_type(read_script)
+        card_reader = self._card_type(read_card) if overrides else original_card
+        self._callbacks = (script_reader, card_reader, log_handler)
+        self.lib.set_script_reader(script_reader)
+        if overrides:
+            self.lib.set_card_reader(card_reader)
+
+    def _check_callbacks(self):
+        try:
+            super()._check_callbacks()
+        except NativeError as error:
+            if self._failed_scripts and (lua := self._catalog_assets.effect_lua_source) is not None:
+                missing = sorted(filename for filename in self._failed_scripts if not lua.has_script(filename))
+                if missing:
+                    raise MissingNativeScript(missing) from error
+            raise
 
 
 class BuildAssets:
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.receipt = verify_resources(self.root)
+        self._lua_assets_verified = True
         src = self.root / "engine-src"
         with sqlite3.connect((src / "database/locales/zh-CN/cards.cdb").as_uri() + "?mode=ro", uri=True) as db:
             db.row_factory = sqlite3.Row
@@ -36,6 +105,30 @@ class BuildAssets:
                             h["client_protocol"], "native-effect-duel-v1", "2026.10:" + h["banlist"])
         self.environment = {"environment_id": "custom-native-current", "versions": asdict(versions),
                             "authority": "custom", "release_cutoff": None}
+
+    @property
+    def effect_lua_source(self):
+        if not getattr(self, "_lua_assets_verified", False):
+            return None
+        source = self._locked_lua_source
+        source.assert_binding(self.root, self.receipt)
+        return source
+
+    @cached_property
+    def _locked_lua_source(self):
+        from .effect_lua import LuaEffectSource
+
+        return LuaEffectSource(self.root, self.receipt)
+
+    @cached_property
+    def native_code_overrides(self):
+        return {code: identity for code, row in self.rows.items() if (alias := row.get("alias"))
+                and (identity := native_card_identity(self.rows, code)) != (alias, alias)}
+
+    def engine_factory(self, root, **options):
+        if Path(root).resolve() != self.root:
+            raise ContractError("construction engine cannot use another physical resource root")
+        return CatalogNativeEngine(self, **options)
 
     def environment_for(self, kind):
         from .build_contracts import DISCOVERY_GOALS
@@ -54,7 +147,7 @@ class BuildAssets:
         required = Counter()
         for req in task.requirements:
             code = req["card_id"]
-            required[self.rows[code]["alias"] or code] += req["minimum"]
+            required[rule_name_id(self.rows, code)] += req["minimum"]
         if any(n > self.limits.get(code, 3) for code, n in required.items()):
             raise ContractError("required cards conflict with combined alias/banlist limits")
 
@@ -98,7 +191,7 @@ class BuildAssets:
                     raise ContractError("skeleton card outside original environment")
                 if zone != 'side' and bool(row['type'] & EXTRA_TYPES) != (zone == 'extra'):
                     raise ContractError("skeleton card in wrong section")
-                counts[row['alias'] or code] += 1
+                counts[rule_name_id(self.rows, code)] += 1
         if any(n > self.limits.get(code, 3) for code, n in counts.items()):
             raise ContractError("skeleton exceeds combined copy limits")
         for req in task.requirements:
@@ -127,12 +220,81 @@ def _parts(parts):
     return DeckParts(*(tuple(sorted(parts[zone])) for zone in ZONES))
 
 
-def _goal_candidates(task, assets, base=None, *, skeleton=None, candidate_ids=None):
+class DeckEdits:
+    """Check small edits against one legal inventory before building a listing."""
+
+    def __init__(self, task, assets, base):
+        from .build_semantics import count
+
+        self.task = task
+        self.assets = assets
+        self.counts = {zone: Counter(getattr(base, zone)) for zone in ZONES}
+        self.pool = set(task.pool)
+        self.aliases = Counter()
+        for counts in self.counts.values():
+            for card, quantity in counts.items():
+                self.aliases[rule_name_id(assets.rows, card)] += quantity
+        self.constraints = [
+            (item, count(base, item, assets.rows))
+            for item in task.goal.get("constraints", ())
+        ]
+
+    def rejection(self, changes):
+        from .build_semantics import matches
+
+        aliases = Counter()
+        deltas = {}
+        for zone in ZONES:
+            edit = changes[zone]
+            removed, added = Counter(edit["removed"]), Counter(edit["added"])
+            if len(edit["removed"]) != len(edit["added"]):
+                return "deck does not preserve required section sizes"
+            if removed - self.counts[zone]:
+                return "removed card is absent from the original section"
+            for card in added:
+                if card not in self.pool:
+                    return "card absent from declared OCG pool"
+                if zone != "side" and bool(self.assets.rows[card]["type"] & EXTRA_TYPES) != (zone == "extra"):
+                    return "card is in the wrong section"
+            delta = deltas[zone] = added.copy()
+            delta.subtract(removed)
+            for card, quantity in delta.items():
+                aliases[rule_name_id(self.assets.rows, card)] += quantity
+        if any(self.aliases[card] + quantity > self.assets.limits.get(card, 3)
+               for card, quantity in aliases.items()):
+            return "combined main/extra/side alias limit exceeded"
+        for requirement in self.task.requirements:
+            zone, card = requirement["zone"], requirement["card_id"]
+            quantity = self.counts[zone][card] + deltas[zone][card]
+            if not requirement["minimum"] <= quantity <= requirement["maximum"]:
+                return "deck violates a fixed goal/card constraint"
+        for item, before in self.constraints:
+            after = before + sum(quantity for zone in item["zones"] for card, quantity in deltas[zone].items()
+                                 if quantity and matches(self.assets.rows[card], item["predicate"]))
+            if not item["minimum"] <= after <= item["maximum"]:
+                return "deck violates semantic count constraint: " + item["id"]
+        return None
+
+    def inventory(self, changes):
+        return {zone: self.counts[zone] - Counter(changes[zone]["removed"]) + Counter(changes[zone]["added"])
+                for zone in ZONES}
+
+    def materialize(self, changes):
+        inventory = self.inventory(changes)
+        return DeckParts(*(tuple(sorted(inventory[zone].elements())) for zone in ZONES))
+
+
+def candidate_limit(task):
+    return min(ROUND_CANDIDATE_LIMIT, task.candidate_budget)
+
+
+def _goal_candidates(task, assets, base=None, *, skeleton=None, candidate_ids=None, draft_graph=None, catalog=None):
     """Bounded constraint construction followed by model ranking, not learned rule code."""
     assets.check_task(task)
     if task.goal['kind']=='deck_constraints':
         from .build_semantics import solve_candidates
-        return solve_candidates(task,assets,base,skeleton=skeleton,candidate_ids=candidate_ids)['candidates']
+        return solve_candidates(task,assets,base,skeleton=skeleton,candidate_ids=candidate_ids,
+                                candidate_count=candidate_limit(task), draft_graph=draft_graph, catalog=catalog)['candidates']
     if skeleton is not None:
         assets.validate_skeleton(task, skeleton)
     if base is not None:
@@ -143,20 +305,26 @@ def _goal_candidates(task, assets, base=None, *, skeleton=None, candidate_ids=No
     found = []
     if base is not None and assets.accepts(task, base):
         found.append(base)
-    for rotation in range(min(4, task.candidate_budget)):
+    for rotation in range(min(4, candidate_limit(task) - len(found))):
         parts = {zone: [] for zone in ZONES}
         for req in task.requirements:
             parts[req["zone"]].extend([req["card_id"]] * req["minimum"])
         if skeleton is not None:
             parts = {z: list((Counter(parts[z]) | Counter(getattr(skeleton, z))).elements()) for z in ZONES}
-        all_counts = Counter(assets.rows[c]["alias"] or c for cards in parts.values() for c in cards)
+        all_counts = Counter(rule_name_id(assets.rows, c) for cards in parts.values() for c in cards)
         valid = True
         allowed = task.pool if candidate_ids is None else tuple(candidate_ids)
         if not set(allowed) <= set(task.pool):
             raise ContractError('candidate query exceeds original task card pool')
         pool = list(allowed[rotation:] + allowed[:rotation])
         for zone in ZONES:
-            priority = ([] if base is None else list(getattr(base, zone))) + pool
+            base_zone = [] if base is None else list(getattr(base, zone))
+            if zone == "side":
+                main_pool = [c for c in pool if c in assets.rows and not (assets.rows[c]["type"] & EXTRA_TYPES)]
+                extra_pool = [c for c in pool if c in assets.rows and (assets.rows[c]["type"] & EXTRA_TYPES)]
+                priority = base_zone + main_pool + extra_pool
+            else:
+                priority = base_zone + pool
             while len(parts[zone]) < task.sizes[zone]:
                 progressed = False
                 for code in priority:
@@ -165,7 +333,7 @@ def _goal_candidates(task, assets, base=None, *, skeleton=None, candidate_ids=No
                         continue
                     if zone in ("main", "extra") and bool(row["type"] & EXTRA_TYPES) != (zone == "extra"):
                         continue
-                    alias = row["alias"] or code
+                    alias = rule_name_id(assets.rows, code)
                     maximum = next((r["maximum"] for r in task.requirements if r["zone"] == zone and r["card_id"] == code), 3)
                     if all_counts[alias] >= assets.limits.get(alias, 3) or parts[zone].count(code) >= maximum:
                         continue
@@ -177,97 +345,127 @@ def _goal_candidates(task, assets, base=None, *, skeleton=None, candidate_ids=No
                 if not progressed:
                     valid = False
                     break
-        candidate = _parts(parts)
-        if valid and assets.accepts(task, candidate) and candidate not in found:
-            found.append(candidate)
-        if len(found) >= task.candidate_budget:
-            break
+        if valid:
+            candidate = _parts(parts)
+            if assets.accepts(task, candidate) and candidate not in found:
+                found.append(candidate)
     return found
 
 
-def goal_candidates(task, assets, base=None, *, feedback=(), return_portfolio=False,mechanism_groups=None,trace=None,graph=None,candidate_ids=None):
+def goal_candidates(task, assets, base=None, *, skeleton=None, feedback=(), return_portfolio=False,
+                    mechanism_groups=None, trace=None, graph=None, candidate_ids=None, rank_ideas=None,
+                    recognized_cards=(), draft_graph=None, catalog=None):
     from .construction_candidates import portfolio
-    initial = _goal_candidates(task, assets, base, candidate_ids=candidate_ids)
-    portfolio_trace = {}
-    rows = portfolio(task, assets, base=base, initial=initial, feedback=feedback,mechanism_groups=mechanism_groups,trace=portfolio_trace,graph=graph,candidate_ids=candidate_ids)
+
+    if base is not None and assets.accepts(task, base):
+        return edit_candidates(task, assets, base, feedback=feedback, return_portfolio=return_portfolio,
+                               mechanism_groups=mechanism_groups, trace=trace, graph=graph,
+                               candidate_ids=candidate_ids, rank_ideas=rank_ideas,
+                               recognized_cards=recognized_cards)
+    # Without a complete starting list, fill the requested skeleton first.
+    # Each solver call owns a slot; edits of these lists belong to later rounds.
+    initial = _goal_candidates(task, assets, base, skeleton=skeleton, candidate_ids=candidate_ids,
+                               draft_graph=draft_graph, catalog=catalog)
+    rows = portfolio(task, assets, initial=initial, trace=trace)
     if trace is not None:
-        trace.update(generator="existing_goal_solver_and_portfolio", initial_candidates=len(initial),
-                     portfolio_candidates=len(rows), candidate_budget=task.candidate_budget,
-                     portfolio=portfolio_trace,internal_solver_filter_trace="not_available")
+        trace.update(generator="goal_solver", complete_list_attempt_limit=candidate_limit(task))
     return rows if return_portfolio else [row["deck"] for row in rows]
 
 
-def edit_candidates(task, assets, base, *, require_edit=False, feedback=(), return_portfolio=False,mechanism_groups=None,trace=None,graph=None,search_offset=0,candidate_ids=None):
+def edit_candidates(task, assets, base, *, require_edit=False, feedback=(), return_portfolio=False,
+                    mechanism_groups=None, trace=None, graph=None, search_offset=0, candidate_ids=None, rank_ideas=None, recognized_cards=(),
+                    review_slots=()):
+    from .construction_candidates import portfolio
+
     assets.validate(task, base)
     pool = task.pool if candidate_ids is None else tuple(candidate_ids)
     if not set(pool) <= set(task.pool):
-        raise ContractError('edit query exceeds original task card pool')
-    from .construction_candidates import portfolio
-    found, origins, families, zone_limits = [], {}, {}, {}
+        raise ContractError("edit query exceeds original task card pool")
+    edits = DeckEdits(task, assets, base)
+    families, zone_limits = {}, {}
 
-    def substitutions(zone):
-        removed_cards = sorted(set(getattr(base, zone)))
+    def ideas(zone, other=None):
+        removed_cards = sorted(edits.counts[zone])
+        added_cards = list(pool) if other is None else sorted(edits.counts[other])
         start = search_offset % max(1, len(removed_cards))
-        pool_start = search_offset % len(pool)
+        pool_start = search_offset % max(1, len(added_cards))
         for removed in removed_cards[start:] + removed_cards[:start]:
-            for added in pool[pool_start:] + pool[:pool_start]:
-                if added != removed:
-                    parts = base.to_dict()
-                    parts[zone].remove(removed); parts[zone].append(added)
-                    yield _parts(parts), {"kind":"single_zone_substitution", "zones":[zone],
-                        "removed":{zone:removed}, "added":{zone:added}}
+            for added in added_cards[pool_start:] + added_cards[:pool_start]:
+                if added == removed:
+                    continue
+                change = {z: {"added": [], "removed": []} for z in ZONES}
+                change[zone] = {"removed": [removed], "added": [added]}
+                generation = {"kind": "single_zone_substitution", "zones": [zone],
+                              "removed": {zone: removed}, "added": {zone: added}}
+                if other is not None:
+                    change[other] = {"removed": [added], "added": [removed]}
+                    generation.update(kind="atomic_cross_zone_exchange", zones=[zone, other],
+                                      removed={zone: removed, other: added}, added={zone: added, other: removed},
+                                      combined_inventory_preserved=True)
+                yield change, generation
 
-    def exchanges(zone, other):
-        # Validate the complete exchange, never its copy-limit-breaking halfway
-        # state. Every listed copy stays in the inventory and section sizes stay
-        # fixed; target requirements and destination legality still apply.
-        for removed in sorted(set(getattr(base, zone))):
-            for added in sorted(set(getattr(base, other))):
-                if added != removed:
-                    parts = base.to_dict()
-                    parts[zone].remove(removed); parts[other].remove(added)
-                    parts[zone].append(added); parts[other].append(removed)
-                    yield _parts(parts), {"kind":"atomic_cross_zone_exchange", "zones":[zone,other],
-                        "removed":{zone:removed,other:added}, "added":{zone:added,other:removed},
-                        "combined_inventory_preserved":True}
-
+    # Keep a small menu of edits per section, alternating substitutions and
+    # exchanges. These records contain only the cards that would change.
+    found = []
+    if review_slots:
+        # Try all eligible replacements inside the screened S2 `pool` first;
+        # ONLY fall back to `task.pool` if `pool` contains zero valid replacements for that zone.
+        pool_set = set(pool)
+        for slot in review_slots:
+            zone, outgoing = slot['zone'], slot['card']
+            if not edits.counts[zone].get(outgoing):
+                continue
+            replaced = False
+            for source_pool in (pool, (c for c in task.pool if c not in pool_set)):
+                for incoming in source_pool:
+                    if incoming == outgoing or bool(assets.rows[incoming]['type'] & EXTRA_TYPES) != (zone == 'extra'):
+                        continue
+                    change = {z: dict(removed=[], added=[]) for z in ZONES}
+                    change[zone] = dict(removed=[outgoing], added=[incoming])
+                    if not edits.rejection(change):
+                        found.append(dict(changes=change, strategy='quality_slot', edited_zones=[zone],
+                            proposal_basis=slot['reason'], generation=dict(kind='quality_slot', zone=zone,
+                                removed=outgoing, added=incoming, reason=slot['reason'])))
+                        replaced = True
+                        break
+                if replaced:
+                    break
+            if len(found) >= candidate_limit(task) - 1:
+                break
     for position, zone in enumerate(ZONES):
-        streams = [("single:"+zone, iter(substitutions(zone)))]
-        streams += [("exchange:"+zone+"+"+other, iter(exchanges(zone,other))) for other in ZONES[position+1:]]
+        streams = [("single:" + zone, ideas(zone))]
+        streams.extend(("transfer:" + zone + "+" + other, ideas(zone, other)) for other in ZONES[position + 1:])
         count = 0
         while streams and count < 32:
             for name, stream in streams[:]:
-                stats = families.setdefault(name, {"attempted":0,"accepted":0,"filtered":{},"rejection_samples":[]})
-                try:
-                    candidate, origin = next(stream)
-                except StopIteration:
-                    streams.remove((name,stream)); continue
-                stats["attempted"] += 1
-                try:
-                    assets.validate(task, candidate)
-                    reason = "duplicate_candidate" if candidate in origins else None
-                except ContractError as error:
-                    reason = str(error)
-                if reason is not None:
-                    stats["filtered"][reason] = stats["filtered"].get(reason,0)+1
-                    if len(stats["rejection_samples"]) < 2:
-                        stats["rejection_samples"].append({"edit":origin,"reason":reason})
+                stats = families.setdefault(name, {"attempted": 0, "accepted": 0, "filtered": {}, "rejection_samples": []})
+                choice = next(stream, None)
+                if choice is None:
+                    streams.remove((name, stream))
                     continue
-                found.append(candidate); origins[candidate] = origin
-                stats["accepted"] += 1; count += 1
-                if count == 32: break
-        zone_limits[zone] = {"accepted":count,"limit":32,"enumeration_complete":not streams}
-    portfolio_trace = {}
-    rows = portfolio(task, assets, base=base, singles=found, feedback=feedback, require_edit=require_edit,mechanism_groups=mechanism_groups,trace=portfolio_trace,graph=graph,candidate_ids=candidate_ids)
-    for row in rows:
-        if row["deck"] in origins:
-            row["generation"] = origins[row["deck"]]
+                change, generation = choice
+                stats["attempted"] += 1
+                reason = edits.rejection(change)
+                if reason:
+                    stats["filtered"][reason] = stats["filtered"].get(reason, 0) + 1
+                    if len(stats["rejection_samples"]) < 2:
+                        stats["rejection_samples"].append({"edit": generation, "reason": reason})
+                    continue
+                found.append({"changes": change, "strategy": name, "generation": generation,
+                              "edited_zones": generation["zones"], "proposal_basis": generation["kind"]})
+                stats["accepted"] += 1
+                count += 1
+                if count == 32:
+                    break
+        zone_limits[zone] = {"accepted": count, "limit": 32, "enumeration_complete": not streams}
+    rows = portfolio(task, assets, base=base, singles=found, feedback=feedback, require_edit=require_edit,
+                     mechanism_groups=mechanism_groups, trace=trace, graph=graph, candidate_ids=candidate_ids,
+                     edits=edits, search_offset=search_offset, rank_ideas=rank_ideas, recognized_cards=recognized_cards)
     if trace is not None:
         trace.update(generator="bounded_substitutions_and_atomic_exchanges", families=families,
-            zone_limits=zone_limits, legal_edit_candidates=len(found), portfolio_candidates=len(rows),
-            legal_edits_outside_portfolio=sum(deck not in [r["deck"] for r in rows] for deck in found),
-            candidate_budget=task.candidate_budget,portfolio=portfolio_trace,
-            constraints_checked=["section_sizes","destination_zone","combined_alias_copy_limits","explicit_task_constraints"])
+                     zone_limits=zone_limits, legal_edit_ideas=len(found), portfolio_candidates=len(rows),
+                     constraints_checked=["section_sizes", "destination_zone", "combined_alias_copy_limits",
+                                          "explicit_task_constraints"])
     return rows if return_portfolio else [row["deck"] for row in rows]
 
 
