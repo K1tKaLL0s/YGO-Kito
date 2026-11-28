@@ -209,6 +209,7 @@ class StandaloneConstructionTrainer:
         self.incumbent_quality = None
         self.best_admitted_deck = None
         self.best_admitted_quality = None
+        self.best_handoff = None
         self.last_binding = None
         self.candidate_archive = {}
         self.exhausted_base_shas = set()
@@ -809,6 +810,7 @@ class StandaloneConstructionTrainer:
                     if self.best_admitted_deck is None or (best_s is not None and (adm_s is None or best_s >= adm_s)):
                         self.best_admitted_deck = best_deck
                         self.best_admitted_quality = best_quality
+                        self.best_handoff = self.candidate_handoff(best_deck, self.last_gate)
             else:
                 learning_candidates = []
                 best_deck = None
@@ -870,6 +872,7 @@ class StandaloneConstructionTrainer:
                 if self.best_admitted_deck is None or (best_s is not None and (adm_s is None or best_s >= adm_s)):
                     self.best_admitted_deck = best_deck
                     self.best_admitted_quality = best_quality
+                    self.best_handoff = self.candidate_handoff(best_deck, self.last_gate)
 
         for row in learning_candidates:
             cand_deck = DeckParts.from_dict(row["deck"])
@@ -1059,6 +1062,41 @@ class StandaloneConstructionTrainer:
         self.history.append(record)
         return record
 
+    def candidate_handoff(self, deck, gate):
+        """Freeze the producer's exact Gate, candidate and evaluating model identities."""
+        if (gate.get("task_sha256") != self.task.sha256
+                or gate.get("deck_sha256") != digest(deck.to_dict())
+                or type(gate.get("candidate_version")) is not int or gate["candidate_version"] < 1):
+            raise ContractError("construction Gate belongs to a different candidate")
+        return {"schema": "construction-handoff-v1", "task": self.task.to_dict(),
+                "deck": deck.to_dict(), "construction_gate": deepcopy(gate),
+                "build_models": {r: parameter_digest(self.trainer.models[r]) for r in ROLES},
+                "scoring_profile": self.scoring_profile, "recognition_mode": self.recognition_mode,
+                "recognition_release": getattr(self.recognition_provider, "release_id", None)}
+
+    def reassess_published_deck(self, deck, *, reference_id, candidate_version):
+        """Issue a fresh S5 receipt for a frozen inventory with the current period rules."""
+        from .construction_layer_flow import normalize_function_uses
+        from .construction_quality import evaluate_functional_quality
+
+        policy, reference = host_construction_quality(
+            self.task, period_id=self.assets.period_id, reference_id=reference_id,
+            catalog=self.catalog, scoring_profile=self.scoring_profile)
+        if reference is None:
+            raise ContractError("published deck reassessment requires its independent reference")
+
+        def evaluate(inventory):
+            layer = {"axis": {"task": self.task.to_dict(), "inventory": inventory.to_dict(), "logic": None}}
+            facts = normalize_function_uses(self.task, inventory, self.catalog, policy=policy)
+            return layer, evaluate_functional_quality(layer, policy=policy, facts=facts)
+
+        layer, quality = evaluate(deck)
+        _, ref_quality = evaluate(DeckParts.from_dict(reference["deck"]))
+        gate = construction_gate(self.task, deck, self.assets, layer, policy=policy,
+                                 candidate_version=candidate_version, quality=quality,
+                                 reference_quality=ref_quality)
+        return self.candidate_handoff(deck, gate)
+
     def save_standalone_checkpoint(self, directory, checkpoint_id):
         """Save paired weights, optimizers, schedulers, RNGs, and standalone deduplication state."""
         if self.last_binding is None:
@@ -1080,6 +1118,8 @@ class StandaloneConstructionTrainer:
             "reference_meta": self._reference_meta,
             "construction_request": self.construction_request,
             "incumbent_deck": self.incumbent_deck.to_dict() if self.incumbent_deck is not None else None,
+            "best_handoff": self.best_handoff,
+            "best_admitted_score": _eval_score_and_dead(self.best_admitted_quality)[0],
             "best_admitted_deck": self.best_admitted_deck.to_dict() if self.best_admitted_deck is not None else None,
             "history": self.history,
             "model_hashes": {r: parameter_digest(self.trainer.models[r]) for r in ROLES},
@@ -1129,6 +1169,13 @@ class StandaloneConstructionTrainer:
         obj.best_admitted_deck = (
             DeckParts.from_dict(sidecar["best_admitted_deck"]) if sidecar.get("best_admitted_deck") else None
         )
+        obj.best_handoff = sidecar.get("best_handoff")
+        if obj.best_handoff is not None and (obj.best_admitted_deck is None or
+                obj.best_handoff["deck"] != obj.best_admitted_deck.to_dict() or
+                digest(obj.best_handoff["task"]) != obj.task.sha256):
+            raise ContractError("checkpoint handoff differs from the selected candidate")
+        if sidecar.get("best_admitted_score") is not None:
+            obj.best_admitted_quality = {"score": {"value": sidecar["best_admitted_score"]}}
         obj.history = list(sidecar.get("history") or ())
         return obj
 

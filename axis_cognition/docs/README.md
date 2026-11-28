@@ -1,6 +1,6 @@
 # YGO-Kito 轴与泛用认知模块 (`axis_cognition`, v1.3.2)
 
-本目录位于独立工作树 `N:\YGO-Kito\worktrees\ygo-axis-cognition\_publish_20261030`（分支 `codex/axis-cognition`），依据 [YGO-Kito_轴与泛用认知模块工程执行规范_v1.3.2.md](./YGO-Kito_轴与泛用认知模块工程执行规范_v1.3.2.md) 构建。
+现行实现随本机 `main`、构筑树和已合入该基线的下游检出发布。M1 签收位于独立认知树的 `6bf7042`，后续筛卡、补筛、单元及副本分析在构筑树 `1b09c00` 接续，完整基线为 `93569c5`。运行时从当前检出的 `ygo_kito.axis_cognition` 导入。
 
 ## 目录结构
 

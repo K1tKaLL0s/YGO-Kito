@@ -257,6 +257,8 @@ def main(argv=None):
                 first_gate_passed_round = r_idx + 1
             if trainer.best_admitted_deck is not None:
                 _export_deck_files(args.output, "best_admitted", trainer.best_admitted_deck)
+                if trainer.best_handoff is not None:
+                    _write_json(args.output / "best_admitted.handoff.json", trainer.best_handoff)
         status("collected", round=r_idx + 1, **collect_info)
 
         update_res = trainer.update_from_round(
