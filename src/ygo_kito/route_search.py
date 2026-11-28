@@ -27,6 +27,7 @@ DRIVER = "bounded-public-dto-route-search-v1"
 _PROBE_SEEDS = tuple(dict.fromkeys((7, 24, 1724, *range(64))))
 _SHARED_PROBE_SEEDS = ContextVar("route_search_probe_seeds", default=None)
 _CONDITIONAL_CB = ContextVar("conditional_basic_cb_search", default=False)
+_CB_PREFERENCE = ContextVar("conditional_basic_cb_preference", default=None)
 
 
 @contextmanager
@@ -40,12 +41,14 @@ def shared_probe_seeds():
 
 
 @contextmanager
-def conditional_cb_search():
+def conditional_cb_search(*, preference=None):
     """Explore an explicitly hypothesized own hand, never opening probability."""
     token = _CONDITIONAL_CB.set(True)
+    preference_token = _CB_PREFERENCE.set(preference)
     try:
         yield
     finally:
+        _CB_PREFERENCE.reset(preference_token)
         _CONDITIONAL_CB.reset(token)
 
 
@@ -128,7 +131,7 @@ def discovery_binding(task, deck, assets):
     objective = goal['effect_objective']
     matching = [r for r in records if r['effect_index'] == objective['effect_index']]
     if len(matching) == 1 and any(op['kind'] == objective['kind'] and op['minimum'] >= objective['minimum']
-            for op in _effect_objectives(matching[0], deck, assets.rows)):
+            for op in _effect_objectives(matching[0], deck, assets.rows, from_opening_hand=False)):
         return {'exact_description': len(records) > 1}
     return None
 
@@ -161,6 +164,7 @@ def ranked_actions(request, goal, rows, *, width=4):
     identities.update({c.ref: c.card_id for c in request.search_choices})
     identities.update({c.ref: c.card_id for c in request.selection_choices})
     target_level = rows[goal["card_id"]]["level"] & 255
+    preference = _CB_PREFERENCE.get()
     def score(action):
         if request.observation.observer != 0:
             return 100 if action.kind == "pass" else 0
@@ -172,6 +176,8 @@ def ranked_actions(request, goal, rows, *, width=4):
             return -20
         if action.details and action.details.operation == "finish":
             return 1100
+        if preference is not None and preference(request, action):
+            return 1050
         if goal["card_id"] in ids and action.kind in ("special_summon","select"):
             return 1000
         objectives=set(goal.get('_required_effects',()))

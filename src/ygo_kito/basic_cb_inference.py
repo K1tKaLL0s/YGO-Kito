@@ -122,7 +122,7 @@ def _ritual_openings(record, counts, rows, inventory):
                         yield target, (*initial, *cards)
 
 
-def _effect_objectives(record, deck, rows):
+def _effect_objectives(record, deck, rows, *, from_opening_hand=True):
     from .effect_records import operation_record
 
     for op in record['operations']:
@@ -134,7 +134,8 @@ def _effect_objectives(record, deck, rows):
         if kind != 'draw' and (op.get('from_zones') != ['deck'] or op.get('to_zone') != 'grave' or op.get('random') is not True):
             continue
         scoped = operation_record(record, op)
-        if scoped['conditions']['status'] != 'recognized' or not rows[record['card_id']]['type'] & 2:
+        if scoped['conditions']['status'] != 'recognized' or (
+                from_opening_hand and not rows[record['card_id']]['type'] & 2):
             continue
         costs = scoped['costs']
         if any(not (cost['kind'] == 'pay_lp' and type(cost.get('quantity')) is int and 0 < cost['quantity'] < 8000
@@ -273,6 +274,21 @@ def two_material_opening(cards, target, kind, inventory):
     return False
 
 
+def derived_candidate(task, deck, route, effects=()):
+    """Bind a post-construction objective without changing its parent goal."""
+    raw = task.to_dict()
+    goal = deepcopy(raw['goal'])
+    goal['route_goal'] = route
+    if effects:
+        for key in ('required_activations', 'required_chain_resolutions'):
+            goal[key] = list(dict.fromkeys((*goal.get(key, ()), *effects)))
+    raw['requirements'] = inference_requirements(task, deck, goal)
+    prefix = 'formal-cb-' if task.is_formal_construction else 'basic-cb-'
+    effect = effects[0] if len(effects) == 1 else effects or None
+    raw.update(task_id=prefix + digest({'construction': task.sha256, 'route': route, 'effect': effect})[:24], goal=goal)
+    return BuildTask.from_dict(raw)
+
+
 def proposals(task,deck,assets,limit=8):
     integer(limit,'basic CB proposal limit',1,8)
     rows=assets.rows;counts=Counter(deck.main);result=[]
@@ -283,16 +299,7 @@ def proposals(task,deck,assets,limit=8):
         and rows[c]['type']&1 and not rows[c]['type']&EXTRA and rows[c]['level']&255<=4]
     def add(route,effect=None):
         if len(result)>=limit:return
-        raw=task.to_dict();goal=deepcopy(raw['goal']);goal['route_goal']=route
-        if effect is not None:
-            for key in ('required_activations','required_chain_resolutions'):
-                goal[key]=list(dict.fromkeys((*goal.get(key,()),effect)))
-        # Only the derived inference task binds the already-present route cards.
-        # The construction task has no fixed CB component requirement.
-        raw['requirements']=inference_requirements(task,deck,goal)
-        prefix = 'formal-cb-' if task.is_formal_construction else 'basic-cb-'
-        raw.update(task_id=prefix+digest({'construction':task.sha256,'route':route,'effect':effect})[:24],goal=goal)
-        candidate=BuildTask.from_dict(raw)
+        candidate = derived_candidate(task, deck, route, () if effect is None else (effect,))
         if candidate not in result:result.append(candidate)
     # An explicit construction objective is authoritative. Verify that same
     # route and its activation requirements instead of replacing its meaning.
@@ -427,19 +434,25 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
     from .route_search import conditional_cb_search
     if budget is not None:seconds=min(seconds,budget.check('basic_cb_inference_start'))
     before=(task.sha256,digest(deck.to_dict()));assets.validate(task,deck)
-    candidates=proposals(task,deck,assets,limit=limit)
+    integer(limit, 'basic CB proposal limit', 1, 8)
+    from .basic_cb_endpoints import estimate_endpoints, profile_candidates
+    planned = profile_candidates(task, deck, assets)[:limit]
+    candidates = [p[0] for p in planned]
+    if len(candidates) < limit:
+        candidates.extend(c for c in proposals(task, deck, assets, limit=limit) if c not in candidates)
+        candidates = candidates[:limit]
     from .cb_effect_points import route_effect_points
     theme=scoring_theme or 'material_summon'
     points=route_effect_points(theme)
     scores=[0.]*len(candidates);ranking='bounded_public_effect_material_proposals'
-    if builder is not None and candidates:
+    if builder is not None and len(candidates) > len(planned):
         import torch
         model=builder.models['build_goal'];mode=model.training;model.eval()
         try:
             from .device import model_device
             with torch.no_grad():
-                scores = [float(model(builder.encoder.batch(c, [deck], device=model_device(model))).item())
-                          for c in candidates]
+                scores[len(planned):] = [float(model(builder.encoder.batch(c, [deck], device=model_device(model))).item())
+                                         for c in candidates[len(planned):]]
         finally:model.train(mode)
         if any(not math.isfinite(n) for n in scores):raise ContractError('Non-finite basic CB search ordering')
         ranking='existing_goal_model_search_order_uncalibrated_not_quality'
@@ -449,46 +462,58 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
         exploration=native.get('exploration',native.get('route_evidence',{}).get('exploration',{}))
         if 'nodes_expanded' in exploration:return exploration['nodes_expanded']>0
         return bool(native.get('responses'))  # legacy receipts need actual decisions
-    attempts=[];routes=[];verify=verifier or verify_goal
+    attempts=[];routes=[];random_endpoints=[];verify=verifier or verify_goal
     families={}
-    for i,candidate in enumerate(candidates):
+    for i,candidate in enumerate(candidates[len(planned):], start=len(planned)):
         route=candidate.goal['route_goal']
         families.setdefault((route['kind'],route['card_id']),[]).append(i)
-    order=[i for group in zip_longest(*(sorted(indices,key=lambda i:-scores[i])
+    order=list(range(len(planned))) + [i for group in zip_longest(*(sorted(indices,key=lambda i:-scores[i])
            for indices in families.values())) for i in group if i is not None]
     # Setup, including a cold torch import, is not action exploration time.
     started=time.monotonic()
-    with conditional_cb_search():
-        for i in order:
-            remaining=seconds-(time.monotonic()-started)
-            if budget is not None:remaining=min(remaining,budget.check('before_basic_cb_route'))
-            if remaining<=0:break
-            candidate=candidates[i]
-            # Allow native startup and action exploration within the original
-            # inference deadline; later interleaved proposals may remain untried.
+    for i in order:
+        remaining=seconds-(time.monotonic()-started)
+        if budget is not None:remaining=min(remaining,budget.check('before_basic_cb_route'))
+        if remaining<=0:break
+        candidate=candidates[i]
+        # Allow native startup and action exploration within the original
+        # inference deadline; later interleaved proposals may remain untried.
+        blind = i < len(planned) and planned[i][1]
+        with conditional_cb_search(preference=planned[i][2] if i < len(planned) else None):
             proof=verify(candidate,deck,assets,seconds=min(10.,remaining),attempts=16,decision_budget=100)
-            if budget is not None:budget.check('after_basic_cb_route')
-            attempts.append({'task':candidate.to_dict(),'task_sha256':candidate.sha256,'model_score_uncalibrated':scores[i],
-                             'proof':proof,'unknown_used_as_negative_label':False})
-            from .basic_cb_scope import VERSION
-            scope = proof.get('native_route',proof).get('route_evidence',{}).get('basic_cb_scope',{})
-            if (expanded(proof) and scope.get('version') == VERSION and not scope.get('unknown', [])
-                    and scope.get('random_result_branches_expanded') is False
-                    and proof.get('status')==accepted_status(candidate) and
-                    proof.get('task_sha256')==candidate.sha256 and proof.get('deck_sha256')==before[1]):
-                blocks=route_blocks(candidate.goal['route_goal'])
-                breakdown=[{'kind':kind,'base':1.,'theme_adjustment':points[kind]-1.,
-                            'points':points[kind]} for kind in blocks]
-                routes.append({'task':candidate.to_dict(),'proof':proof,
-                               'effect_blocks':blocks,'score':sum(b['points'] for b in breakdown),
-                               'score_breakdown':breakdown,'score_after_legality':True,
-                               'assumption':'conditional_own_opening_from_this_deck',
-                               'mainline':deepcopy(scope),
-                               'origin':'inferred_after_construction_gate'})
-                break # One basic route suffices for this bounded inference; no optimality claim.
+        if budget is not None:budget.check('after_basic_cb_route')
+        attempts.append({'task':candidate.to_dict(),'task_sha256':candidate.sha256,'model_score_uncalibrated':scores[i],
+                         'proof':proof,'unknown_used_as_negative_label':False})
+        from .basic_cb_scope import VERSION
+        scope = proof.get('native_route',proof).get('route_evidence',{}).get('basic_cb_scope',{})
+        verified = (expanded(proof) and scope.get('version') == VERSION and not scope.get('unknown', [])
+                and scope.get('random_result_branches_expanded') is False
+                and proof.get('status')==accepted_status(candidate) and
+                proof.get('task_sha256')==candidate.sha256 and proof.get('deck_sha256')==before[1])
+        if blind:
+            deadline = started + seconds
+            if budget is not None:
+                deadline = min(deadline, time.monotonic() + budget.check('before_endpoint_estimation'))
+            estimate = estimate_endpoints(deck, assets.rows, proof['native_route'] if verified else {},
+                                          deadline=deadline)
+            random_endpoints.append(dict(estimate, task=candidate.to_dict(), task_sha256=candidate.sha256,
+                                         deck_sha256=before[1], native_mainline_verified='batches' in estimate))
+            continue
+        if verified:
+            blocks=route_blocks(candidate.goal['route_goal'])
+            breakdown=[{'kind':kind,'base':1.,'theme_adjustment':points[kind]-1.,
+                        'points':points[kind]} for kind in blocks]
+            routes.append({'task':candidate.to_dict(),'proof':proof,
+                           'effect_blocks':blocks,'score':sum(b['points'] for b in breakdown),
+                           'score_breakdown':breakdown,'score_after_legality':True,
+                           'assumption':'conditional_own_opening_from_this_deck',
+                           'mainline':deepcopy(scope),
+                           'origin':'inferred_after_construction_gate'})
+            break # One basic route suffices for this bounded inference; no optimality claim.
     if before!=(task.sha256,digest(deck.to_dict())):raise ContractError('Basic CB inference cannot modify construction or its goal')
     searched = any(expanded(attempt['proof']) for attempt in attempts)
-    completed=bool(routes) or (searched and len(attempts)==len(candidates) and
+    endpoints_estimated = any(result.get('samples', 0) > 0 for result in random_endpoints)
+    completed=bool(routes) or endpoints_estimated or (searched and len(attempts)==len(candidates) and
         all(a['proof'].get('native_route',a['proof']).get('normal_completion') is True for a in attempts))
     from .basic_cb_scope import VERSION
     cand_version = (
@@ -500,17 +525,19 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
         'admission_mode':'feedback_revision' if valid_feedback and not valid_gate else 'initial_admission',
         'execution_authorized':True,
         'candidate_version':cand_version,
-        'subject_deck_sha256':before[1],'status':('routes_inferred' if routes else
+        'subject_deck_sha256':before[1],'status':('routes_inferred' if routes else 'endpoints_estimated' if endpoints_estimated else
             'no_route_found' if completed else 'bounded_inference_unknown' if searched else 'not_run'),
-        'stop_reason':('route_inferred' if routes else 'no_supported_proposals' if not candidates else
+        'stop_reason':('route_inferred' if routes else 'random_endpoints_completed' if endpoints_estimated else
+            'no_supported_proposals' if not candidates else
             'completed_without_route' if completed else 'incomplete_route_search' if searched else 'no_action_expansion'),
         'candidate_generation':ranking,'candidate_count':len(candidates),'attempts':attempts,'routes':routes,
+        'random_endpoint_estimates':random_endpoints,
         'symbolic_route_templates':dict(BLOCK_ROUTES),'scoring_theme':theme,
         'initial_state_mode':'hypothetical_exact_hand_v1','opening_probability_evaluated':False,
         'public_card_names':{str(code):assets.rows[code]['name'] for code in sorted(set(deck.main+deck.extra+deck.side))
                              if isinstance(assets.rows.get(code,{}).get('name'),str)},
         'construction_modified':False,'preassigned_route_required_by_construction':False,'inference_completed':completed,
-        'normal_completion':completed, 'failure_count_eligible':bool(completed and not routes),
+        'normal_completion':completed, 'failure_count_eligible':bool(completed and not routes and not endpoints_estimated),
         'unknown_is_not_negative':True,'optimal_cb_claimed':False,'whole_graph_execution_required':False,
         'capability_scope':'printed_summon_and_observable_effect_objectives_with_legal_core_search',
         'unsupported_effects_remain_unknown':True}
