@@ -2,6 +2,7 @@
 
 from collections import Counter
 from pathlib import Path
+from functools import cached_property
 from hashlib import file_digest
 import re
 
@@ -58,6 +59,10 @@ class PublishedConstruction:
                 or digest(deck.to_dict()) != config["deck_sha256"]):
             raise ContractError("published construction task, deck or weight identity differs")
         return cls(config, standalone, recognition, deck)
+
+    @cached_property
+    def construction_components(self):
+        return self.standalone._build_cycle_components(self.standalone.task, self.assets)
 
     def reassess(self):
         return self.standalone.reassess_published_deck(

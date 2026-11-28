@@ -107,6 +107,17 @@ class HostConstructionBackend:
 
     @classmethod
     def from_config(cls, workspace, native_root, value, *, assets_factory=None, release=None):
+        if release is not None:
+            config = fields(value, set(), {"runtime", "reference_id", "device"})
+            device = str(release.standalone.trainer.device)
+            ref = release.manifest["reference_id"]
+            if config.get("reference_id", ref) != ref or config.get("device", device) != device:
+                raise ContractError("configured construction reference or device differs from the release")
+            backend = cls(LinearIntentClassifier(), assets=release.assets, runtime=config.get("runtime"),
+                          reference_id=ref, device=device)
+            backend.release = release
+            backend._assessment_sha256 = digest(release.manifest)
+            return backend
         config = fields(value, {"intent_model", "binding_data"}, {"logic_checkpoint", "runtime", "reference_id", "device"})
         workspace = Path(workspace).resolve()
         paths = {name: _workspace_file(workspace, config[name])
@@ -116,21 +127,13 @@ class HostConstructionBackend:
         except (OSError, ContractError) as error:
             raise ConstructionUnavailable("host intent model is missing or invalid") from error
 
-        if release is not None:
-            if paths.get("logic_checkpoint") or config.get("reference_id", release.manifest["reference_id"]) != release.manifest["reference_id"]:
-                raise ContractError("published construction conflicts with a different host model or reference")
-            assets_factory = lambda: release.assets
         if assets_factory is None:
             def assets_factory():
                 from .build_pipeline import BuildAssets
                 return BuildAssets(native_root)
 
-        device = str(release.standalone.trainer.device) if release is not None else config.get("device", "cuda:0")
-        if release is not None and config.get("device", device) != device:
-            raise ContractError("construction backend device differs from its loaded models")
         backend = cls(classifier, assets_factory=assets_factory, logic_checkpoint=paths.get("logic_checkpoint"),
-                      runtime=config.get('runtime'), reference_id=config.get("reference_id"), device=device)
-        backend.release = release
+                      runtime=config.get('runtime'), reference_id=config.get("reference_id"), device=config.get("device", "cuda:0"))
         backend._binding_path = paths["binding_data"]
         return backend
 
@@ -160,10 +163,14 @@ class HostConstructionBackend:
         return self._assets, self._binding_adapter
 
     def _inputs(self, params):
-        data = fields(params, {"request", "task", "required_tags"}, {"base", "scopes", "feedback"})
+        required = {"request", "task"} if self.release is not None else {"request", "task", "required_tags"}
+        data = fields(params, required, {"base", "scopes", "feedback", "required_tags"} - required)
         task = BuildTask.from_dict(data["task"])
-        raw_tags = array(data["required_tags"], "required logic tags")
-        if not 1 <= len(raw_tags) <= 8:
+        if self.release is not None and (task.sha256 != self.release.standalone.task.sha256
+                or data["request"] != self.release.standalone.construction_request["text"]):
+            raise ContractError("hosted request differs from the released construction task")
+        raw_tags = array(data.get("required_tags", []), "required logic tags")
+        if len(raw_tags) > 8 or (not raw_tags and self.release is None):
             raise ContractError("agent construction accepts one to eight required tags")
         tags = tuple(LogicTag.from_dict(tag) for tag in raw_tags)
         if len(set(tags)) != len(tags):
@@ -173,33 +180,47 @@ class HostConstructionBackend:
         feedback = array(data.get("feedback", []), "construction feedback")
         if len(feedback) > 32:
             raise ContractError("too many construction feedback messages")
-        session = ConstructionSession(data["request"], task, classifier=self.classifier)
+        if self.release is not None:
+            components = self.release.construction_components
+            original_tags = tuple(components["adapter"].required_tags)
+            if (tags and set(tags) != set(original_tags)) or (scopes and scopes != tuple(components["scopes"])):
+                raise ContractError("explicit logic tags or theme scopes differ from the release")
+            tags, scopes = original_tags, tuple(components["scopes"])
+            session = ConstructionSession(data["request"], task, construction_request=self.release.standalone.construction_request)
+            session.classification = components["session"].classification
+        else:
+            session = ConstructionSession(data["request"], task, classifier=self.classifier)
         for item in feedback:
             row = fields(item, {"source", "message"})
             session.record_feedback(row["source"], row["message"])
         return session, tags, base, scopes
 
     def _controller(self, task, tags, base):
+        from .construction_controller import ConstructionController
+        from .coordinator_model import CoordinatorTrainer
+        if self.release is not None:
+            if self._coordinator is None:
+                self._coordinator = CoordinatorTrainer(device=self._device)
+            components = self.release.construction_components
+            adapter = components["adapter"]
+            adapter.last_selection.clear()
+            self.release.assets.check_task(task)
+            if base is not None:
+                self.release.assets.validate(task, base)
+            return self.release.assets, ConstructionController(adapter, components["binding"], self._coordinator)
         assets, binder = self._resources()
         assets.check_task(task)
         if base is not None:
             assets.validate(task, base)
         from .build_training import BuildTrainer, BuildTrainingConfig
         from .construction_model import LogicCodec, LogicModelAdapter
-        from .construction_controller import ConstructionController
-        from .coordinator_model import CoordinatorTrainer
         codec = LogicCodec(tags)
         key = (task.sha256, digest(codec.to_dict()))
         if task.sha256 not in self._builders:
-            if self.release is None:
-                from .published_construction import DEFAULT_RELEASE
-                if task.is_formal_construction and task.sha256 == read_json(DEFAULT_RELEASE)["task_sha256"]:
-                    raise ConstructionUnavailable("configure --model-release for the published construction task")
-                self._builders[task.sha256] = BuildTrainer(task, assets, BuildTrainingConfig(), device=self._device)
-            else:
-                if task.sha256 != self.release.standalone.task.sha256:
-                    raise ContractError("request task differs from the configured construction release")
-                self._builders[task.sha256] = self.release.standalone.trainer
+            from .published_construction import DEFAULT_RELEASE
+            if task.is_formal_construction and task.sha256 == read_json(DEFAULT_RELEASE)["task_sha256"]:
+                raise ConstructionUnavailable("configure --model-release for the published construction task")
+            self._builders[task.sha256] = BuildTrainer(task, assets, BuildTrainingConfig(), device=self._device)
         if key not in self._adapters:
             adapter = LogicModelAdapter.from_builder(self._builders[task.sha256], codec, required_tags=tags)
             if self._logic_checkpoint is not None:
@@ -216,11 +237,10 @@ class HostConstructionBackend:
 
     def _execute(self, controller, session, base, scopes, **options):
         if self.release is not None:
-            from .construction_progress import host_construction_quality
-            options.update(recognition_provider=self.release.recognition, recognition_mode=self.release.standalone.recognition_mode)
-            options["quality_factory"] = lambda: host_construction_quality(
-                session.task, catalog=controller.layer_adapter.catalog, reference_id=self.release.manifest["reference_id"],
-                scoring_profile=self.release.standalone.scoring_profile)
+            components = self.release.construction_components
+            options.update(recognition_provider=self.release.recognition, recognition_mode=self.release.standalone.recognition_mode,
+                           quality_criteria=components["policy"], quality_reference=components["reference"],
+                           quality_evidence=components["eff_qe"])
         elif self._reference_id is not None:
             from .construction_progress import host_construction_quality
 

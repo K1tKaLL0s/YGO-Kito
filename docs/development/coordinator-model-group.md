@@ -10,7 +10,7 @@
 2. 通过 `coordinator-call` 的 `goal.submit` 提交 `route_check`。其 `subject` 取回执中 Gate 的 `task_sha256`、`deck_sha256` 和对整个回执调用 `ygo_kito.build_contracts.digest` 得到的 `input_sha256`。预算指定 `route_checks: 1`。[实际请求样例](../../../.cache/model-integration-20261129/route-goal.json)
 3. 用 `coordinator-work-run` 执行该目标。宿主按回执选择发布版构筑模型，原生引擎返回条件路线。决斗检验路线所属的任务、牌表、候选版本、原生证明和可执行计划。`waiting_evidence` 保留真实搜索结果，后续派工等待有效路线。
 4. `handoff.submit` 使用原回执的 `task`、`deck`、`build_models` 和完成路线核查的 `duel_execution_id`。然后按现有接口登记预测和安排对局。`duel-play-handoff` 从同一台账读回已核实的 CB，消费已派发的 BO1，按预测中冻结的策略、对手、席位和种子执行，回写实际结果。需要显式提供冻结决斗检查点、其绑定文件与对手牌表，检查点的 `period` 必须匹配当前时期。
-5. 宿主运行 `coordinator-call` 的需求解释／复盘，以及 `coordinator-work-run --construction-config` 或 `agent-serve --construction-config` 的 v5 构筑任务时，传入 `--model-release configs/gemini-2207-release.json`、`--root` 及需要时的 `--artifact-root`。旧隔离构筑会话的任务摘要前缀为 `ccea5208`，其第 102 号检查点仅能恢复原会话。
+5. 宿主运行 `coordinator-call` 的需求解释／复盘，以及 `coordinator-work-run --construction-config` 或 `agent-serve --construction-config` 的 v5 构筑任务时，构筑会话使用 [v5 宿主配置](../../configs/gemini-2207-construction-host.json)，请求传入原始文本和正式任务。宿主从 Gemini 的生产入口取得逻辑词表、主题范围、绑定证据、质量策略与独立参考。传入 `--model-release configs/gemini-2207-release.json`、`--root` 及需要时的 `--artifact-root`。旧隔离构筑会话的任务摘要前缀为 `ccea5208`，其第 102 号检查点仅能恢复原会话。
 
 ```bash
 repo=/mnt/n/YGO-Kito/_publish_20261030

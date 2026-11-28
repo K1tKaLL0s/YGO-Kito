@@ -86,12 +86,15 @@ def _goal_request(value):
             from .build_contracts import BuildTask, DeckParts
             from .construction_logic import LogicTag, ThemeScope
 
-            fields(subject, {"request", "task", "required_tags"}, {"base", "scopes"})
+            fields(subject, {"request", "task"}, {"base", "scopes", "required_tags"})
             if len(text(subject["request"], "construction request")) > 4096:
                 raise ContractError("construction request exceeds its bound")
-            BuildTask.from_dict(subject["task"])
-            tags = [LogicTag.from_dict(value) for value in array(subject["required_tags"], "required logic tags")]
-            if not 1 <= len(tags) <= 8 or len(tags) != len(set(tags)):
+            build_task = BuildTask.from_dict(subject["task"])
+            tags = [LogicTag.from_dict(value) for value in array(subject.get("required_tags", []), "required logic tags")]
+            from .published_construction import DEFAULT_RELEASE
+            from .validation import read_json
+            uses_published_tags = build_task.is_formal_construction and build_task.sha256 == read_json(DEFAULT_RELEASE)["task_sha256"]
+            if (not tags and not uses_published_tags) or len(tags) > 8 or len(tags) != len(set(tags)):
                 raise ContractError("construction requires one to eight distinct logic tags")
             if "base" in subject:
                 DeckParts.from_dict(subject["base"])
