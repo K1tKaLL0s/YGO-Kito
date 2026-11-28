@@ -329,6 +329,24 @@ class CoordinatorWorkTests(unittest.TestCase):
         with self.assertRaises(ContractError):
             construct(restored_host, "construct-run", backend, {"state_root": "different"})
 
+    def test_construction_work_deadline_returns_a_saved_pause(self):
+        from ygo_kito.construction_logic import LogicTag
+
+        subject = {"request": "堆墓", "task": TASK.to_dict(), "required_tags": [asdict(LogicTag("effect", "送墓"))]}
+        call(self.host, "goal.submit", goal("construct", [task("build", "construction_build", subject)],
+                                          budget={"construction_sessions": 1}))
+        backend = Mock()
+        running = {"session_id": "owned-session", "revision": 1, "attempt": 2, "task_sha256": TASK.sha256,
+                   "active": True, "status": "running"}
+        backend.start.return_value = backend.cancel.return_value = running
+        paused = dict(running, revision=2, active=False, status="paused", stop_reason="user_pause")
+        backend.progress.return_value = paused
+        with patch("ygo_kito.coordinator_work_runner.time.monotonic", side_effect=(0., 2.)):
+            receipt = construct(self.host, "construct-run", backend, {"state_root": "same"}, work_seconds=1.)
+        backend.cancel.assert_called_once_with({"session_id": "owned-session", "attempt": 2})
+        self.assertEqual(receipt["construction_progress"], paused)
+        self.assertEqual(call(self.host, "goal.read", {"goal_id": "construct"})["remaining"]["construction_sessions"], 0)
+
     def test_fixed_training_keeps_scope_across_reopen_and_completes_only_on_a_matched_pair(self):
         call(self.host, "goal.submit", goal("fixed", [task("train", "fixed_deck_training",
             {"candidate_id": "build", "forecast_id": "window", "course_id": "course"})], budget={"training_matches": 1}))

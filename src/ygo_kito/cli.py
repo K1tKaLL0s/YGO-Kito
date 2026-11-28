@@ -190,6 +190,7 @@ def parser():
     work.add_argument("--period-config", type=Path)
     work.add_argument("--state-root", type=Path, help="state directory for resumable construction")
     work.add_argument("--resume-construction", action="store_true")
+    work.add_argument("--work-seconds", type=float, help="construction execution window before requesting a checkpoint pause")
     work.add_argument("--work-ranker", type=Path, help="host-owned fitted work-goal ranking weights")
     work_mode = work.add_mutually_exclusive_group(required=True)
     work_mode.add_argument("--construction-config", type=Path)
@@ -609,11 +610,12 @@ def main(argv=None) -> int:
                     binding = {"state_root": str(args.state_root.resolve()), "config_sha256": digest(config), "resources": resources}
                     backend.attach_state_root(args.state_root)
                     try:
-                        output = construct(host, args.execution_id, backend, binding, resume=args.resume_construction)
+                        output = construct(host, args.execution_id, backend, binding, resume=args.resume_construction,
+                                           work_seconds=args.work_seconds)
                     finally:
                         backend.close()
                 else:
-                    if args.resume_construction or args.state_root is not None:
+                    if args.resume_construction or args.state_root is not None or args.work_seconds is not None:
                         raise ContractError("construction state options require a construction executor")
                     output = check_route(host, args.execution_id, read_json(args.route_evidence or args.run_basic_cb),
                                          assets_factory, resource_binding=resources, run_native=args.run_basic_cb is not None)

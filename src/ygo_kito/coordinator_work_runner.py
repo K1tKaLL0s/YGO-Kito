@@ -9,12 +9,16 @@ from .proof_visibility import without_private_selection_key
 from .validation import ContractError, fields
 
 
-def construct(host, execution_id, backend, binding, *, resume=False):
+def construct(host, execution_id, backend, binding, *, resume=False, work_seconds=None):
+    if work_seconds is not None and (type(work_seconds) not in (int, float)
+                                     or not math.isfinite(work_seconds) or work_seconds <= 0):
+        raise ContractError("construction work seconds must be positive and finite")
     work = WorkGoals(host)
     receipt, _ = work.reserve_host(execution_id, "construction_build", binding)
     if receipt["status"] != "running":
         return receipt
     started = time.monotonic()
+    pause_at = started + work_seconds if work_seconds is not None else None
     subject = receipt["task"]["subject"]
     progress = backend.start(subject, execution_id)
     session_id = progress["session_id"]
@@ -23,6 +27,10 @@ def construct(host, execution_id, backend, binding, *, resume=False):
         continuation_id = "continue-" + digest([execution_id, revision])[:40]
         progress = backend.continue_session({"session_id": session_id, "revision": revision}, continuation_id)
     while progress["active"]:
+        if pause_at is not None and time.monotonic() >= pause_at:
+            progress = backend.cancel({"session_id": session_id, "attempt": progress["attempt"]})
+            pause_at = None
+            continue
         time.sleep(.1)
         progress = backend.progress({"session_id": session_id})
     if progress["task_sha256"] != BuildTask.from_dict(subject["task"]).sha256:
