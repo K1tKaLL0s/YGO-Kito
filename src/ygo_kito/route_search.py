@@ -15,6 +15,7 @@ import time
 
 from .build_contracts import DISCOVERY_GOALS, SUMMON_ROUTE_TYPES, digest
 from .contracts import ActionSelection
+from .duel_usage import REASON_COST, REASON_MATERIAL
 from .extra_routes import completed_special_summon, completed_fusion_summon, profile_for
 from .native import NativeError, NativeNormalEngine
 from .normal_duel import request_digest
@@ -211,12 +212,30 @@ def ranked_actions(request, goal, rows, *, width=4):
     return ordered[:width]
 
 
-def discover_goal(task, deck, assets, *, seconds=10., attempts=16, decision_budget=100, branch_budget=24, width=4,required_activations=(),required_chain_resolutions=()):
+def _retained(engine, observation):
+    zones = Counter(card.zone for card in observation.cards if card.controller == 0)
+    return {"hand": observation.hand_counts[0], "monsters": zones["monster"], "backrow": zones["spell_trap"],
+            "graveyard": zones["graveyard"], "banished": zones["banished"], "life_points": observation.life_points[0],
+            "normal_summon_attempts": sum(e["kind"] == 60 and e.get("player") == 0 for e in engine.events),
+            "activations": sum(e["kind"] == 70 and e.get("player") == 0 for e in engine.events),
+            "paid_moves": sum(e["kind"] == 50 and e.get("player") == 0 and
+                              bool(e.get("reason", 0) & (REASON_COST | REASON_MATERIAL))
+                              for e in engine.events)}
+
+
+def discover_goal(task, deck, assets, *, seconds=10., attempts=16, decision_budget=100, branch_budget=24,
+                  width=4, required_activations=(), required_chain_resolutions=(), probe_seed=None,
+                  selection_key=None, total_decision_budget=None):
     assets.validate(task, deck)
     integer(attempts, "discovery attempts", 0, 64)
     integer(decision_budget, "discovery decisions per branch", 1, 100)
     integer(branch_budget, "discovery replay branch budget", 1, 64)
     integer(width, "discovery branch width", 1, 8)
+    if probe_seed is not None:
+        integer(probe_seed, "declared native discovery seed", 0, 2**31-1)
+    if total_decision_budget is None:
+        total_decision_budget = decision_budget * branch_budget
+    integer(total_decision_budget, "total discovery action submissions", 1, 6400)
     if type(seconds) not in (int, float) or not math.isfinite(seconds) or not 0 <= seconds <= 30:
         raise ContractError("discovery wall budget outside CPU range")
     if task.schema_version != 3 or "route" in task.goal or task.goal["kind"] not in DISCOVERY_GOALS:
@@ -238,8 +257,14 @@ def discover_goal(task, deck, assets, *, seconds=10., attempts=16, decision_budg
     fusion_effects=witness if task.goal['kind']=='fusion_summon' else None
     started, trials, branches, failures = time.monotonic(), [], 0, []
     branch_diagnostics=[]; expanded=0; incomplete=set(); pending=[]
+    submitted = 0
+    first_resources = last_resources = None
     from .extra_routes import goal_profile_for
-    selection_key = secrets.token_hex(16) if goal_profile_for(assets,deck).get("adapter_revision") in (4,5) else None
+    modern = goal_profile_for(assets, deck).get("adapter_revision") in (4, 5)
+    if selection_key is not None and not modern:
+        raise ContractError("explicit selection identity requires the modern native adapter")
+    if selection_key is None and modern:
+        selection_key = secrets.token_hex(16)
     required = Counter(task.goal["starting_conditions"]["requires_opening_hand"])
     controlled_hand = tuple(task.goal["starting_conditions"]["requires_opening_hand"]) if _CONDITIONAL_CB.get() else None
     assumption = ({"mode":"hypothetical_exact_hand_v1","player":0,"hand":list(controlled_hand),
@@ -249,18 +274,21 @@ def discover_goal(task, deck, assets, *, seconds=10., attempts=16, decision_budg
     # private remaining-deck order for reproducible branches. It never selects
     # whether the declared starter happens to be drawn.
     seeds = iter((7,)) if controlled_hand is not None else _SHARED_PROBE_SEEDS.get()
+    if probe_seed is not None:
+        seeds = iter((probe_seed,))
     if seeds is None:
         seeds = iter(_PROBE_SEEDS)
     for _ in range(attempts):
         # A timed-out candidate must leave untried seeds for the next candidate.
-        if branches >= branch_budget or time.monotonic() - started >= seconds:
+        if branches >= branch_budget or submitted >= total_decision_budget or time.monotonic() - started >= seconds:
             break
         try:
             seed = next(seeds)
         except StopIteration:
             break
         pending = [()]
-        while pending and branches < branch_budget and time.monotonic() - started < seconds:
+        while (pending and branches < branch_budget and submitted < total_decision_budget
+               and time.monotonic() - started < seconds):
             prefix = pending.pop()
             branches += 1
             audit, sums, intents = [], [], []
@@ -286,6 +314,9 @@ def discover_goal(task, deck, assets, *, seconds=10., attempts=16, decision_budg
                         break
                     for depth in range(decision_budget):
                         if req is None or engine.turn > 1 or time.monotonic() - started >= seconds:
+                            break
+                        if submitted >= total_decision_budget:
+                            incomplete.add("total_decision_budget_exhausted")
                             break
                         search_request = req
                         if linear is not None:
@@ -330,6 +361,7 @@ def discover_goal(task, deck, assets, *, seconds=10., attempts=16, decision_budg
                         if linear is not None:
                             linear.select(req, action)
                         engine.submit(ActionSelection(req.context.run_id, req.duel_id, req.decision_id, action.action_id))
+                        submitted += 1
                         req = engine.next_decision()
                         own = engine._observation(0)
                         if linear is not None:
@@ -359,11 +391,15 @@ def discover_goal(task, deck, assets, *, seconds=10., attempts=16, decision_budg
                                         "exploration": {"branches_executed": branches, "branch_budget": branch_budget,
                                                         "discovered_intents": intents, "intent_schema_version": 2,
                                                         "nodes_expanded": expanded, "prewritten_route_supplied": False,
+                                                         "native_submissions": submitted, "retained": _retained(engine, own),
                                                         "failed_branches": failures,
                                                         **({'required_activations':list(required_activations)} if required_activations else {}),
                                                         **({'required_chain_resolutions':list(required_chain_resolutions)} if required_chain_resolutions else {})}}}
                     if len(audit) >= decision_budget:incomplete.add('decision_budget_exhausted')
                     if linear is not None and linear.unknown:incomplete.add('unknown_linear_conditions')
+                    last_resources = _retained(engine, engine._observation(0))
+                    if first_resources is None:
+                        first_resources = last_resources
                     branch_diagnostics.append({'seed_audit_only':seed,'decisions':len(audit),
                         'required_activations_seen':sorted(set(required_activations)&activated),
                         'required_resolutions_seen':sorted(set(required_chain_resolutions)&resolved_chain_cards(engine.events)),
@@ -380,18 +416,22 @@ def discover_goal(task, deck, assets, *, seconds=10., attempts=16, decision_budg
         if branches >= branch_budget:
             break
     if time.monotonic()-started >= seconds:incomplete.add('time_budget_exhausted')
+    if submitted >= total_decision_budget and pending:
+        incomplete.add('total_decision_budget_exhausted')
     if pending:incomplete.add('search_frontier_pending')
     if failures:incomplete.add('unsupported_native_branch')
     normal = bool(expanded) and not incomplete
     return {"status": "not_found_within_budget" if expanded else "not_run", "card_list_legal": True, "core_attempts": trials,
             **({"opening_assumption":assumption} if assumption is not None else {}),
-            "search_started": bool(expanded), "inference_completed": normal,
+            "search_started": bool(expanded), "inference_completed": normal, "elapsed_seconds": time.monotonic()-started,
             'normal_completion':normal, 'incomplete_reasons':sorted(incomplete),
             "stop_reason": "bounded_exploration_finished" if normal else
                 sorted(incomplete)[0] if incomplete else "no_action_expansion",
             "unmet": ["bounded actual-core action exploration exhausted; not impossibility"],
             "exploration": {"branches_executed": branches, "nodes_expanded": expanded,
-                            "failed_branches": failures, "last_branches":branch_diagnostics}}
+                            "failed_branches": failures, "last_branches":branch_diagnostics,
+                            "native_submissions": submitted, "retained": first_resources,
+                            "last_completed_branch_resources": last_resources}}
 
 
 def replay_discovered_goal(task, deck, assets, proof,*,required_activations=(),required_chain_resolutions=()):
