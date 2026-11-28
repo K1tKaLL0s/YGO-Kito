@@ -20,7 +20,8 @@ from ygo_kito.contracts import Versions
 from ygo_kito.coord_contracts import FeedbackPolicy
 from ygo_kito.coordinator import Coordinator
 from ygo_kito.coordinator_review import compare_replay_branches, review_game
-from ygo_kito.coordinator_task_ranker import compare_heldout
+from ygo_kito.coordinator_task_ranker import CoordinatorTaskRanker, compare_heldout
+from ygo_kito.coordinator_work import WorkGoals
 from ygo_kito.coordinator_work_runner import check_route, construct
 from ygo_kito.duel_usage import REASON_COST, REASON_MATERIAL, construction_card_use, game_card_use
 from ygo_kito.model_group import call, route_with_model
@@ -198,6 +199,45 @@ class CoordinatorWorkTests(unittest.TestCase):
         self.assertEqual(dataset["pairs"][0]["evidence"]["other_seconds"], 4.)
         with self.assertRaises(ContractError):
             call(self.host, "ranking.dataset", {"comparisons": [dict(pair, budget_seconds=7.)]})
+
+    def test_work_ranking_uses_observed_alternatives_and_restored_weights(self):
+        archived = episode()
+        decision_id = archived["steps"][0]["request"].decision_id
+        self.host.work_index = SimpleNamespace(artifact=lambda _: {
+            "family": "duel", "payload_sha256": "a" * 64, "payload": archived})
+
+        def review_goal(key, artifact):
+            subject = {"artifact_id": artifact}
+            return goal(key, [task("full", "replay_review", subject),
+                              task("focused", "replay_review", dict(subject, decision_id=decision_id))],
+                        budget={"replay_reviews": 1})
+
+        def comparison(key):
+            for arm, index in (("other", 0), ("preferred", 1)):
+                execution_id = key + "-" + arm
+                call(self.host, "goal.submit", review_goal(execution_id, key))
+                receipt = WorkGoals(self.host).dispatch({"execution_id": execution_id},
+                                                       selector=lambda _context, _options: index)
+                self.assertGreater(receipt["timing"]["elapsed_seconds"], 0)
+                self.assertGreaterEqual(receipt["dispatch"]["wait_seconds"], 0)
+            return {"comparison_id": key, "preferred_execution_id": key + "-preferred",
+                    "other_execution_id": key + "-other", "budget_seconds": 5.,
+                    "evidence_sha256": "b" * 64, "resolved_problems": {"preferred": 1, "other": 0}}
+
+        training, heldout = (call(self.host, "ranking.dataset", {"scope": "work", "comparisons": [comparison(key)]})
+                             for key in ("training", "holdout"))
+        fitted, report = compare_heldout(training, heldout, fixed_order=[], steps=30)
+        self.assertEqual(report["choices"][0], {"comparison_id": "holdout", "ranker": "preferred", "fixed": "other"})
+        restored = CoordinatorTaskRanker.restore(fitted.state(), source=self.source)
+        host = Coordinator(self.ledger, self.policy, role="coordinator", source=self.source,
+                           work_index=self.host.work_index, work_ranker=restored)
+        call(host, "goal.submit", review_goal("live", "holdout"))
+        picked = call(host, "work.dispatch", {"execution_id": "learned"})
+        self.assertEqual(picked["task"]["task_id"], "focused")
+        self.assertEqual(picked["dispatch"]["model_sha256"], report["trained_model_sha256"])
+        self.assertEqual(call(host, "work.dispatch", {"execution_id": "learned"}), picked)
+        with self.assertRaises(ContractError):
+            compare_heldout(training, training, fixed_order=[], steps=1)
 
     def test_heldout_uses_measured_arms_and_rejects_reused_cohorts(self):
         raw = TASK.to_dict()

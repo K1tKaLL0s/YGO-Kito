@@ -12,12 +12,15 @@ from .build_contracts import digest
 from .coord_contracts import CYCLE_UNITS, SOURCES, sha256
 from .coordinator_model import (MECHANISM_SCOPE_WIDTH, SCOPE_IDENTITY_WIDTH, SCOPE_WIDTH,
                                 context_tensor, scope_input)
+from .coordinator_work import KINDS
 from .device import resolve_device
 from .duel_model import parameter_digest
 from .validation import ContractError, array, fields, integer, member, strings
 
 FEATURE_VERSION = "coordinator-cycle-task-v1"
+WORK_FEATURE_VERSION = "coordinator-work-task-v1"
 INPUT_WIDTH = 14 + SCOPE_WIDTH - SCOPE_IDENTITY_WIDTH + 1 + MECHANISM_SCOPE_WIDTH + len(CYCLE_UNITS) + 2
+WORK_INPUT_WIDTH = len(KINDS) + 4
 
 
 def cycle_candidates(limits):
@@ -37,6 +40,23 @@ def _task_features(context, scope, task):
     return [*aggregate, *facts[:-SCOPE_IDENTITY_WIDTH],
             float(mechanisms is not None), *(mechanisms if mechanisms is not None else [0.] * MECHANISM_SCOPE_WIDTH),
             *(float(kind == route) for kind in CYCLE_UNITS), math.log1p(units), units / context["remaining_tasks"]]
+
+
+def _work_task_features(context, task):
+    fields(context, {"priority", "completed", "total", "remaining"})
+    fields(task, {"route", "units", "unit", "ordinal", "focused"})
+    route = member(task["route"], "work kind", tuple(KINDS))
+    if task["unit"] != KINDS[route] or type(task["focused"]) is not bool:
+        raise ContractError("invalid work proposal")
+    total = integer(context["total"], "work goal task count", 1, 128)
+    completed = integer(context["completed"], "completed tasks", 0, total - 1)
+    integer(task["ordinal"], "work declaration order", 0, total - 1)
+    priority = integer(context["priority"], "work goal priority", 0, 100)
+    remaining = fields(context["remaining"], set(), set(KINDS.values()))
+    cap = integer(remaining.get(task["unit"]), "remaining work units", 1, 10000)
+    units = integer(task["units"], "work allocation", 1, cap)
+    return [*(float(kind == route) for kind in KINDS), priority / 100, completed / total,
+            units / cap, float(task["focused"])]
 
 
 def _comparison(value):
@@ -59,7 +79,13 @@ def _comparison(value):
 
 
 def compare_heldout(training, heldout, *, fixed_order, steps):
-    if set(strings(fixed_order, "fixed schedule route")) != CYCLE_UNITS.keys():
+    if training["schema_version"] != heldout["schema_version"]:
+        raise ContractError("training and holdout must use the same feature protocol")
+    work = training["schema_version"] == 2
+    strings(fixed_order, "fixed schedule route")
+    if work and fixed_order:
+        raise ContractError("fixed work schedule uses the declared task order")
+    if not work and set(fixed_order) != CYCLE_UNITS.keys():
         raise ContractError("fixed schedule must give a predetermined order of all positive-budget routes")
     if training["source"] != heldout["source"]:
         raise ContractError("training and holdout must use the same evidence source")
@@ -77,7 +103,8 @@ def compare_heldout(training, heldout, *, fixed_order, steps):
             raise ContractError("holdout outcomes require adjudicated resolved problems and measured waits")
         arms = ("preferred", "other")
         tasks = [pair[arm] for arm in arms]
-        fixed = min(range(2), key=lambda i: (fixed_order.index(tasks[i]["route"]), tasks[i]["units"]))
+        fixed = min(range(2), key=lambda i: tasks[i]["ordinal"] if work else
+                    (fixed_order.index(tasks[i]["route"]), tasks[i]["units"]))
         scores = ranker.score(pair["context"], pair["scope_features"], tasks)
         ranked = fixed if scores[0] == scores[1] else int(scores[1] > scores[0])
         for method, index in (("ranker", ranked), ("fixed", fixed)):
@@ -99,12 +126,14 @@ def compare_heldout(training, heldout, *, fixed_order, steps):
 
 
 class CoordinatorTaskRanker:
-    def __init__(self, source, *, device="cpu"):
+    def __init__(self, source, *, device="cpu", feature_version=FEATURE_VERSION):
         self.source = member(source, "ranker evidence source", SOURCES)
+        self.feature_version = member(feature_version, "task ranking feature version", (FEATURE_VERSION, WORK_FEATURE_VERSION))
         self.device = resolve_device(device)
+        width = WORK_INPUT_WIDTH if self.feature_version == WORK_FEATURE_VERSION else INPUT_WIDTH
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(1357)
-            self.model = nn.Sequential(nn.Linear(INPUT_WIDTH, 16, dtype=torch.float32), nn.Tanh(),
+            self.model = nn.Sequential(nn.Linear(width, 16, dtype=torch.float32), nn.Tanh(),
                                        nn.Linear(16, 1, dtype=torch.float32)).to(self.device)
         self.training = None
 
@@ -114,10 +143,17 @@ class CoordinatorTaskRanker:
             raise ContractError("task ranker requires finite float32 features")
         return batch
 
+    def _features(self, context, scope, task):
+        if self.feature_version == WORK_FEATURE_VERSION:
+            if scope is not None:
+                raise ContractError("work ranking takes a work-goal snapshot")
+            return _work_task_features(context, task)
+        return _task_features(context, scope, task)
+
     def score(self, context, scope, candidates):
         if self.training is None:
             raise ContractError("task ranking requires a fitted checkpoint")
-        rows = [_task_features(context, scope, task) for task in candidates]
+        rows = [self._features(context, scope, task) for task in candidates]
         if not rows:
             return []
         self.model.eval()
@@ -131,8 +167,8 @@ class CoordinatorTaskRanker:
     def fit(cls, dataset, *, steps=1, device="cpu"):
         """Fit explicitly labelled comparisons supplied by a trusted evaluation host."""
         fields(dataset, {"schema_version", "source", "pairs"})
-        integer(dataset["schema_version"], "ranker dataset schema", 1, 1)
-        ranker = cls(dataset["source"], device=device)
+        schema = integer(dataset["schema_version"], "ranker dataset schema", 1, 2)
+        ranker = cls(dataset["source"], device=device, feature_version=WORK_FEATURE_VERSION if schema == 2 else FEATURE_VERSION)
         pairs = array(dataset["pairs"], "task ranking pairs")
         integer(len(pairs), "task ranking pair count", 1, 4096)
         integer(steps, "task ranking update count", 1, 1000)
@@ -141,9 +177,11 @@ class CoordinatorTaskRanker:
             fields(pair, {"context", "scope_features", "preferred", "other", "evidence"})
             comparison = _comparison(pair["evidence"])
             preferred, other = pair["preferred"], pair["other"]
-            values = [_task_features(pair["context"], pair["scope_features"], task)
+            values = [ranker._features(pair["context"], pair["scope_features"], task)
                       for task in (preferred, other)]
-            if comparison in seen or (preferred["unit"], preferred["units"]) == (other["unit"], other["units"]):
+            distinct = (values[0] != values[1] if schema == 2 else
+                        (preferred["unit"], preferred["units"]) != (other["unit"], other["units"]))
+            if comparison in seen or not distinct:
                 raise ContractError("task ranking requires unique comparisons of distinct tasks")
             seen.add(comparison)
             rows.extend(values)
@@ -165,19 +203,19 @@ class CoordinatorTaskRanker:
     def state(self):
         if self.training is None:
             raise ContractError("cannot save an unfitted task ranker")
-        return {"feature_version": FEATURE_VERSION, "source": self.source, "training": dict(self.training),
+        return {"feature_version": self.feature_version, "source": self.source, "training": dict(self.training),
                 "weights": deepcopy(self.model.state_dict()), "model_sha256": parameter_digest(self.model)}
 
     @classmethod
     def restore(cls, state, *, source, device="cpu"):
         fields(state, {"feature_version", "source", "training", "weights", "model_sha256"})
-        if state["feature_version"] != FEATURE_VERSION or state["source"] != source:
+        if state["source"] != source:
             raise ContractError("task ranker feature version or evidence source differs")
         training = fields(state["training"], {"steps", "pair_count", "pairs_sha256"})
         integer(training["steps"], "task ranking update count", 1, 1000)
         integer(training["pair_count"], "task ranking pair count", 1, 4096)
         sha256(training["pairs_sha256"])
-        ranker = cls(source, device=device)
+        ranker = cls(source, device=device, feature_version=state["feature_version"])
         expected = ranker.model.state_dict()
         weights = fields(state["weights"], set(expected))
         for name, value in weights.items():

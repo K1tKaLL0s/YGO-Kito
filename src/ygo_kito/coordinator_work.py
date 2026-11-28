@@ -1,6 +1,9 @@
 """Versioned work goals backed by the coordinator's existing SQLite ledger."""
 
 import json
+from itertools import groupby
+import math
+import time
 
 from .agent_registry import identifier
 from .build_contracts import digest
@@ -136,12 +139,25 @@ def _ready_tasks(db, available):
                 yield goal, task, runs
 
 
-def _insert(db, goal, task, execution_id, *, status, units=1, job_id=None, result=None, binding=None):
+def _with_timing(receipt):
+    if receipt["status"] == "running" or "dispatch" not in receipt:
+        return receipt
+    finished = time.time_ns()
+    started = receipt["dispatch"]["started_ns"]
+    if finished > started:
+        receipt["timing"] = {"finished_ns": finished, "elapsed_seconds": (finished - started) / 1e9}
+    return receipt
+
+
+def _insert(db, goal, task, execution_id, *, status, units=1, job_id=None, result=None, binding=None, decision=None):
     resource = KINDS[task["kind"]]
     receipt = {"execution_id": execution_id, "goal_id": goal["goal_id"], "revision": goal["revision"],
                "task": task, "resource": resource, "units": units, "status": status, "job_id": job_id, "result": result}
     if binding is not None:
         receipt["binding"] = binding
+    if decision is not None:
+        receipt["dispatch"] = decision
+        _with_timing(receipt)
     db.execute("INSERT INTO work_executions(execution_id,goal_id,revision,task_id,resource,units,job_id,state,payload) "
                "VALUES(?,?,?,?,?,?,?,?,?)", (execution_id, goal["goal_id"], goal["revision"], task["task_id"],
                                              resource, units, job_id, status, canonical_json(receipt)))
@@ -149,7 +165,7 @@ def _insert(db, goal, task, execution_id, *, status, units=1, job_id=None, resul
 
 
 def _update(db, receipt, status, result):
-    receipt = dict(receipt, status=status, result=result)
+    receipt = _with_timing(dict(receipt, status=status, result=result))
     db.execute("UPDATE work_executions SET state=?,payload=? WHERE execution_id=?",
                (status, canonical_json(receipt), receipt["execution_id"]))
     return receipt
@@ -202,14 +218,17 @@ class WorkGoals:
             old = db.execute("SELECT payload FROM work_goals WHERE goal_id=? AND revision=?",
                              (goal["goal_id"], goal["revision"])).fetchone()
             if old is not None:
-                if encoded != old["payload"]:
+                stored = json.loads(old["payload"])
+                stored.pop("_submitted_ns", None)
+                if encoded != canonical_json(stored):
                     raise ContractError("work goal revision is already bound")
             else:
                 if goal["revision"] != (1 if row is None else row["revision"] + 1):
                     raise ContractError("work goal revisions must advance consecutively")
                 if row and json.loads(row["payload"]).get("questions") and not (goal.get("questions") or goal.get("answers")):
                     raise ContractError("record answers or retain the open questions")
-                db.execute("INSERT INTO work_goals VALUES(?,?,?)", (goal["goal_id"], goal["revision"], encoded))
+                db.execute("INSERT INTO work_goals VALUES(?,?,?)",
+                           (goal["goal_id"], goal["revision"], canonical_json(dict(goal, _submitted_ns=time.time_ns()))))
         return self.read({key: goal[key] for key in ("goal_id", "revision")})
 
     def read(self, params):
@@ -228,6 +247,7 @@ class WorkGoals:
             if row is None:
                 raise ContractError("work goal not found")
             goal = json.loads(row["payload"])
+            goal.pop("_submitted_ns", None)
             runs = _executions(db, goal)
             states = {row["state"] for row in runs.values()}
             remaining = {resource: cap - _spent(runs, resource) for resource, cap in goal["budget"].items()}
@@ -252,7 +272,44 @@ class WorkGoals:
             return {"goal": goal, "status": status, "remaining": remaining,
                     "executions": [json.loads(row["payload"]) for row in runs.values()]}
 
-    def dispatch(self, params):
+    def _choose(self, ready, selector=None):
+        for _, group in groupby(ready, key=lambda entry: (entry[0]["goal_id"], entry[0]["revision"])):
+            choices = list(group)
+            goal, _, runs = choices[0]
+            positions = {task["task_id"]: i for i, task in enumerate(goal["tasks"])}
+            context = {"priority": goal["priority"], "completed": sum(r["state"] == "completed" for r in runs.values()),
+                       "total": len(positions),
+                       "remaining": {resource: cap - _spent(runs, resource) for resource, cap in goal["budget"].items()}}
+            candidates = []
+            for _, task, _ in choices:
+                kind = task["kind"]
+                candidates.append({"route": kind, "unit": KINDS[kind], "units": 1, "ordinal": positions[task["task_id"]],
+                                   "focused": "decision_id" in task["subject"]})
+            ranker = self.host.work_ranker
+            scores = None
+            selected, mode = 0, "fixed"
+            if selector is not None:
+                selected = integer(selector(context, tuple(candidates)), "work comparison selection", 0, len(choices) - 1)
+                mode = "comparison"
+            elif ranker is not None:
+                scores = ranker.score(context, None, candidates)
+                selected, mode = max(range(len(choices)), key=scores.__getitem__), "learned"
+            _, task, _ = choices[selected]
+            started = time.time_ns()
+            ready_marks = [goal.get("_submitted_ns")]
+            ready_marks.extend(json.loads(runs[dep]["payload"]).get("timing", {}).get("finished_ns") for dep in task["after"])
+            ready_at = max(ready_marks) if all(mark is not None for mark in ready_marks) else None
+            scope = {key: value for key, value in goal.items() if key not in {"goal_id", "revision", "_submitted_ns"}}
+            cohort = {key: value for key, value in scope.items() if key in {"request", "success_condition", "constraints", "tasks"}}
+            wait = (started - ready_at) / 1e9 if ready_at is not None and ready_at <= started else None
+            return goal, task, runs, {
+                "scope_sha256": digest(scope), "cohort_sha256": digest(cohort), "context": context,
+                "candidates": candidates, "selected": candidates[selected], "scores": scores,
+                "mode": mode, "model_sha256": self.host.work_ranker_sha256 if mode == "learned" else None,
+                "started_ns": started, "wait_seconds": wait}
+        return None
+
+    def dispatch(self, params, *, selector=None):
         d = fields(params, {"execution_id"}, {"kinds"})
         execution_id = identifier(d["execution_id"])
         available = set(strings(d.get("kinds", list(RPC_KINDS)), "available work kind"))
@@ -267,12 +324,18 @@ class WorkGoals:
                 return json.loads(old["payload"])
             if db.execute("SELECT 1 FROM jobs WHERE state IN ('pending','leased') LIMIT 1").fetchone():
                 available.discard("evaluate_duel")
-            for goal, task, runs in _ready_tasks(db, available):
-                if task["kind"] == "evaluate_duel" and not self._evaluation_ready(db, task["subject"]):
-                    continue
-                if task["kind"] == "replay_review" and "artifact_id" in task["subject"] and self.host.work_index is None:
-                    continue
-                return self._execute(db, goal, task, runs, execution_id)
+            def eligible():
+                for goal, task, runs in _ready_tasks(db, available):
+                    if task["kind"] == "evaluate_duel" and not self._evaluation_ready(db, task["subject"]):
+                        continue
+                    if task["kind"] == "replay_review" and "artifact_id" in task["subject"] and self.host.work_index is None:
+                        continue
+                    yield goal, task, runs
+
+            selected = self._choose(eligible(), selector)
+            if selected is not None:
+                goal, task, runs, decision = selected
+                return self._execute(db, goal, task, runs, execution_id, decision)
         return {"status": "idle"}
 
     def reserve_host(self, execution_id, kind, binding):
@@ -292,10 +355,12 @@ class WorkGoals:
             if db.execute("SELECT 1 FROM work_executions WHERE resource=? AND state='running'",
                           (KINDS[kind],)).fetchone():
                 return {"status": "busy"}, False
-            for goal, task, _ in _ready_tasks(db, {kind}):
-                if kind == "route_check" and task["subject"] != binding["subject"]:
-                    continue
-                return _insert(db, goal, task, execution_id, status="running", binding=binding), True
+            ready = ((goal, task, runs) for goal, task, runs in _ready_tasks(db, {kind})
+                     if kind != "route_check" or task["subject"] == binding["subject"])
+            selected = self._choose(ready)
+            if selected is not None:
+                goal, task, _, decision = selected
+                return _insert(db, goal, task, execution_id, status="running", binding=binding, decision=decision), True
         return {"status": "idle"}, False
 
     def finish_host(self, execution_id, status, result):
@@ -402,7 +467,7 @@ class WorkGoals:
             return subject["purpose"] == "rebuild_validation" and self.host._rebuild_validation_eligible(db, candidate)
         return not self.host._has_alert(db, candidate, "reevaluate") or self.host._review_validation_eligible(db, candidate)
 
-    def _execute(self, db, goal, task, runs, execution_id):
+    def _execute(self, db, goal, task, runs, execution_id, decision):
         kind, subject = task["kind"], task["subject"]
         status, job_id, payload = "completed", None, None
         units = 1
@@ -449,7 +514,52 @@ class WorkGoals:
             payload = interpret_construction_request(subject["text"])
             if payload["unresolved"]:
                 status = "waiting_evidence"
-        return _insert(db, goal, task, execution_id, status=status, units=units, job_id=job_id, result=payload)
+        return _insert(db, goal, task, execution_id, status=status, units=units, job_id=job_id,
+                       result=payload, decision=decision)
+
+    def ranking_dataset(self, comparisons):
+        rows = array(comparisons, "adjudicated work comparisons")
+        integer(len(rows), "adjudicated work pair count", 1, 4096)
+        pairs, used_ids = [], set()
+        with self.host._db() as db, db:
+            db.execute("BEGIN")
+            if not _exists(db):
+                raise ContractError("work execution receipts are unavailable")
+            for entry in rows:
+                fields(entry, {"comparison_id", "preferred_execution_id", "other_execution_id",
+                               "budget_seconds", "evidence_sha256", "resolved_problems"})
+                comparison_id = identifier(entry["comparison_id"])
+                evidence_sha = sha256(entry["evidence_sha256"])
+                budget = entry["budget_seconds"]
+                if comparison_id in used_ids or type(budget) not in (int, float) or not math.isfinite(budget) or budget <= 0:
+                    raise ContractError("work comparisons require a unique ID and positive time budget")
+                resolved = fields(entry["resolved_problems"], {"preferred", "other"})
+                receipts = []
+                for arm in ("preferred", "other"):
+                    execution_id = identifier(entry[arm + "_execution_id"])
+                    row = db.execute("SELECT payload FROM work_executions WHERE execution_id=?", (execution_id,)).fetchone()
+                    receipt = json.loads(row[0]) if row else {}
+                    elapsed = receipt.get("timing", {}).get("elapsed_seconds")
+                    wait = receipt.get("dispatch", {}).get("wait_seconds")
+                    if (receipt.get("status") != "completed" or receipt.get("units", 0) < 1
+                            or elapsed is None or wait is None or not 0 < elapsed <= budget):
+                        raise ContractError("both proposals require executed work and observed timing under the same budget")
+                    receipts.append(receipt)
+                left, right = (r["dispatch"] for r in receipts)
+                if (any(left[key] != right[key] for key in ("scope_sha256", "context", "candidates"))
+                        or left["selected"] == right["selected"]):
+                    raise ContractError("work comparisons require distinct proposals under the same frozen goal")
+                evidence = {"comparison_id": comparison_id, "budget_seconds": budget,
+                            "evidence_sha256": evidence_sha, "cohort_sha256": left["cohort_sha256"], "observations": {}}
+                for arm, receipt in zip(("preferred", "other"), receipts, strict=True):
+                    evidence[arm + "_result_id"] = receipt["execution_id"]
+                    evidence[arm + "_seconds"] = receipt["timing"]["elapsed_seconds"]
+                    evidence["observations"][arm] = {"resolved_problems": integer(resolved[arm], "resolved problems", 0, 10000),
+                                                     "wait_seconds": receipt["dispatch"]["wait_seconds"]}
+                pairs.append({"context": left["context"], "scope_features": None,
+                              "preferred": left["selected"], "other": right["selected"], "evidence": evidence})
+                used_ids.add(comparison_id)
+        return {"schema_version": 2, "source": self.host.source, "pairs": pairs}
 
 
 def _evaluation_receipt(result):

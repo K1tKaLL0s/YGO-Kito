@@ -44,7 +44,7 @@ def versioned_proof(value):
 
 class Coordinator:
     def __init__(self, path, policy, *, role="monitor", source="real_engine", assets=None, create=False,
-                 candidate_verifier=None, work_index=None):
+                 candidate_verifier=None, work_index=None, work_ranker=None):
         member(role, "coordinator role", tuple(PERMISSIONS))
         member(source, "coordinator evidence source", SOURCES)
         if not isinstance(policy, FeedbackPolicy):
@@ -57,6 +57,14 @@ class Coordinator:
         self.role, self.source, self.assets = role, source, assets
         self.candidate_verifier = candidate_verifier  # Trusted host callback, never an RPC field.
         self.work_index = work_index
+        self.work_ranker, self.work_ranker_sha256 = work_ranker, None
+        if work_ranker is not None:
+            from .coordinator_task_ranker import CoordinatorTaskRanker, WORK_FEATURE_VERSION
+
+            if (role != "coordinator" or not isinstance(work_ranker, CoordinatorTaskRanker)
+                    or work_ranker.feature_version != WORK_FEATURE_VERSION or work_ranker.source != source):
+                raise ContractError("work ranker must match the coordinator host role, scope and evidence source")
+            self.work_ranker_sha256 = work_ranker.state()["model_sha256"]
         if not self.path.exists():
             if not create or role == "monitor":
                 raise ContractError("coordinator ledger unavailable; no synthetic state created")
@@ -692,7 +700,9 @@ class Coordinator:
         return payload
 
     def _ranking_dataset(self, params):
-        d = fields(params, {"comparisons"})
+        d = fields(params, {"comparisons"}, {"scope"})
+        if member(d.get("scope", "course"), "ranking scope", ("course", "work")) == "work":
+            return WorkGoals(self).ranking_dataset(d["comparisons"])
         rows = array(d["comparisons"], "adjudicated cycle comparisons")
         integer(len(rows), "adjudicated cycle pair count", 1, 4096)
         pairs, comparisons = [], set()

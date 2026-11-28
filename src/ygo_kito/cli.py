@@ -18,6 +18,15 @@ from .storage import Store
 from .validation import ContractError, canonical_json, integer, read_json
 
 
+def _work_ranker(path, source):
+    if path is None:
+        return None
+    import torch
+    from .coordinator_task_ranker import CoordinatorTaskRanker
+
+    return CoordinatorTaskRanker.restore(torch.load(path, weights_only=True, map_location="cpu"), source=source)
+
+
 def parser():
     result = argparse.ArgumentParser(prog="ygo-kito", description=__doc__)
     result.add_argument("--config", type=Path, help="TOML configuration; place before command")
@@ -170,6 +179,7 @@ def parser():
     control.add_argument("--root", type=Path, default=Path(".cache"))
     control.add_argument("--feedback-policy", type=Path, default=Path("configs/coordinator-feedback-engineering.json"))
     control.add_argument("--work-data-index", type=Path, help="host-owned existing DataIndex root for episode reviews")
+    control.add_argument("--work-ranker", type=Path, help="host-owned fitted work-goal ranking weights")
     control.add_argument("--create", action="store_true")
     work = sub.add_parser("coordinator-work-run", help="run a queued construction or route check as the configured host")
     work.add_argument("--ledger", type=Path, required=True)
@@ -180,6 +190,7 @@ def parser():
     work.add_argument("--period-config", type=Path)
     work.add_argument("--state-root", type=Path, help="state directory for resumable construction")
     work.add_argument("--resume-construction", action="store_true")
+    work.add_argument("--work-ranker", type=Path, help="host-owned fitted work-goal ranking weights")
     work_mode = work.add_mutually_exclusive_group(required=True)
     work_mode.add_argument("--construction-config", type=Path)
     work_mode.add_argument("--route-evidence", type=Path, help="recheck a saved conditional CB inference")
@@ -189,6 +200,7 @@ def parser():
     rank.add_argument("--ledger", type=Path, required=True)
     rank.add_argument("--feedback-policy", type=Path, default=Path("configs/coordinator-feedback-engineering.json"))
     rank.add_argument("--source", choices=("real_engine", "synthetic_contract_test"), default="real_engine")
+    rank.add_argument("--weights-output", type=Path, help="new path for the fitted checkpoint")
     review = sub.add_parser("coordinator-replay-compare", help="compare two completed native replays at their first legal fork")
     review.add_argument("--data-index", type=Path, required=True)
     review.add_argument("--task", type=Path, required=True)
@@ -559,7 +571,8 @@ def main(argv=None) -> int:
 
                     work_index = DataIndex(args.work_data_index, read_only=True)
                 host = Coordinator(args.ledger, FeedbackPolicy.from_dict(read_json(args.feedback_policy)), role=args.role,
-                                   source=args.source, assets=assets, create=args.create, work_index=work_index)
+                                   source=args.source, assets=assets, create=args.create, work_index=work_index,
+                                   work_ranker=_work_ranker(args.work_ranker, args.source))
                 output = host.dispatch(payload)
                 print(canonical_json(output))
                 return 0 if output["ok"] else 2
@@ -584,7 +597,8 @@ def main(argv=None) -> int:
                                              adapter_revision=period.get("adapter_revision", 5))
 
                 resources = digest([str(args.root.resolve()), str(resource_workspace), period])
-                host = Coordinator(args.ledger, FeedbackPolicy.from_dict(read_json(args.feedback_policy)), role="coordinator")
+                host = Coordinator(args.ledger, FeedbackPolicy.from_dict(read_json(args.feedback_policy)), role="coordinator",
+                                   work_ranker=_work_ranker(args.work_ranker, "real_engine"))
                 if args.construction_config:
                     from .construction_service import HostConstructionBackend
 
@@ -609,12 +623,18 @@ def main(argv=None) -> int:
                 from .coordinator_task_ranker import compare_heldout
                 from .validation import fields
 
-                data = fields(read_json(args.input), {"training", "holdout", "fixed_order", "steps"})
+                data = fields(read_json(args.input), {"training", "holdout", "fixed_order", "steps"}, {"scope"})
                 host = Coordinator(args.ledger, FeedbackPolicy.from_dict(read_json(args.feedback_policy)),
                                    role="coordinator", source=args.source)
-                training = host._ranking_dataset({"comparisons": data["training"]})
-                heldout = host._ranking_dataset({"comparisons": data["holdout"]})
-                _, output = compare_heldout(training, heldout, fixed_order=data["fixed_order"], steps=data["steps"])
+                scope = data.get("scope", "course")
+                training = host._ranking_dataset({"comparisons": data["training"], "scope": scope})
+                heldout = host._ranking_dataset({"comparisons": data["holdout"], "scope": scope})
+                fitted, output = compare_heldout(training, heldout, fixed_order=data["fixed_order"], steps=data["steps"])
+                if args.weights_output is not None:
+                    import torch
+
+                    with args.weights_output.open("xb") as weights:
+                        torch.save(fitted.state(), weights)
             case "coordinator-replay-compare":
                 from .build_contracts import BuildTask
                 from .coordinator_review import compare_replay_branches
