@@ -8,29 +8,47 @@
 
 1. 在锁定的 GPU 环境，从开发仓库运行以下命令，生成供下游消费的 S5 回执。输出目录应事先建立。原任务摘要前缀为 `e873e78e`，原牌表为 `13fdfc11`。训练时得分 123.1535，修正召唤路线后原牌表为 114.3462，独立参考为 124.1442，准入线为参考的 80%。三张替换牌的对照见[构筑报告](../reports/2026-11-26-full-pool-audit-and-d4-fix.md)。
 2. 通过 `coordinator-call` 的 `goal.submit` 提交 `route_check`。其 `subject` 取回执中 Gate 的 `task_sha256`、`deck_sha256` 和对整个回执调用 `ygo_kito.build_contracts.digest` 得到的 `input_sha256`。预算指定 `route_checks: 1`。[实际请求样例](../../../.cache/model-integration-20261129/route-goal.json)
-3. 用 `coordinator-work-run` 执行该目标。宿主按回执选择发布版构筑模型，原生引擎返回条件路线。决斗检验路线所属的任务、牌表、候选版本、原生证明和可执行计划。`waiting_evidence` 保留真实搜索结果，后续派工等待有效路线。
+3. 用 `coordinator-work-run` 执行该目标。宿主核验同一牌表的 CB 备选，再下发选中的原生主干。决斗检验任务、牌表、候选版本、原生证明和可执行计划。`waiting_evidence` 保留当次搜索结果，后续派工等待有效路线。
 4. `handoff.submit` 使用原回执的 `task`、`deck`、`build_models` 和完成路线核查的 `duel_execution_id`。然后按现有接口登记预测和安排对局。`duel-play-handoff` 从同一台账读回已核实的 CB，消费已派发的 BO1，按预测中冻结的策略、对手、席位和种子执行，回写实际结果。需要显式提供冻结决斗检查点、其绑定文件与对手牌表，检查点的 `period` 必须匹配当前时期。
 5. 宿主运行 `coordinator-call` 的需求解释／复盘，以及 `coordinator-work-run --construction-config` 或 `agent-serve --construction-config` 的 v5 构筑任务时，构筑会话使用 [v5 宿主配置](../../configs/gemini-2207-construction-host.json)，请求传入原始文本和正式任务。宿主从 Gemini 的生产入口取得逻辑词表、主题范围、绑定证据、质量策略与独立参考。传入 `--model-release configs/gemini-2207-release.json`、`--root` 及需要时的 `--artifact-root`。旧隔离构筑会话的任务摘要前缀为 `ccea5208`，其第 102 号检查点仅能恢复原会话。
 
+以下命令从已签发且摘要匹配的一对回执和请求复跑。在锁定运行环境中另建台账。如需重新签发 S5，用 `python -m ygo_kito construction-handoff --root "$native"` 输出到新路径，再按步骤 2 生成对应请求。
+
 ```bash
-repo=/mnt/n/YGO-Kito/_publish_20261030
-out=/mnt/n/YGO-Kito/.cache/model-integration-20261129
+base=/mnt/n/YGO-Kito
+repo="$base/_publish_20261030"
+inputs="$base/.cache/model-integration-20261129"
+out=$(mktemp -d "$base/.cache/2207-cb-recheck-XXXXXX")
 native=/home/chaos/.local/share/ygo-kito/native
 cd "$repo"
 export PYTHONPATH="$repo/src:$repo/axis_cognition/src:$repo:${PYTHONPATH:-}"
-python -m ygo_kito construction-handoff --root "$native" > "$out/handoff.json"
-python -m ygo_kito coordinator-call "$out/route-goal.json" --ledger "$out/ledger.sqlite3" --role coordinator --create
+mkdir -p "$out/tmp" "$out/xdg"
+export TMPDIR="$out/tmp" XDG_CACHE_HOME="$out/xdg"
+python -m ygo_kito coordinator-call "$inputs/route-goal.json" --root "$native" \
+  --ledger "$out/ledger.sqlite3" --role coordinator --create
 python -m ygo_kito coordinator-work-run --root "$native" --ledger "$out/ledger.sqlite3" \
-  --execution-id gemini-2207-v5-route --run-basic-cb "$out/handoff.json" --cb-seconds 120
+  --execution-id v5-resource-score-recheck --run-basic-cb "$inputs/handoff.json" --cb-seconds 55 \
+  > "$out/route-result.json"
 ```
 
 2026-11-29 实测，原候选按当前评分器重新签发为交接版本 1。M1 用 Plan C 神经评分器分析同一牌表。基础 CB 根据公开召唤、送墓与实体所在区域绑定通用诱发确认，再核对实际连锁身份。直接双卡素材提案须先找到能同时保留两只上场怪兽的顺序。
 
-冻结 v5 原牌表以雷诺哈特单卡起手取得水仙女人鱼的完整原生回执，独立重放一致。逐项复跑此前八个提案，标准搜索确认水仙女人鱼，另四个融合目标在给定预算内未完成。两项超量和一项连接的原双卡起手未通过新提案检查。以正式统筹入口执行原交接后，路线核查返回 `completed`，决斗就绪返回 `ready`，接收一条基础 CB 分段。[逐项复核](../../../.cache/v5-basic-cb-fix-20261129/verification.md) · [统筹与决斗回执](../../../.cache/v5-basic-cb-fix-20261129/coordinator-route.json)
+早期八项复核中，冻结 v5 原牌表的单雷诺水仙女路线取得完整原生回执并通过独立重放，另四个融合目标在给定预算内未完成，两项超量和一项连接的原双卡起手未通过提案检查。[八项复核](../../../.cache/v5-basic-cb-fix-20261129/verification.md)
 
 由「融合素材回卡组」生成的提案同时允许素材返回主卡组和额外卡组。构筑结算、决斗核查和重放按同一判据核对融合原因和跨区移动，显式任务采用其声明的目的地。冻结 v5 重新生成的水仙女人鱼和鲁莎卡目标均取得完整原生回执并通过独立重放。鲁莎卡使用定向分支，水仙女人鱼回额外卡组、塞壬回主卡组。[融合回执复验](../../../.cache/fusion-receipt-20261129/verification.md)
 
-基础 CB 的正式入口对 2207 单雷诺珠泪核验两条分支。盲堆核对同一原生连锁中的梅洛 C2 堆 3、水仙 C1 堆 5、已确认的己方区域和随机前库存，再从实张牌表抽样，在 `random_endpoint_estimates` 回传各终端的实现频率、样本数和资源分。抽样仅使用己方库存。共同分岔的两条路线按同一资源分比较，选择依据在 `route_selection`。固定路线据已核验结果计分，随机路线在原有抽样中汇总每个结果的可兑现收益。选中的原生主干写入 `routes`，另一条已核验的路线写入 `alternate_routes`。当前评分试行范围为该 2207 主干。[基础 CB 设计](../current/design.md#5-基础与进阶-cb)
+### 2207 基础 CB 实测
+
+2026-11-29，统筹树 `498bc8e` 用冻结 v5 原牌表 `13fdfc11…` 及其 S5 交接版本 1 试跑。初始手牌只有雷诺哈特。固定直出鲁莎卡完整核验，盲堆核对梅洛 C2 堆 3、水仙 C1 堆 5 及随机前的 39 张实牌库存。两条路线均通过原生核验。盲堆复用 8,192 个己方样本，以可同时兑现的资源取均值。试行权重和同分判据见[基础 CB 设计](../current/design.md#起手系数损失与额外链奖励)。
+
+| 资源分 | 首个已核验窗口 | 计入覆盖内接续 |
+| --- | ---: | ---: |
+| 直出鲁莎卡 | 1.000 | 1.000 |
+| 水仙盲堆 | 1.577 | 1.736 |
+
+`route_selection` 记录按资源分选线。盲堆进入 `routes` 并交给决斗，直出进入 `alternate_routes`。各终端的实现频率、样本数和资源分在 `random_endpoint_estimates`。统筹返回 `completed`，决斗回报 `ready` 并接收一条分段。宿主记录耗时约 20.81 秒。本次证据到赛前选线和分段交付，实战选牌、跨牌表评分和训练收益分别验收。[正式回执](../../../.cache/basic-cb-live-20261129/v5-resource-score.json)
+
+历史三副牌的终端概率见[离线对照](../../../.cache/basic-cb-scoring-experiment-20261129/results.md)。离线复核使用现行 `basic_cb_endpoints.sample_endpoints`。正式评分接线目前覆盖 2207 单雷诺分岔。
 
 每次重新签发的回执都应使用其实际摘要生成请求。决斗复核命令与独立推理文件格式见[决斗运行文档](duel-decision-runtime.md#发布版构筑与认知)。
 

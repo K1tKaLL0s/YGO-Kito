@@ -1,6 +1,6 @@
 # 构筑评分与扣分
 
-版本：2026-11-11。规范公式、损失结算和未知边界；不记执行进度。流程见 [S0—S6](construction-workflow.md)，数据字段见 [接口](model-interfaces.md)。
+本页保留评分专题的计算说明。流程见[统一设计的 S0—S6](design.md#3-构筑流程)，数据字段见[模型、评价与服务接口](design.md#8-模型评价与服务接口)。基础 CB 的路线资源分见[基础 CB 设计](design.md#5-基础与进阶-cb)。
 
 ## 3 固定政策与唯一分值单位
 
@@ -237,7 +237,7 @@ $$u_{\text{vol}}(x) = \begin{cases} s \cdot x, & 0 \le x \le K \\ s \cdot K + t 
 
 ## 11 库级审计、失败关闭安全阀与未来卡入库
 
-为避免静态规则提取只针对少数样板卡修补或在新卡加入后静默漏算，全库静态审计工具 [`scripts/audit_static_rules.py`](file:///N:/YGO-Kito/worktrees/ygo-construction/_publish_20261030/scripts/audit_static_rules.py) 在运行时直接扫描引擎脚本目录（而非仅读取某单一时期卡池子集），并配合评分账本的失败关闭安全阀与机制级工作清单闭环运转。
+为避免静态规则提取只针对少数样板卡修补或在新卡加入后静默漏算，全库静态审计工具 [`scripts/audit_static_rules.py`](N:/YGO-Kito/worktrees/ygo-construction/_publish_20261030/scripts/audit_static_rules.py) 在运行时直接扫描引擎脚本目录（而非仅读取某单一时期卡池子集），并配合评分账本的失败关闭安全阀与机制级工作清单闭环运转。
 
 ### 11.1 未来卡与全库入库流程
 
@@ -254,7 +254,7 @@ $$u_{\text{vol}}(x) = \begin{cases} s \cdot x, & 0 \le x \le K \\ s \cdot K + t 
 ```
 
 1. **目录枚举与 `pending_period_db` 分流**：`script_inventory` 枚举脚本目录下全部 `c*.lua`，凡未进入当前时期 `cards.cdb` 的卡片统一记入 `pending_period_db` 并保留样本 ID；一旦时期 DB 更新录入对应卡号，下次审计与构筑评估即自动转为可评并入打分。
-2. **失败关闭安全阀（Fail-Closed）**：在 [`normalize_function_uses`](file:///N:/YGO-Kito/worktrees/ygo-construction/_publish_20261030/src/ygo_kito/construction_layer_flow.py) 中，凡包含 `scope == "card"` 未知静态注册（`has_unknown_reg`）或缺少脚本源码的卡，`coverage` 标记为 `"unknown"`（原因记录 `unknown_static_registration` 或 `native_registration_unavailable`）；在 [`slot_ledger`](file:///N:/YGO-Kito/worktrees/ygo-construction/_publish_20261030/src/ygo_kito/construction_quality.py) 中，即使其已解析用途全部 `missing`，只要 `coverage != "evaluated"` 就归为 `"undetermined"`，绝不记作 `"proven_no_contribution"` 而触发死位扣分；在 [`side_card_scores`](file:///N:/YGO-Kito/worktrees/ygo-construction/_publish_20261030/src/ygo_kito/construction_quality.py) 中，未读、未知或 `pending_period_db` 的 Side 卡片统一回落为 `"undetermined"` 并按基本分 `1.0` 计价，既不扣 `-200%` 死卡惩罚，也不误发 `+30%` 全适用加分。
+2. **失败关闭安全阀（Fail-Closed）**：在 [`normalize_function_uses`](N:/YGO-Kito/worktrees/ygo-construction/_publish_20261030/src/ygo_kito/construction_layer_flow.py) 中，凡包含 `scope == "card"` 未知静态注册（`has_unknown_reg`）或缺少脚本源码的卡，`coverage` 标记为 `"unknown"`（原因记录 `unknown_static_registration` 或 `native_registration_unavailable`）；在 [`slot_ledger`](N:/YGO-Kito/worktrees/ygo-construction/_publish_20261030/src/ygo_kito/construction_quality.py) 中，即使其已解析用途全部 `missing`，只要 `coverage != "evaluated"` 就归为 `"undetermined"`，绝不记作 `"proven_no_contribution"` 而触发死位扣分；在 [`side_card_scores`](N:/YGO-Kito/worktrees/ygo-construction/_publish_20261030/src/ygo_kito/construction_quality.py) 中，未读、未知或 `pending_period_db` 的 Side 卡片统一回落为 `"undetermined"` 并按基本分 `1.0` 计价，既不扣 `-200%` 死卡惩罚，也不误发 `+30%` 全适用加分。
 3. **禁止单卡特判**：所有机制修复（包括核心库闭包解析、`EFFECT_TYPE_TARGET`、卡片级 `:RegisterEffect`、灵摆/场地延时 `Duel.RegisterEffect`、动态 `Duel.Destroy` 追踪、`Duel.SwapControl`、`Duel.DiscardHand`、`Duel.SendtoExtraP`、`Duel.CreateToken`、阶段跳过/禁除外/强制解放等）均通过共享 AST 与核心常量规则覆盖，并逐项配套正例与反例单元测试。
 
 ### 11.2 全库审计实测覆盖（2022-07 时期 DB）
@@ -282,4 +282,4 @@ $$u_{\text{vol}}(x) = \begin{cases} s \cdot x, & 0 \le x \le K \\ s \cdot K + t 
    - **类别查询自循环去重**：在多卡名牌组中，非随机、非阻抗、非 `this_card` 的类别检索/送墓/苏生若仅靠自身同名副本满足（且非 `exact_name`/`card_ids` 显式同名调用），不计正贡献；
    - **Side 严格化**：Side 额外卡组怪兽须由常驻 `Main + Extra` 满足真实不同副本素材及锁定内核 `summon_stock` 可召唤性；过滤非贡献操作与无需求纯被动占位效果；阻抗等级仅由实际适用（`applicable`）效果汇总，并尊重区域来源且禁止未显式自引的同名自满足。
 
-详见专项审计与修复报告：[`docs/reports/2026-11-26-full-pool-audit-and-d4-fix.md`](file:///N:/YGO-Kito/worktrees/ygo-construction/_publish_20261030/docs/reports/2026-11-26-full-pool-audit-and-d4-fix.md)。
+详见专项审计与修复报告：[`docs/reports/2026-11-26-full-pool-audit-and-d4-fix.md`](N:/YGO-Kito/worktrees/ygo-construction/_publish_20261030/docs/reports/2026-11-26-full-pool-audit-and-d4-fix.md)。

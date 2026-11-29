@@ -2,7 +2,9 @@
 
 本页维护优化系列以外的项目事项。18 项优化的实施、状态、验收和本轮授权统一在[全链路优化方案](../plans/2026-11-12-comprehensive-optimization-plan.md#order-18)维护。设计以[统一设计书](../current/design.md)为准。
 
-2026-11-26 工作流设计确认。构筑池同时交优化和认知，认知筛出候选卡池。构筑主推基础 CB，决斗识牌并检验接续，统筹收到就绪结果后派正式对战任务，并在赛后用认知辅助复盘。已同步[统一设计](../current/design.md#从任务到正式对战的交接)、[认知专题](2026-11-14-cognition-design-and-training-proposal.md#构筑池筛卡与跨模型调用)及[同版图谱](../current/design-atlas.json)。2207 的 v1.3.2 试运行证据覆盖构筑 `assist` 和首次准入，CB 记录为 `cb_run=false`。其他接线按各自的实际运行验收。[本地试运行回执](../../../.cache/axis-cognition-2207-ab-20261125/ab_comparison_report.json)
+2026-11-29，Gemini v5 双构筑模型与 M1 Plan C v1.3.2 的 2207 原候选通过 S5。正式入口核验了单雷诺直出和水仙盲堆，按统一资源分选中盲堆，统筹返回 `completed`，决斗回报 `ready`。当前证据覆盖赛前核验、选线和分段交付。实战选牌、跨牌表效果与正式训练按各自任务验收。[当前试跑](../development/coordinator-model-group.md#2207-基础-cb-实测) · [顺位 14](2026-11-12-comprehensive-optimization-plan.md#task-14) · [顺位 17](2026-11-12-comprehensive-optimization-plan.md#task-17)
+
+2026-11-26 的工作流确认记录为历史。构筑池同时交优化和认知，构筑主推基础 CB，决斗赛前检验，统筹依据就绪回执派工。当天的 `cb_run=false` 只对应构筑 `assist` 对照。[统一设计](../current/design.md#从任务到正式对战的交接) · [认知专题](2026-11-14-cognition-design-and-training-proposal.md#构筑池筛卡与跨模型调用) · [设计图谱](../current/design-atlas.json) · [11 月 26 日回执](../../../.cache/axis-cognition-2207-ab-20261125/ab_comparison_report.json)
 
 2026-11-14 CB 设计定稿。轻量 Transformer 分段推理、资源利用、关键分岔学习、构筑反馈和本机预算见[统一设计书的 CB 章节](../current/design.md#5-基础与进阶-cb)，当时的正文和图谱可从 Git 历史查阅。源码实现和实际运行验收另行安排。
 
@@ -588,7 +590,7 @@ PT远端验收：da0130b的[Actions 40141837656](https://github.com/K1tKaLL0s/YG
 - [x] `base-full18-20261111-b19-001` 已通过现有 PowerShell 入口独立启动，Python PID 37944。香港时间 22:59:16 完成首个正式优化器更新，首步 checkpoint 与零步相比有 146,132 个参数元素改变。源码相关定向测试和恢复验证通过。
 - [ ] 完成训练后由脚本执行预留组校准、历史回顾和独立评估。Dot 依据当前状态和滚动估计检查结果。
 
-[执行书](2026-11-11-axis-generic-v30-b19-training.md) · [就绪报告](N:/YGO-Kito/data/axis_generic/v3/automatic-full18-20261111-b19-001/full18-readiness.json) · [运行状态](N:/YGO-Kito/data/axis_generic/v3/automatic-full18-20261111-b19-001/state.json) · [实测估计](N:/YGO-Kito/data/axis_generic/v3/automatic-full18-20261111-b19-001/estimate.json) · [Dot 交接](N:/YGO-Kito/data/axis_generic/v3/automatic-full18-20261111-b19-001/dot-handoff.json)
+历史运行 `automatic-full18-20261111-b19-001` 登记了 `full18-readiness.json`、`state.json`、`estimate.json` 和 `dot-handoff.json`。原本机路径当前不可用。[执行书](2026-11-11-axis-generic-v30-b19-training.md)
 
 ## 2026-11-11 独立 CUDA 环境与真实课程迁移
 

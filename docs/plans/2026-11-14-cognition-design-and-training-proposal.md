@@ -180,9 +180,9 @@ flowchart LR
 
 ### 项目录像与跨时期取材
 
-原始归档的目录和现有解包目录均有 153,512 个 `.yrp` 条目。历史摄取索引记录了 103,722 份去重后的可识别牌表。b19 保存的 768 局分布抽样全部包含可读取的响应帧，其中 419 个席位当时有未识别的卡号，且所有抽样的录像头时间字段完全相同（香港时间 2026-08-01 00:00）。因此用索引定位原始素材，待样本绑定时再核对该条的卡片版本和对局环境。可用牌表、确认的时期和可还原的轨迹分别登记。[原始录像归档](N:/YGO-Kito/Replay/20260915-yrp-extract.zip) · [既有抽样回执](N:/YGO-Kito/data/axis_generic/v3/replay-sample-20261111-001/sample.json) · [现有牌表索引配置](N:/YGO-Kito/_publish_20261030/training/axis_generic/config.v3.json:15)
+原始归档的目录和现有解包目录均有 153,512 个 `.yrp` 条目。历史摄取索引记录了 103,722 份去重后的可识别牌表。b19 保存的 768 局分布抽样全部包含可读取的响应帧，其中 419 个席位当时有未识别的卡号，且所有抽样的录像头时间字段完全相同（香港时间 2026-08-01 00:00）。因此用索引定位原始素材，待样本绑定时再核对该条的卡片版本和对局环境。可用牌表、确认的时期和可还原的轨迹分别登记。旧抽样回执标识为 `replay-sample-20261111-001/sample.json`，原本机路径当前不可用。[原始录像归档](N:/YGO-Kito/Replay/20260915-yrp-extract.zip) · [现有牌表索引配置](N:/YGO-Kito/_publish_20261030/training/axis_generic/config.v3.json:15)
 
-现有 `replay_sources.py` 读取所支持的 YRP1/YRP2 版式、Main/Extra、头部版本和时间字段、对局参数及响应帧统计，可以和已有 `prepared.sqlite3` 中的牌表身份和消费记录对照。当前 Side 与动作语义未知。b19 已用部分录像牌表构造训练资料，保存的回执记录 `behavior_semantics_used=false`。[YRP 读取入口](N:/YGO-Kito/_publish_20261030/training/axis_generic/replay_sources.py:47) · [b19 录像证据回执](N:/YGO-Kito/data/axis_generic/v3/full18-20261111-b19-001/full18-evidence.json)
+现有 `replay_sources.py` 读取所支持的 YRP1/YRP2 版式、Main/Extra、头部版本和时间字段、对局参数及响应帧统计，可以和已有 `prepared.sqlite3` 中的牌表身份和消费记录对照。当前 Side 与动作语义未知。b19 已用部分录像牌表构造训练资料，当时记录 `behavior_semantics_used=false`。旧回执标识为 `full18-20261111-b19-001/full18-evidence.json`，原本机路径当前不可用。[YRP 读取入口](N:/YGO-Kito/_publish_20261030/training/axis_generic/replay_sources.py:47)
 
 | 录像提供的证据 | 进入训练时的用途 | 所需的补充依据 |
 | --- | --- | --- |
