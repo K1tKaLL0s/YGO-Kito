@@ -132,7 +132,7 @@ class CourseModels:
     def _adapter_binding(self, role):
         return self._adapter_binding_for(role, self.binding)
 
-    def _check(self):
+    def _check(self, *, require_enabled_adapters=True):
         if digest(self.binding) != self._binding_sha256: raise ContractError("course model host binding changed")
         mechanisms = self.binding.get("coordinator_mechanism_inputs", False)
         if type(mechanisms) is not bool or mechanisms != self.coordinator.config.mechanism_inputs:
@@ -149,8 +149,10 @@ class CourseModels:
             raise ContractError("base learning parameters must remain trainable")
         for role, session in self.sessions.items():
             model = self.models()[role]
-            if session.model is not model or session.detached or not session.enabled or session.config != self.adapter_configs[role]:
+            if session.model is not model or session.detached or session.config != self.adapter_configs[role]:
                 raise ContractError("course role/adapter identity changed")
+            if require_enabled_adapters and not session.enabled:
+                raise ContractError("course execution requires enabled role adapters")
             session.verify_base()
 
     def rng_state(self):
@@ -191,7 +193,7 @@ class CourseModels:
             raise
 
     def save_state(self):
-        self._check(); rng = self.rng_state()
+        self._check(require_enabled_adapters=False); rng = self.rng_state()
         try:
             with ExitStack() as stack:
                 for session in self.sessions.values(): stack.enter_context(session.suspended())
@@ -310,7 +312,7 @@ class CourseModels:
             host_available_ids=obj.available_ids, source_binding=obj.binding,
             allowed_theme_ids=obj.binding.get("construction_theme_ids"))
         obj.kernel.load_state_dict(state["kernel"])
-        obj.restore_rng(state["rng"]); obj._check()
+        obj.restore_rng(state["rng"]); obj._check(require_enabled_adapters=False)
         return obj
 
     def restore_state(self, state, *, assets, expected_binding):

@@ -91,6 +91,39 @@ class CourseModelsTests(unittest.TestCase):
         self.assertEqual(rebuilt.builder.encoder.binding(), state['vocabulary']['build'])
         self.assertEqual(rebuilt.duel.config.episode_seconds, 120)
 
+    def test_disabled_role_adapters_keep_their_outputs_and_switches_across_group_restore(self):
+        sessions = self.models.sessions
+        def outputs(bundle):
+            return {role: session.model.get_submodule(session.config.targets[0]).weight.detach().clone()
+                    for role, session in bundle.sessions.items()}
+
+        base = outputs(self.models)
+        with torch.no_grad():
+            for session in sessions.values():
+                for delta in session.deltas.values():
+                    delta.b.fill_(0.125)
+        adapted = outputs(self.models)
+        for role in sessions:
+            self.assertFalse(torch.equal(base[role], adapted[role]))
+
+        for disabled in (set(sessions), {"build_optimizer", "coordinator"}):
+            with self.subTest(disabled=disabled):
+                for role, session in sessions.items():
+                    session.set_enabled(role not in disabled)
+                state = self.models.save_state()
+                rebuilt = CourseModels.from_state(state, assets=self.assets, expected_binding=self.models.binding)
+                self.assertEqual(rebuilt.fingerprint(), state["state_sha256"])
+                with self.assertRaises(ContractError):
+                    rebuilt._check()
+                restored = outputs(rebuilt)
+                for role, session in rebuilt.sessions.items():
+                    self.assertEqual(session.enabled, role not in disabled)
+                    self.assertTrue(torch.equal(restored[role], base[role] if role in disabled else adapted[role]))
+                    session.set_enabled(True)
+                rebuilt._check()
+                for role, weight in outputs(rebuilt).items():
+                    self.assertTrue(torch.equal(weight, adapted[role]))
+
     def test_bad_hash_binding_nan_vocabulary_and_kernel_restore_leave_live_bundle_unchanged(self):
         artificial_steps(self.models); state = self.models.save_state(); before = self.models.fingerprint()
         cases = []
