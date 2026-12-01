@@ -71,6 +71,38 @@ class ConstructionSelectionTests(unittest.TestCase):
         self.assertFalse(resumed['graph_execution_verified'])
         self.assertEqual(resumed['basic_cb']['status'], 'not_run')
 
+        # Before the optional-draft policy, legal fixed lists with no bound
+        # graph were excluded. Recreate that checkpoint on the same portfolio.
+        legacy = json.loads(json.dumps(saved))
+        batch = legacy['construction_progress']['pending_quality']
+        batch.pop('binding_policy', None)
+        batch['binding_errors'] = batch.pop('unbound_graphs')
+        self.assertTrue(batch['binding_errors'])
+        for key in batch['binding_errors']:
+            batch['evaluations'].pop(key, None)
+        batch['pending_indices'] = [i for i in batch['pending_indices'] if str(i) not in batch['binding_errors']]
+        with patch('ygo_kito.build_pipeline.goal_candidates', side_effect=AssertionError('regenerated old portfolio')):
+            recovered = construct_task(task, assets, builder.models, builder.encoder,
+                continuation=legacy, max_iterations=1)
+        recovered_candidate = recovered['construction_candidate']
+        self.assertEqual(recovered_candidate['layer_evaluation']['axis'], layer['axis'])
+        self.assertEqual(recovered_candidate['layer_evaluation']['validation'], layer['validation'])
+        self.assertEqual(recovered_candidate['quality_evaluation']['evaluation_id'], quality['evaluation_id'])
+        self.assertEqual(recovered['construction_gate'], resumed['construction_gate'])
+        self.assertEqual(recovered['stop_reason'], resumed['stop_reason'])
+
+        from tests.test_construction_layer_flow import session_for
+        from ygo_kito.construction_binding import CatalogBindingAdapter
+        from ygo_kito.construction_fill import fill_with_existing
+        from ygo_kito.construction_logic import ConstructionLogic
+        strict_session = session_for(task, ConstructionLogic.from_dict(legacy['logic']))
+        strict = fill_with_existing(strict_session, assets, role='build_optimizer', base=deck_for(task, assets),
+            binding_provider=CatalogBindingAdapter(assets), pending_quality=batch,
+            quality_policy=legacy['construction_progress']['quality_policy'])
+        failed = strict['candidate_trace']['layers']['binding_failures']
+        self.assertEqual(set(failed), {int(key) for key in batch['binding_errors']})
+        self.assertIsNone(strict['best_deck'])
+
     def test_quality_preferences_enter_existing_semantic_learning_contract_without_updates(self):
         from ygo_kito.build_contracts import DeckParts,digest
         from ygo_kito.build_semantics import proof

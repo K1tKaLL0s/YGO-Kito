@@ -233,8 +233,8 @@ class ConstructionSessionRPCTests(unittest.TestCase):
         self.addCleanup(bridge.close)
         return Client(LoopbackTransport(bridge.dispatch)), bridge, backend
 
-    def wait_for(self, client, session_id):
-        deadline = time.monotonic() + 6
+    def wait_for(self, client, session_id, timeout=6):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             result = client.call('construction.progress', {'session_id': session_id})
             if not result['active']:
@@ -356,6 +356,106 @@ class ConstructionSessionRPCTests(unittest.TestCase):
         self.assertEqual(result['stop_reason'], 'online_deadline_advanced')
         self.assertEqual(result['gate_reasons'], gate['reasons'])
         self.assertFalse(result['construction_passed'])
+
+    def test_legacy_batch_resumes_through_cli_and_rpc(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from tests.test_construction_functional_flow import fixture
+        from tests.test_construction_layer_flow import rows_for
+        from tests.test_coordinator_work import goal, task as work_task
+        from ygo_kito.build_contracts import DeckParts
+        from ygo_kito.build_intent import IntentClassification
+        from ygo_kito.cli import main
+        from ygo_kito.construction_checkpoint import ConstructionCheckpoint
+        from ygo_kito.construction_fill import construction_cycle
+        from ygo_kito.construction_layer_flow import ConstructionLayerAdapter
+        from ygo_kito.construction_relations import RelationBudget
+        from ygo_kito.coord_contracts import FeedbackPolicy
+        from ygo_kito.coordinator import Coordinator
+        from ygo_kito.model_group import call
+
+        task, assets, graph, binder, decks, policy = fixture()
+        self.enterContext(patch.object(LinearIntentClassifier, 'predict',
+            return_value=IntentClassification('broad', 1., (), reasons=('fixed fixture',))))
+        self.enterContext(patch('ygo_kito.construction_progress.host_construction_quality',
+            return_value=(policy, None)))
+        session = HostConstructionBackend(LinearIntentClassifier())._inputs(self.request)[0]
+        skeleton = dict(status='axis_skeleton_ready', best_deck=DeckParts((1,)).to_dict(),
+            concrete_proposal=None, unfilled=dict(main=39, extra=0, side=0))
+        providers = {'build_goal': lambda ctx: dict(logic=graph.to_dict(), reason='fixture')}
+        with patch('ygo_kito.construction_fill.build_axis_skeleton', return_value=skeleton), \
+             patch('ygo_kito.build_pipeline.goal_candidates', return_value=rows_for(task, decks)):
+            construction_cycle(session, assets, providers, binding_provider=binder, text_reviewer=binder.reviewer,
+                layer_adapter=ConstructionLayerAdapter(binder, budget=RelationBudget(candidates=1)),
+                run_mode='slice', max_iterations=1)
+        snapshot = session.to_dict()
+        batch = snapshot['construction_progress']['pending_quality']
+        batch.pop('binding_policy', None)
+        batch.pop('unbound_graphs', None)
+        old_index = batch['order'][batch['evaluation_cursor']]
+        batch['binding_errors'] = {str(old_index): 'no catalog-supported path in previous binding policy'}
+        batch['proposals'].pop(str(old_index), None)
+        batch['pending_indices'].remove(old_index)
+        batch['evaluation_cursor'] = batch['order'].index(batch['pending_indices'][0])
+        self.assertEqual(len(batch['evaluations']), 1)
+        original_cursor = snapshot['construction_progress']['candidate_cursor']
+        config = self.root/'host.json'
+        config.write_text('{}', encoding='utf-8')
+        progress = {}
+        layers = {}
+        for entry in ('rpc', 'cli'):
+            state_root = self.root/entry
+            backend = HostConstructionBackend(LinearIntentClassifier(), assets=assets, device='cpu',
+                runtime=dict(mode='online', seconds=0.))
+            self.addCleanup(backend.close)
+            backend.attach_state_root(state_root)
+            with patch.object(backend, '_queue', side_effect=lambda job, _: backend._report(job)):
+                created = backend.start(self.request, 'resume-old-batch')
+            session_id = created['session_id']
+            checkpoint = ConstructionCheckpoint(backend._checkpoint_path(session_id), revision=created['revision'])
+            envelope = checkpoint.read(checkpoint.path)['state']
+            envelope['progress'].update(status='paused', stop_reason='user_pause')
+            checkpoint.commit(dict(envelope, session=snapshot), stop_reason='user_pause')
+            backend._jobs.clear()  # Reopen the committed session as after a host restart.
+
+            evaluated_decks = []
+            evaluate = ConstructionLayerAdapter.evaluate_inventory
+            def observe(adapter, task, deck, *args, **kwargs):
+                evaluated_decks.append(deck.to_dict())
+                return evaluate(adapter, task, deck, *args, **kwargs)
+            with patch.object(ConstructionLayerAdapter, 'evaluate_inventory', observe):
+                if entry == 'rpc':
+                    bridge = AgentBridge(self.root, state_root, self.root/'no-native', role='manager',
+                        construction_backend=backend)
+                    self.addCleanup(bridge.close)
+                    client = Client(LoopbackTransport(bridge.dispatch))
+                    client.call('construction.continue', dict(session_id=session_id, revision=checkpoint.revision))
+                    progress[entry] = self.wait_for(client, session_id, timeout=30)
+                else:
+                    ledger = self.root/'work.sqlite3'
+                    host = Coordinator(ledger, FeedbackPolicy.responsive_twenty_fifty(), role='coordinator',
+                        create=True, source='synthetic_contract_test')
+                    call(host, 'goal.submit', goal('build', [work_task('build', 'construction_build', self.request)],
+                        budget={'construction_sessions': 1}))
+                    out = StringIO()
+                    with patch('ygo_kito.coordinator.Coordinator', return_value=host), \
+                         patch.object(HostConstructionBackend, 'from_config', return_value=backend), redirect_stdout(out):
+                        code = main(['coordinator-work-run', '--ledger', str(ledger), '--execution-id', 'resume-old-batch',
+                            '--state-root', str(state_root), '--construction-config', str(config), '--resume-construction'])
+                    self.assertEqual(code, 0, out.getvalue())
+                    progress[entry] = json.loads(out.getvalue())['result']
+            self.assertEqual(progress[entry]['status'], 'finished', progress[entry])
+            self.assertIn(batch['candidates'][old_index]['deck'], evaluated_decks)
+            self.assertNotIn(batch['candidates'][int(next(iter(batch['evaluations'])))]['deck'], evaluated_decks)
+            final = checkpoint.read(checkpoint.path)['state']['session']['construction_progress']
+            self.assertEqual(final['candidate_cursor'], original_cursor)
+            layers[entry] = final['candidate']['layer_evaluation']
+            self.assertIsNotNone(layers[entry])
+            self.assertIsNotNone(progress[entry]['construction_gate'])
+        self.assertEqual(layers['rpc']['axis'], layers['cli']['axis'])
+        self.assertEqual(layers['rpc']['validation'], layers['cli']['validation'])
+        for field in ('candidate_evaluation_id', 'construction_gate', 'stop_reason', 'completion_status'):
+            self.assertEqual(progress['rpc'][field], progress['cli'][field], field)
 
 
 if __name__ == "__main__":

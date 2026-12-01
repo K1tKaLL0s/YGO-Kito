@@ -569,6 +569,7 @@ def _fill_with_existing(session, assets, *, role="build_goal", base=None, models
     if layer_adapter is None:
         raise ContractError('functional quality requires the source-bound layer adapter')
     proposals, binding_errors, unbound_graphs, layer_evaluations = {}, {}, {}, {}
+    binding_policy = 'optional-catalog-graph-v1' if optional_graph_binding else 'required-graph-v1'
     batch_basis = None
     def batch_state(evaluations, calculations, pending_indices, cursor, comparison_progress=None):
         nonlocal batch_basis
@@ -579,7 +580,7 @@ def _fill_with_existing(session, assets, *, role="build_goal", base=None, models
                 proposals={str(i): dict(p.__dict__, deck=p.deck.to_dict(), connector_ids=list(p.connector_ids),
                     bindings=[b.to_dict() for b in p.bindings])
                     for i, p in proposals.items()},
-                binding_errors=binding_errors, unbound_graphs=unbound_graphs,
+                binding_policy=binding_policy, binding_errors=binding_errors, unbound_graphs=unbound_graphs,
                 generation=generation_trace, order=evaluation_order,
                 scores=scores, ranking=ranking)
         return dict(batch_basis,
@@ -599,7 +600,10 @@ def _fill_with_existing(session, assets, *, role="build_goal", base=None, models
                 recognition_mode, validator=recognition_evidence_validator(layer_adapter, quality_policy, context))
         if pending_quality is not None and not native_authority:
             proposals = {int(i): FillProposal.from_dict(row) for i, row in pending_quality['proposals'].items()}
-            binding_errors = {int(i): message for i, message in pending_quality['binding_errors'].items()}
+            # Older batches treated an unmatched draft as a permanent deck error.
+            # Retry those candidates under the present binding and legality rules.
+            if compatible and pending_quality.get('binding_policy') == binding_policy:
+                binding_errors = {int(i): message for i, message in pending_quality['binding_errors'].items()}
             if optional_graph_binding:
                 unbound_graphs = {int(i): message for i, message in pending_quality.get('unbound_graphs', {}).items()}
         cursor = pending_quality.get('evaluation_cursor', 0) if compatible else 0
