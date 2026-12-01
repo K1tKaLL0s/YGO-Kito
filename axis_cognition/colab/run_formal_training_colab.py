@@ -18,7 +18,7 @@ from axis_cognition.downstream_adapters import (
     DuelCBShadowAdapter,
 )
 from axis_cognition.evaluation import (
-    _candidate_matches_target,
+    _matched_ranks,
     evaluate_g1_hard_rules,
     evaluate_g2_counterfactuals,
     evaluate_g3_g4_g5,
@@ -105,6 +105,9 @@ def calibrate_scorer(model, plan_a, cal_rows: list[dict], store, pred, device: s
             cand_items.append({
                 "candidate_id": c["candidate_id"],
                 "members": set(c.get("members") or ()),
+                "derived_function": c.get("derived_function"),
+                "scope": c.get("scope"),
+                "branch": c.get("branch"),
                 "rule_bad": rule_bad,
                 "rule_prob": float(c.get("probability", 0.0)),
                 "logit": by_id.get(c["candidate_id"]),
@@ -118,6 +121,8 @@ def calibrate_scorer(model, plan_a, cal_rows: list[dict], store, pred, device: s
             "is_open_no_axis": sup.get("controlled_negative_kind") == "open_no_axis",
             "pos_targets": pos_targets,
             "candidates": cand_items,
+            "scope": (s.get("query") or {}).get("scope", ""),
+            "match_counts": {},
         })
 
     best_key = None
@@ -165,14 +170,14 @@ def calibrate_scorer(model, plan_a, cal_rows: list[dict], store, pred, device: s
                             continue
                         if not item["pos_targets"]:
                             continue
-                        for pt in item["pos_targets"]:
-                            pos_tot += 1
-                            if any(_candidate_matches_target(ci, pt) for ci in emitted):
-                                pos_matched += 1
-                        for ci in emitted:
-                            emitted_tot += 1
-                            if any(_candidate_matches_target(ci, pt) for pt in item["pos_targets"]):
-                                emitted_correct += 1
+                        selection = frozenset(ci["candidate_id"] for ci in emitted)
+                        if selection not in item["match_counts"]:
+                            item["match_counts"][selection] = len(_matched_ranks(emitted, item["pos_targets"], item["scope"]))
+                        hits = item["match_counts"][selection]
+                        pos_tot += len(item["pos_targets"])
+                        emitted_tot += len(emitted)
+                        pos_matched += hits
+                        emitted_correct += hits
 
                     cal_no_axis_fpr = (no_axis_fp / no_axis_tot) if no_axis_tot else 0.0
                     cal_prec = (emitted_correct / emitted_tot) if emitted_tot else 0.0

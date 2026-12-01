@@ -4,6 +4,7 @@ from typing import Any, Callable, Optional
 
 from .contracts import QuantityState
 from .hard_rules import check_deck_compatibility, check_state_readiness, check_unit_completeness
+from .matching import match_predicted_axes
 
 
 def group_bootstrap_ci(
@@ -41,11 +42,28 @@ def _candidate_matches_target(cand: dict[str, Any], target: dict[str, Any]) -> b
         return True
     inter = len(t_mems & c_mems)
     union = len(t_mems | c_mems)
-    if union > 0 and (inter / union) >= 0.67:
+    if 100 * inter >= 67 * union:
         return True
     if t_mems <= c_mems and len(c_mems) <= len(t_mems) + 2:
         return True
     return False
+
+
+def _matched_ranks(candidates, targets, scope):
+    """Assign eligible targets once, preserving each candidate's original retrieval rank."""
+    gold = [dict(t, unit_id=str(t.get("target_id") or f"gold:{i}")) for i, t in enumerate(targets)]
+    predicted = {}
+    ranks = {}
+    for rank, candidate in enumerate(candidates, 1):
+        identity = str(candidate.get("candidate_id") or f"pred:{rank}")
+        if identity in predicted:
+            continue
+        predicted[identity] = dict(candidate, unit_id=identity, scope=candidate.get("scope") or scope)
+        ranks[identity] = rank
+    eligible = {(t["unit_id"], cid) for t in gold for cid, c in predicted.items()
+                if _candidate_matches_target(c, t)}
+    pairs = match_predicted_axes(predicted.values(), gold, eligible_pairs=eligible)["matched_pairs"]
+    return [ranks[p["pred_id"]] for p in pairs]
 
 
 def evaluate_g1_hard_rules(samples: list[dict[str, Any]], store) -> dict[str, Any]:
@@ -218,31 +236,17 @@ def evaluate_g3_g4_g5(
         if sup.get("is_boundary_unknown"):
             continue
 
-        # Positive open discovery matching (by member Jaccard/equality or allowed_candidate_refs)
-        for t in targets:
-            if t.get("mechanism_feasibility") != "feasible":
-                continue
-            pos_targets += 1
-            hit_rank = None
-            for rank_idx, c in enumerate(topk, 1):
-                if _candidate_matches_target(c, t):
-                    hit_rank = rank_idx
-                    break
-            if hit_rank is not None:
-                pos_recalled += 1
-                mrr_sum += 1.0 / hit_rank
-
-        # Formal emitted precision & route/slot match
+        feasible = [t for t in targets if t.get("mechanism_feasibility") == "feasible"]
+        scope = (s.get("query") or {}).get("scope", "")
+        ranks = _matched_ranks(topk, feasible, scope)
+        pos_targets += len(feasible)
+        pos_recalled += len(ranks)
+        mrr_sum += sum(1.0 / rank for rank in ranks)
         emitted = [c for c in topk if c.get("probability", 0.0) >= 0.5]
-        for c in emitted:
-            formal_emitted += 1
-            matched = any(
-                t.get("mechanism_feasibility") == "feasible" and _candidate_matches_target(c, t)
-                for t in targets
-            )
-            if matched:
-                formal_correct += 1
-                slot_matched += 1
+        hits = len(_matched_ranks(emitted, feasible, scope))
+        formal_emitted += len(emitted)
+        formal_correct += hits
+        slot_matched += hits
 
     recall_at_10 = (pos_recalled / pos_targets) if pos_targets else 0.0
     precision = (formal_correct / formal_emitted) if formal_emitted else 0.0
@@ -300,19 +304,15 @@ def evaluate_g3_g4_g5(
         topk = (res.get("candidates") or [])[:k]
         emitted = [c for c in topk if c.get("probability", 0.0) >= 0.5]
         targets = sup.get("targets") or []
-        for t in targets:
-            if t.get("mechanism_feasibility") != "feasible":
-                continue
-            strata_stats[st]["targets"] += 1
-            recalled = any(_candidate_matches_target(c, t) for c in topk)
-            eff_hit = any(_candidate_matches_target(c, t) for c in emitted)
-            if recalled:
-                strata_stats[st]["recalled"] += 1
-            if eff_hit:
-                strata_stats[st]["correct"] += 1
-            strata_stats[st]["grouped_hits"].setdefault(gid, []).append(1.0 if eff_hit else 0.0)
-        for c in emitted:
-            strata_stats[st]["emitted"] += 1
+        feasible = [t for t in targets if t.get("mechanism_feasibility") == "feasible"]
+        scope = (s.get("query") or {}).get("scope", "")
+        hits = len(_matched_ranks(emitted, feasible, scope))
+        strata_stats[st]["targets"] += len(feasible)
+        strata_stats[st]["recalled"] += len(_matched_ranks(topk, feasible, scope))
+        strata_stats[st]["correct"] += hits
+        strata_stats[st]["emitted"] += len(emitted)
+        if feasible:
+            strata_stats[st]["grouped_hits"].setdefault(gid, []).extend([1.0] * hits + [0.0] * (len(feasible) - hits))
 
     g5_tot_t = sum(v["targets"] for v in strata_stats.values())
     g5_tot_rec = sum(v["recalled"] for v in strata_stats.values())
