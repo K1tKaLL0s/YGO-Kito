@@ -19,6 +19,7 @@ import math
 import re
 import shlex
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import xml.etree.ElementTree as ET
@@ -542,7 +543,8 @@ class BotSourceRegistry:
     def training_adapter(self, executor_id, *, source_id=None, native_root=None, profile=None, seat=1,
                          versions=None, environment_id=None, opponent_id=None, source="user_provided",
                          build_audit_path=None, build_audit_sha256=None, mono=None,
-                         workspace=None, period_context=None, variant_root=None, session_seconds=None):
+                         workspace=None, period_context=None, variant_root=None, session_seconds=None, bot_seed=None,
+                         runtime_parent=None):
         """Build the actual managed-room adapter only after a complete real audit.
 
         Source registration remains independent of this gate. The default room
@@ -559,6 +561,10 @@ class BotSourceRegistry:
         from .windbot_room import WindBotRoom, windbot_session
         from contextlib import contextmanager
         from .implementation_identity import source_tree_snapshot, assert_source_tree
+        if bot_seed is not None:
+            integer(bot_seed, "independent Ice bot seed", 0, 2**31 - 1)
+            if source_id != "ice" or variant_root is not None:
+                raise ContractError("seeded launcher requires the locked Ice desktop source")
         session_seconds = 120 if session_seconds is None else session_seconds
         if type(session_seconds) not in (int, float) or not math.isfinite(session_seconds) or not 0 < session_seconds <= 300:
             raise ContractError("explicit bot session limit must be finite and within (0, 300] seconds")
@@ -679,6 +685,11 @@ class BotSourceRegistry:
                  **tool_seals}
         for bot in expected_bots: seals[bot["selected_deck"]["path"]] = bot["selected_deck"]["sha256"]
         active = {}
+        if bot_seed is not None:
+            launcher = Path(__file__).resolve().parents[2] / "scripts/SeededIceWindBot.cs"
+            seals[str(launcher)] = file_sha(launcher)
+            binding["driver_implementation_sha256"] = digest({
+                "driver": binding["driver_implementation_sha256"], "seeded_launcher": seals[str(launcher)]})
         lock_seal = digest(self.lock)
         def validator():
             assert_source_tree(implementation_root, implementation_digest)
@@ -693,9 +704,9 @@ class BotSourceRegistry:
         @contextmanager
         def actual_room(opponent):
             validator()
-            runtime_parent = workspace / ".cache/windbot-runtime"
-            runtime_parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix=source_id + "-", dir=runtime_parent) as temporary:
+            runtime = workspace / ".cache/windbot-runtime" if runtime_parent is None else Path(runtime_parent)
+            runtime.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=source_id + "-", dir=runtime) as temporary:
                 directory = Path(temporary)
                 deployed = {"executable": directory / "WindBot.exe", "database": directory / "cards.cdb", "deck_file": directory / "match.ydk"}
                 shutil.copyfile(assembly, deployed["executable"]); shutil.copyfile(database, deployed["database"])
@@ -710,12 +721,19 @@ class BotSourceRegistry:
                         target = directory / f["path"].removeprefix("ThirdParty/sqlite/")
                         target.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(runtime_source / f["path"], target)
                 shutil.copyfile(runtime_source / "App.config", directory / "WindBot.exe.config")
+                if bot_seed is not None:
+                    seeded = directory / "SeededIceWindBot.exe"
+                    subprocess.run([tools["compiler"]["path"], "-out:" + str(seeded), str(launcher)],
+                                   cwd=directory, check=True, timeout=30)
+                    shutil.copyfile(runtime_source / "App.config", directory / "SeededIceWindBot.exe.config")
+                    deployed["seeded_launcher"] = seeded
                 active.update({str(p): file_sha(p) for p in directory.rglob("*") if p.is_file()})
                 try:
                     with windbot_session(other, observer=seat, duel_rule=5, mono=executable,
                             executable=deployed["executable"], database=deployed["database"], deck_file=deployed["deck_file"],
                             executor=definition["deck_name"], allowed_executors={b["deck_name"] for b in expected_bots},
                             working_directory=directory, wall_seconds=session_seconds,
+                            bot_seed=bot_seed,
                             expected_sha256={"mono": seals[str(executable)], **{k: file_sha(p) for k, p in deployed.items()}}) as room:
                         yield room
                 finally:
@@ -726,7 +744,7 @@ class BotSourceRegistry:
             profile=new_profile, seat=seat, versions=versions, environment_id=environment_id, opponent_id=opponent_id,
             source=source, build_audit_path=audit_path, build_audit_sha256=build_audit_sha256, mono=executable,
             workspace=workspace, period_context=period_context, variant_root=runtime_source if variant is not None else None,
-            session_seconds=session_seconds)
+            session_seconds=session_seconds, bot_seed=bot_seed, runtime_parent=runtime_parent)
         return adapter
 
 

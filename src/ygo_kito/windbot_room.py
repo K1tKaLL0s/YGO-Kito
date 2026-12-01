@@ -1194,7 +1194,7 @@ def windbot_command(mono, executable, database, deck_file, executor, *, room, al
 @contextmanager
 def windbot_session(deck, *, observer, duel_rule, mono, executable, database, deck_file, executor,
                     allowed_executors, working_directory, expected_sha256, timeout=10., wall_seconds=120.,
-                    protocol_version=0x1362, dialog="default", mono_environment=None):
+                    protocol_version=0x1362, dialog="default", mono_environment=None, bot_seed=None):
     """Run a host-approved complete build with an isolated, bounded local room.
 
     Build/license/period qualification belongs to the source registry. This
@@ -1207,6 +1207,9 @@ def windbot_session(deck, *, observer, duel_rule, mono, executable, database, de
         raise ContractError("explicit isolated WindBot runtime directory required")
     paths = {"mono": Path(mono).resolve(strict=True), "executable": Path(executable).resolve(strict=True),
              "database": Path(database).resolve(strict=True), "deck_file": Path(deck_file).resolve(strict=True)}
+    if bot_seed is not None:
+        integer(bot_seed, "independent Ice bot seed", 0, 2**31 - 1)
+        paths["seeded_launcher"] = (directory / "SeededIceWindBot.exe").resolve(strict=True)
     fields(expected_sha256, set(paths))
     from .coord_contracts import sha256
     for name, path in paths.items():
@@ -1215,7 +1218,7 @@ def windbot_session(deck, *, observer, duel_rule, mono, executable, database, de
             raise ContractError("approved WindBot runtime file checksum differs: " + name)
         if name != "mono" and not path.is_relative_to(directory):
             raise ContractError("WindBot executable/catalog/deck must stay in its isolated runtime directory")
-    environment = {"PATH": str(paths["mono"].parent) + ":/usr/bin:/bin", "LANG": "C.UTF-8"}
+    environment = {"PATH": str(paths["mono"].parent) + ":/usr/bin:/bin", "LANG": "C.UTF-8", "TMPDIR": str(directory)}
     supplied = mono_environment or {}
     fields(supplied, set(), {"MONO_CFG_DIR", "MONO_PATH", "LD_LIBRARY_PATH"})
     for key, value in supplied.items():
@@ -1226,6 +1229,8 @@ def windbot_session(deck, *, observer, duel_rule, mono, executable, database, de
                      wall_seconds=wall_seconds, protocol_version=protocol_version) as room:
         argv = windbot_command(*(paths[k] for k in ("mono", "executable", "database", "deck_file")), executor,
                                room=room, allowed_executors=allowed_executors, dialog=dialog)
+        if bot_seed is not None:
+            argv[1:2] = [str(paths["seeded_launcher"]), str(bot_seed)]
         # A unique file contains only this client process's own output. Host
         # training logs, policy seeds and raw engine audit are never supplied.
         log_path = directory / ("windbot-" + secrets.token_hex(8) + ".log")

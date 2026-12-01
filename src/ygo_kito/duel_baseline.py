@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from functools import partial
 import math
+import secrets
 from pathlib import Path
 from statistics import median
 import sys
@@ -39,11 +40,22 @@ def _write(path, value):
 
 def _load(config):
     fields(config, {"schema_version", "native_root", "period_workspace", "period_id", "environment",
-                    "bot_runtime", "actor", "opponents", "seeds", "case_seconds", "max_decisions"})
+                    "bot_runtime", "actor", "opponents", "seeds", "case_seconds", "max_decisions"},
+           {"case_randomness"})
     integer(config["schema_version"], "duel baseline schema", 1, 1)
     seeds = array(config["seeds"], "paired seeds")
     if len(seeds) != 4 or len({integer(s, "native seed", 0, 2**31 - 1) for s in seeds}) != 4:
         raise ContractError("baseline requires four distinct native seeds")
+    if "case_randomness" in config:
+        cases = array(config["case_randomness"], "private opponent and view randomness")
+        if len(cases) != len(seeds):
+            raise ContractError("each paired case needs its own private randomness")
+        for case in cases:
+            fields(case, {"bot_seed", "selection_key"})
+            integer(case["bot_seed"], "independent opponent seed", 0, 2**31 - 1)
+            key = case["selection_key"]
+            if not isinstance(key, str) or len(key) != 32 or any(c not in "0123456789abcdef" for c in key):
+                raise ContractError("private selection key must encode 16 bytes")
     integer(config["case_seconds"], "owned game and replay wall-clock limit", 1, 300)
     integer(config["max_decisions"], "native decision limit", 1, 10000)
     actor = fields(config["actor"], {"deck", "policy"})
@@ -82,27 +94,35 @@ def _registry(config):
     return BotSourceRegistry(read_json(path), config["bot_runtime"]["installed_root"])
 
 
-def _adapter(config, registry, assets, opponent, profile, seat):
+def _freeze_randomness(config):
+    if "case_randomness" in config:
+        return config
+    return dict(config, case_randomness=[
+        {"bot_seed": secrets.randbelow(2**31), "selection_key": secrets.token_hex(16)} for _ in config["seeds"]])
+
+
+def _adapter(config, registry, assets, opponent, profile, seat, *, seed, directory):
     bot = config["bot_runtime"]
     return registry.training_adapter(
         opponent["executor_id"], source_id="ice", native_root=assets.root, profile=profile, seat=1-seat,
         versions=Versions.from_dict(assets.environment["versions"]), environment_id=assets.environment["environment_id"],
         opponent_id=opponent["opponent_id"], source="engineering_fixture", build_audit_path=bot["audit_path"],
         build_audit_sha256=bot["audit_sha256"], mono=bot["mono"], workspace=bot["workspace"],
-        session_seconds=config["case_seconds"])
+        session_seconds=config["case_seconds"], runtime_parent=directory,
+        bot_seed=(config["case_randomness"][config["seeds"].index(seed)]["bot_seed"]
+                  if "case_randomness" in config else None))
 
 
 def _freeze(config, output):
+    config = _freeze_randomness(config)
     bot = _load(config)
-    # The existing registry deploys temporary client files inside this workspace.
-    if not Path(bot["workspace"]).resolve().is_relative_to(output.parent):
-        raise ContractError("use an isolated bot workspace under the baseline output parent")
     assets, registry = _assets(config), _registry(config)
     audited = read_json(Path(bot["audit_path"]))
     qualifications = {}
     for opponent in config["opponents"]:
         profiles = [_profile(config, opponent, seat, assets) for seat in (0, 1)]
-        bindings = [_adapter(config, registry, assets, opponent, profiles[seat], seat).binding for seat in (0, 1)]
+        bindings = [_adapter(config, registry, assets, opponent, profiles[seat], seat,
+                             seed=config["seeds"][0], directory=output).binding for seat in (0, 1)]
         qualifications[opponent["opponent_id"]] = {
             "period_profile_legal": True, "deck_sizes": {z: len(cards) for z, cards in opponent["deck"].items()},
             "executor_id": opponent["executor_id"], "assembly_sha256": audited["assembly_sha256"],
@@ -113,7 +133,7 @@ def _freeze(config, output):
             "period": assets.period_context, "versions": assets.environment["versions"],
             "native_receipt_sha256": digest(assets.receipt), "ice_pin": list(PINS["ice"]),
             "actor_policy_sha256": file_sha(ROOT / "src/ygo_kito/effect_duel.py"),
-            "bot_rng": "unseeded_by_locked_client", "qualifications": qualifications}
+            "bot_rng": "seeded_ice_program_and_decks_manager_v1", "qualifications": qualifications}
 
 
 def _game(config, opponent, seed, seat, assets, adapter):
@@ -121,8 +141,10 @@ def _game(config, opponent, seed, seat, assets, adapter):
     actor = PublicRulePolicy(config["actor"]["policy"], seat, adapter.versions, facts)
     responses, bot_actions = [], Counter()
     started = time.monotonic()
+    randomness = config["case_randomness"][config["seeds"].index(seed)] if "case_randomness" in config else {}
     with adapter.managed_engine_factory(assets.engine_factory, assets.root, scenario="effect-duel",
-                                        deck_profile=adapter.profile, seed=seed) as engine:
+                                        deck_profile=adapter.profile, seed=seed,
+                                        selection_key=randomness.get("selection_key")) as engine:
         request = engine.next_decision()
         while request is not None:
             if len(responses) >= config["max_decisions"] or time.monotonic() - started >= config["case_seconds"]:
@@ -153,6 +175,7 @@ def _game(config, opponent, seed, seat, assets, adapter):
                  "final_observations": [parse_json(canonical_json(asdict(engine._observation(p)))) for p in (0, 1)],
                  "result": {"turns": engine.turn, "life_points": engine.life_points}, "opponent_binding": adapter.binding}
     return trace, {"opponent_id": opponent["opponent_id"], "seed": seed, "actor_seat": seat,
+                   "bot_seed_audit_only": randomness.get("bot_seed"),
                    "status": "draw" if winner == 2 else "win" if winner == seat else "loss",
                    "first_core_seat": first, "outcome": outcome, "turns": trace["result"]["turns"],
                    "native_decisions": len(responses), "bot_actions": dict(bot_actions), "game_seconds": time.monotonic()-started}
@@ -170,6 +193,7 @@ def _verified_private_game(assets, directory, trace, row):
 
 def run_host_bo3(config, output):
     """Run the pinned executor on each effective deck chosen by the host match."""
+    config = _freeze_randomness(config)
     _load(config)
     if len(config["opponents"]) != 1:
         raise ContractError("host BO3 requires one explicit locked Ice executor")
@@ -186,7 +210,8 @@ def run_host_bo3(config, output):
     output.mkdir(parents=True, exist_ok=False)
     _write(output/"plan.json", {"period": assets.period_context, "ice_pin": list(PINS["ice"]), "executor": opponent["executor_id"],
            "source_audit_sha256": config["bot_runtime"]["audit_sha256"], "participants": [p.deck.to_dict() for p in players],
-           "seeds": config["seeds"][:3], "side_policy": "first stock-preserving host change"})
+           "seeds": config["seeds"][:3], "case_randomness": config["case_randomness"][:3],
+           "side_policy": "first stock-preserving host change"})
     games = []
 
     def bot_side(request):
@@ -203,7 +228,8 @@ def run_host_bo3(config, output):
                          tuple(profile["sides"][bot_seat]))
         directory = output/f"game-{spec.game_number}"
         directory.mkdir()
-        adapter = _adapter(config, registry, assets, opponent, profile, actor_seat)
+        adapter = _adapter(config, registry, assets, opponent, profile, actor_seat,
+                           seed=config["seeds"][spec.game_number-1], directory=directory)
         if adapter.binding["opponent_deck_sha256"] != digest(deck.to_dict()):
             raise ContractError("Ice execution was bound to a different effective deck")
         trace, row = _game(config, opponent, config["seeds"][spec.game_number-1], actor_seat, assets, adapter)
@@ -230,7 +256,7 @@ def _worker(plan_path, opponent_index, seed, seat, case_dir):
     opponent = config["opponents"][opponent_index]
     assets = _assets(config)
     profile = _profile(config, opponent, seat, assets)
-    adapter = _adapter(config, _registry(config), assets, opponent, profile, seat)
+    adapter = _adapter(config, _registry(config), assets, opponent, profile, seat, seed=seed, directory=case_dir)
     expected = plan["qualifications"][opponent["opponent_id"]]["bindings_by_actor_seat"][seat]
     if (assets.period_context != plan["period"] or assets.environment["versions"] != plan["versions"]
             or digest(assets.receipt) != plan["native_receipt_sha256"] or adapter.binding != expected
