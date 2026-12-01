@@ -3,6 +3,7 @@
 from copy import deepcopy
 from dataclasses import asdict, replace
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -27,6 +28,14 @@ from ygo_kito.duel_usage import REASON_COST, REASON_MATERIAL, construction_card_
 from ygo_kito.model_group import call, route_with_model
 from ygo_kito.normal_duel import request_digest
 from ygo_kito.validation import ContractError
+
+
+def _cli_env():
+    existing = os.environ.get("PYTHONPATH", "")
+    parts = [str(ROOT / "src"), str(ROOT)]
+    if existing:
+        parts.append(existing)
+    return dict(os.environ, PYTHONPATH=os.pathsep.join(parts))
 
 
 def goal(key, tasks, *, priority=5, revision=1, **changes):
@@ -141,7 +150,7 @@ class CoordinatorWorkTests(unittest.TestCase):
         policy_path.write_text(json.dumps(self.policy.to_dict()), encoding="utf-8")
         cli = subprocess.run([sys.executable, "-B", "-m", "ygo_kito", "coordinator-call", str(payload),
                               "--ledger", str(self.ledger), "--source", self.source, "--feedback-policy", str(policy_path)],
-                             cwd=ROOT, check=True, capture_output=True, text=True, encoding="utf-8")
+                             cwd=ROOT, env=_cli_env(), check=True, capture_output=True, text=True, encoding="utf-8")
         retrieved = json.loads(cli.stdout)["result"]
         self.assertEqual(retrieved["outcome"], "loss")
         self.assertEqual(retrieved["game_reviews"][0]["review"]["recommendation"]["kind"], "compromise")
@@ -294,7 +303,7 @@ class CoordinatorWorkTests(unittest.TestCase):
         policy.write_text(json.dumps(self.policy.to_dict()), encoding="utf-8")
         cli = subprocess.run([sys.executable, "-B", "-m", "ygo_kito", "coordinator-rank-evaluate", str(manifest),
                               "--ledger", str(self.ledger), "--source", self.source, "--feedback-policy", str(policy)],
-                             cwd=ROOT, check=True, capture_output=True, text=True, encoding="utf-8")
+                             cwd=ROOT, env=_cli_env(), check=True, capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(json.loads(cli.stdout), report)
 
     def test_host_route_checks_the_exact_ordered_deck_and_never_reuses_a_subject(self):

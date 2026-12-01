@@ -440,8 +440,10 @@ class ScenarioCourseTests(unittest.TestCase):
         self.assertEqual(resumed.counts(), {'bo1': 2, 'bo3': 0})
         self.assertEqual(self.models.duel.episode_cursor, 0)
         self.assertEqual(self.models.sessions['duel'].updates, 2)
+        self.assertEqual(self.models.sessions['build_optimizer'].updates, 1)
+        self.assertEqual([r['role'] for r in resumed.feedback.consumed], ['build_optimizer'])
         self.assertEqual(resumed.records[1]['games'][0]['actual_first_participant_id'], 'opponent')
-        self.assertEqual(self.host.index.summary()['by_purpose']['train'], 2)
+        self.assertEqual(self.host.index.summary()['by_purpose']['train'], 3)
 
     def test_already_checkpointed_bo1_draw_closes_once_without_sampling_again(self):
         c = self.course; c._start_match('train')
@@ -490,8 +492,9 @@ class ScenarioCourseTests(unittest.TestCase):
         side = next(r['receipt'] for r in receipts if r.get('kind') == 'actor_side_selection')
         self.assertGreater(side['candidate_count'], 1)
         self.assertEqual(self.models.sessions['duel'].updates, 2)
-        self.assertEqual(self.models.sessions['build_optimizer'].updates, 0)
-        self.assertEqual(self.host.index.summary()['by_purpose']['train'], 2)
+        self.assertEqual(self.models.sessions['build_optimizer'].updates, 1)
+        self.assertEqual([r['role'] for r in c.feedback.consumed], ['build_optimizer'])
+        self.assertEqual(self.host.index.summary()['by_purpose']['train'], 3)
 
     def test_frozen_context_restores_actual_model_rng_modes_and_rejects_weight_update(self):
         before = self.models.fingerprint()

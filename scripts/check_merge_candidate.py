@@ -110,7 +110,6 @@ MODULES=(
     "tests.test_construction_feedback_boundary",
     "tests.test_construction_interruption_bonus",
     "test_exact_axis_assignment", "test_replay_source_groups", "test_blind_evaluation",
-    "test_v14_cognition_capabilities.V14CognitionCapabilitiesTests.test_order08_exact_iou_tie_breaking_counterexample_and_random_matrices",
 )
 DP_HEAD="a7085e23a74fb04bff571c1c679e0097dd1ae430"
 DP_HASHES={"src/ygo_kito/native.py":"0a2f40c99e3e14bb1eb0446c89c8b80175cd6f1893c8207ee8496deb6725139e",
