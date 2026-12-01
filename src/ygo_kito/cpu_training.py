@@ -33,7 +33,7 @@ from .native_assets import verify_resources
 from .normal_duel import request_digest
 from .hierarchical_policy import score_requests, sample_index, validate_receipt
 from .duel_planning import DuelPlanner, VERSION as PLANNING_VERSION, replay_planning_bias
-from .duel_timing import SeatTimingJournal
+from .duel_timing import HEADLESS, SeatTimingJournal
 from .duel_choice import AsyncDuelSearch
 from .duel_inference import SeatInference
 from .duel_usage import game_card_use
@@ -229,10 +229,10 @@ class CpuTrainer:
                 factory = partial(opponent_adapter.managed_engine_factory, factory)
         timing = timing_journal
         if timing is not None and (not isinstance(timing, SeatTimingJournal) or timing.seat != cfg.actor_seat
-                                   or not timing.capture or timing.windows):
+                                   or timing.windows):
             raise ContractError("fresh locked-client timing journal for the actor seat required")
         if timing is None and response_likelihoods is not None:
-            timing = SeatTimingJournal(cfg.actor_seat)
+            timing = SeatTimingJournal(cfg.actor_seat, platform=HEADLESS)
         with (factory(root, scenario="effect-duel", deck_profile=profile, seed=seed,selection_key=selection_key) as engine,
               timing.attach(engine) if timing is not None else nullcontext(), ExitStack() as resources):
             inference = None
@@ -251,6 +251,7 @@ class CpuTrainer:
                 facts=facts if planning_facts is None else planning_facts,
                 responses=planning_responses, budget=planning_budget,effect_limit_bindings=effect_limit_bindings,
                 response_likelihoods=response_likelihoods, fixed_response_probability=fixed_response_probability,
+                response_platform=timing.platform if timing is not None else HEADLESS,
                 live_cb=getattr(engine, "modern_actions", False))
             search = resources.enter_context(AsyncDuelSearch(planner, policy_hash)) if mode == "bounded" else None
             driver,assigned=(None,())

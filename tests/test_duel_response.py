@@ -10,6 +10,33 @@ def context(phase="main1", operation="activate", slots=3):
 
 
 class ResponseTimingTests(unittest.TestCase):
+    def test_rendered_and_headless_evidence_stays_bound_to_the_observing_window(self):
+        from tests.test_duel_planning import window
+        from ygo_kito.duel_planning import DuelPlanner
+        from ygo_kito.duel_timing import HEADLESS, RENDERED_CLIENT, SeatTimingJournal
+        request = window()
+        for platform, expected in ((HEADLESS, "not_collected"), (RENDERED_CLIENT, "waiting_shown")):
+            journal = SeatTimingJournal(0, platform=platform)
+            journal._submitted(request, request.actions[0])
+            for seat, identity in ((1, request.decision_id), (0, "another-window")):
+                with self.assertRaises(ContractError):
+                    journal.record_rendered(seat, identity, waiting_message=True, rendered_frames=6)
+            if platform == RENDERED_CLIENT:
+                journal.record_rendered(0, request.decision_id, waiting_message=True, rendered_frames=0)
+                journal.record_rendered(0, request.decision_id, waiting_message=True, rendered_frames=2)
+                journal.record_rendered(0, request.decision_id, waiting_message=False, rendered_frames=1)
+            else:
+                with self.assertRaises(ContractError):
+                    journal.record_rendered(0, request.decision_id, waiting_message=True, rendered_frames=2)
+            journal._close()
+            evidence, = journal.observed(request)
+            self.assertEqual((evidence.context.platform, evidence.timing), (platform, expected))
+            planner = DuelPlanner(response_likelihoods=ResponseLikelihoods(), response_platform=platform)
+            planner.observe_responses(request, (evidence,))
+            with self.assertRaises(ContractError):
+                DuelPlanner(response_likelihoods=ResponseLikelihoods()).observe_responses(request, (evidence,))
+            self.assertEqual(journal.observed(request), ())
+
     def test_wait_requires_a_rendered_frame_and_missing_is_distinct(self):
         self.assertEqual(visible_timing(collected=True, waiting_message=True, rendered_frames=24), "waiting_shown")
         self.assertEqual(visible_timing(collected=True, rendered_frames=24), "pause")

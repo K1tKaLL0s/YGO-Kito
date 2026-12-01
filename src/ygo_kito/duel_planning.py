@@ -18,7 +18,7 @@ from .contracts import CardView, DecisionRequest
 from .duel_effect_limits import EffectLimitTracker, RULES
 from .duel_cb import LiveComboBinding
 from .duel_response import OPERATIONS, ResponseBelief, ResponseLikelihoods, context_for
-from .duel_timing import VIRTUAL_CLIENT
+from .duel_timing import HEADLESS, RENDERED_CLIENT, VIRTUAL_CLIENT
 from .rule_references import library_reference
 from .normal_duel import request_digest
 from .native_protocol import public_operation
@@ -338,7 +338,8 @@ def _projected_observation(obs, root, state):
 
 class DuelPlanner:
     def __init__(self, *, own_deck=(), plans=(), facts=None, responses=None, budget=None,effect_limit_bindings=(),effect_records=None,
-                 response_likelihoods=None, fixed_response_probability=None, live_cb=False):
+                 response_likelihoods=None, fixed_response_probability=None, live_cb=False,
+                 response_platform=VIRTUAL_CLIENT):
         self.inventory = Counter(own_deck)  # own unordered contents only
         self.plans = tuple(plans)
         if (len(self.plans) > 8 or any(not isinstance(p, ComboPlan) for p in self.plans) or
@@ -351,6 +352,9 @@ class DuelPlanner:
         if response_likelihoods is not None and not isinstance(response_likelihoods, ResponseLikelihoods):
             raise ContractError("planning requires fitted response likelihoods")
         self.response_likelihoods = response_likelihoods
+        if response_platform not in (HEADLESS, RENDERED_CLIENT, VIRTUAL_CLIENT):
+            raise ContractError("unknown observing client platform")
+        self.response_platform = response_platform
         if (fixed_response_probability is not None and
                 (type(fixed_response_probability) not in (int, float) or not 0 <= fixed_response_probability <= 1)):
             raise ContractError("fixed response probability must lie within [0,1]")
@@ -835,7 +839,7 @@ class DuelPlanner:
                 self._response_identity = identity
                 self.response_belief = ResponseBelief(self.response_likelihoods, obs.observer)
             for window in response_windows:
-                if window.context.platform != VIRTUAL_CLIENT or window.turn > obs.turn:
+                if window.context.platform != self.response_platform or window.turn > obs.turn:
                     raise ContractError("response evidence is outside the active client or public turn")
                 self.response_belief.observe(window)
         elif response_windows:
@@ -906,7 +910,7 @@ class DuelPlanner:
             risk = fixed_risk
             if self.response_belief is not None and operation in OPERATIONS:
                 if operation not in belief["window_estimates"]:
-                    ctx = context_for(request, VIRTUAL_CLIENT, operation)
+                    ctx = context_for(request, self.response_platform, operation)
                     belief["window_estimates"][operation] = self.response_belief.probability(ctx, obs.turn)
                 risk = belief["window_estimates"][operation]["probability"]
             description=None if a.details is None else a.details.description

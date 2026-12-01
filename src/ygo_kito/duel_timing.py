@@ -11,6 +11,8 @@ from .validation import ContractError, integer
 
 LOCKED_PROTOCOL = "e2a20731d87c42686cf043991365f365d21fe83fc66bcaf6e82c3f5a971052a9"
 VIRTUAL_CLIENT = "ygopro-0x1362-virtual"
+RENDERED_CLIENT = "ygopro-0x1362-rendered"
+HEADLESS = "public-action-history"
 WAITING_PROMPTS = frozenset((10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 22, 23, 24, 25, 26, 140, 141, 142, 143))
 
 
@@ -41,7 +43,9 @@ class ChainConfirmation:
 
 
 def visible_timing(*, collected, waiting_message=False, rendered_frames=0):
-    integer(rendered_frames, "virtual frames actually presented", 0)
+    if type(collected) is not bool or type(waiting_message) is not bool:
+        raise ContractError("timing collection and visible waiting flags must be boolean")
+    integer(rendered_frames, "frames actually presented", 0)
     if not collected:
         return "not_collected"
     if waiting_message and rendered_frames:
@@ -62,14 +66,18 @@ class _Window:
 
 class SeatTimingJournal:
     """Host capture. Only ResponseEvidence crosses into a planner or dataset."""
-    def __init__(self, seat, *, settings=None, capture=True):
+    def __init__(self, seat, *, settings=None, capture=True, platform=None):
         integer(seat, "timing observer", 0, 1)
         self.seat = seat
         self.settings = settings or (ChainConfirmation(), ChainConfirmation())
         if len(self.settings) != 2 or any(not isinstance(v, ChainConfirmation) for v in self.settings):
             raise ContractError("explicit player confirmation settings required")
-        self.capture = capture
-        self.platform = VIRTUAL_CLIENT if capture else "public-action-history"
+        if type(capture) is not bool:
+            raise ContractError("timing capture must be boolean")
+        self.platform = platform if platform is not None else (VIRTUAL_CLIENT if capture else HEADLESS)
+        if self.platform not in (VIRTUAL_CLIENT, RENDERED_CLIENT, HEADLESS) or (not capture and self.platform != HEADLESS):
+            raise ContractError("unknown or inconsistent timing platform")
+        self.capture = self.platform != HEADLESS
         self.windows = []
         self._current = None
         self._automatic_request = None
@@ -112,7 +120,23 @@ class SeatTimingJournal:
         self._close()
         ctx = context_for(request, self.platform, operation)
         self._current = _Window(request.decision_id, request.observation.turn, ctx,
-                                len(request.observation.public_history))
+                                len(request.observation.public_history),
+                                timing="not_shown" if self.platform == VIRTUAL_CLIENT else "not_collected")
+
+    def record_rendered(self, seat, window_id, *, waiting_message, rendered_frames):
+        """Accept only presentation events from the observer's active client window."""
+        integer(seat, "rendering seat", 0, 1)
+        w = self._current
+        if self.platform != RENDERED_CLIENT or seat != self.seat or w is None or w.window_id != window_id:
+            raise ContractError("rendered timing requires the current observing seat and window")
+        timing = visible_timing(collected=True, waiting_message=waiting_message, rendered_frames=rendered_frames)
+        self._record_timing(timing)
+
+    def _record_timing(self, timing):
+        w = self._current
+        if w is not None and not w.responded and (w.timing == "not_collected" or timing == "waiting_shown"
+                                                   or (timing == "pause" and w.timing == "not_shown")):
+            w.timing = timing
 
     def _prompted(self, request, kind, reader, offset):
         self._public(request.observation.public_history)
@@ -120,7 +144,7 @@ class SeatTimingJournal:
         mode = self.settings[actor]
         self._automatic_request, self._automatic_action = request, None
         frames = mode.selection_frames
-        if kind == 16 and self.capture:
+        if kind == 16 and self.platform == VIRTUAL_CLIENT:
             count, special = reader.data[offset+1:offset+3]
             forced = [i for i in range(count) if reader.data[offset+12+14*i]]
             choice = mode.automatic(count, special, forced)
@@ -140,10 +164,9 @@ class SeatTimingJournal:
             return
         if actor == self.seat and kind in (10, 11):
             self._close()
-        elif actor != self.seat and self.capture and not w.responded:
+        elif actor != self.seat and self.platform == VIRTUAL_CLIENT and not w.responded:
             timing = visible_timing(collected=True, waiting_message=kind in WAITING_PROMPTS, rendered_frames=frames)
-            if (timing == "waiting_shown" or (timing == "pause" and w.timing == "not_shown")):
-                w.timing = timing
+            self._record_timing(timing)
 
     def automatic_action(self, request):
         return self._automatic_action if request is self._automatic_request else None
