@@ -259,8 +259,10 @@ def restore_saved_course_bots(target,runtime):
 
 def resolve_course_period_environment(foundation_env,resource_root,native_root):
     """Bind period artifacts to verified non-symlink files inside native_root."""
-    native=Path(native_root).resolve()
     resources=Path(resource_root).resolve()
+    if not foundation_env:
+        return deepcopy(foundation_env),resources
+    native=Path(native_root).resolve()
     env=deepcopy(foundation_env)
     defaults={
         'catalog':native/'engine-src/database/locales/zh-CN/cards.cdb',
