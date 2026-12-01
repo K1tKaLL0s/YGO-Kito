@@ -38,6 +38,12 @@ jobs:
       - name: Install the hash-locked CPU dependencies
         timeout-minutes: 10
         run: python -m pip install --require-hashes -r requirements/ci-cpu.txt
+      - name: Install bubblewrap for isolated Linux duel inference
+        timeout-minutes: 5
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          bwrap --version
       - name: Run the explicit CPU contracts, interface and full-source startup checks
         timeout-minutes: 12
         run: python scripts/check_merge_candidate.py --output "$RUNNER_TEMP/ygo-safe-cpu"

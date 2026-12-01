@@ -26,7 +26,7 @@
    ```
 3. **Python / CUDA / 原生与人机运行时依赖**：
    - 使用 Python `>=3.12` 与匹配的 CUDA 版 PyTorch（确保 `torch.cuda.is_available() == True`）。
-   - 安装项目运行依赖，并安装 `mono-complete` / SQLite / 核验后的 `libocgcore.so`、`cards.cdb`、`lflist.conf` 与 WindBot 编译产物（不把私有牌表或训练权重大文件提交进 Git）。
+   - 安装项目运行依赖，并安装 `bubblewrap`（Linux 决斗隔离推理必需）、`mono-complete` / SQLite / 核验后的 `libocgcore.so`、`cards.cdb`、`lflist.conf` 与 WindBot 编译产物（不把私有牌表或训练权重大文件提交进 Git）。
 4. **只读预检（必须通过且带 `--require-cuda`）**：
    ```bash
    PYTHONPATH=src python3 -B scripts/colab_formal_training_preflight.py \
