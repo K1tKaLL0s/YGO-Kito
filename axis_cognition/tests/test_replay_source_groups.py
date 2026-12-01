@@ -6,7 +6,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-from axis_cognition.replay_pipeline import aligned_seat_actions
+from axis_cognition.replay_pipeline import ReplayDataError, aligned_seat_actions, replay_verified_seat_actions
 from axis_cognition.replay_source_groups import partition_replay_seats
 
 
@@ -72,3 +72,42 @@ class ReplaySourceTests(unittest.TestCase):
         game['summary']['native_trace_sha256'] = digest(game['_private_audit'])
         game['summary']['trajectory_sha256'] = digest(game['_private_audit']['responses'])
         self.assertEqual(aligned_seat_actions(game, **scope)['reason'], 'action_differs_from_native_response')
+
+    def test_archived_actor_action_survives_without_a_settlement_label(self):
+        from tests.test_coordinator_work import episode
+
+        game = episode(summoned=100)
+        resources = game.pop('_private_audit')['resources']
+        game['summary']['opponent_binding'] = dict(environment_id='period-runtime-2022-07')
+        versions = game['steps'][0]['request'].to_dict()['context']['versions']
+        scope = dict(versions=versions, resources=resources)
+        result = aligned_seat_actions(game, period_id='2022-07', **scope)
+        self.assertEqual((result['status'], result['eligible_windows'], result['windows']), ('action_only', 0, []))
+        row, = result['action_only_windows']
+        self.assertEqual(row['actor_seat'], row['input']['observation']['observer'])
+        self.assertIn(row['supervision']['action_id'], {a['action_id'] for a in row['input']['legal_actions']})
+        self.assertFalse(row['observed']['settlement_window'])
+        self.assertIsNone(row['supervision']['observed_public_events'])
+        self.assertIsNone(row['supervision']['settlement_observed'])
+        wrong = aligned_seat_actions(game, period_id='2022-10', **scope)
+        self.assertEqual(wrong['status'], 'excluded')
+        self.assertNotIn('action_only_windows', wrong)
+
+    def test_verified_replay_checks_actor_seat_and_attestation_before_opening_engine(self):
+        from ygo_kito.build_contracts import digest
+
+        profile = dict(decks=[[101], [202]])
+        def deck_sha(code):
+            return digest(dict(main=[code], extra=[], side=[]))
+        binding = dict(opponent_id='example', environment_id='period-runtime-2022-07',
+                       own_deck_sha256=deck_sha(101), opponent_deck_sha256=deck_sha(202))
+        trace = dict(resources={'lock': 'pinned'}, profile=profile, responses=[{}], outcome={'winner': 1},
+                     opponent_binding=binding)
+        receipt = dict(actor_seat=0, replay_verified=True, trace_sha256=digest(trace), native_decisions=1,
+                       opponent_id='example', outcome=trace['outcome'])
+        assets = SimpleNamespace(receipt=trace['resources'], environment={'environment_id': binding['environment_id']})
+        with self.assertRaisesRegex(ReplayDataError, 'actor seat'):
+            replay_verified_seat_actions(trace, dict(receipt, actor_seat=1), assets=assets)
+        for change in (dict(replay_verified=False), dict(trace_sha256='other'), dict(native_decisions=2)):
+            with self.subTest(change=change), self.assertRaisesRegex(ReplayDataError, 'must agree'):
+                replay_verified_seat_actions(trace, dict(receipt, **change), assets=assets)

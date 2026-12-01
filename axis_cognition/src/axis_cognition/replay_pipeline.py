@@ -210,12 +210,23 @@ def aligned_seat_actions(episode, *, period_id, versions, resources):
     expected = Versions.from_dict(versions)
     try:
         played = _played_windows(episode)
-        trace = _native_trace(episode)
-        if trace is None or trace.get('resources') != resources:
-            return excluded('unbound_native_resources')
+        environment = episode['summary'].get('opponent_binding', {}).get('environment_id')
+        if (isinstance(environment, str) and environment.startswith('period-runtime-')
+                and environment != f'period-runtime-{period_id}'):
+            return excluded('period_or_core_version_mismatch')
         if any(req.context.versions != expected for req, _ in played.values()):
             return excluded('period_or_core_version_mismatch')
         seat = episode['summary']['actor_seat']
+        trace = _native_trace(episode)
+        if trace is None:
+            # An archived actor DTO and its selected legal index are independently observed.
+            # Its terminal outcome cannot place an effect in this particular decision window.
+            partial = [_actor_window(identity, request, selected, seat)
+                       for identity, (request, selected) in played.items()]
+            return dict(status='action_only', reason='missing_native_trace', period_id=period_id,
+                        versions=versions, windows=[], eligible_windows=0, action_only_windows=partial)
+        if trace.get('resources') != resources:
+            return excluded('unbound_native_resources')
         frames = align_observations(trace, _replay_steps(played), seat)
         indices = {index: digest for index, _, digest in frames if digest is not None}
         events = trace['events']
@@ -235,18 +246,27 @@ def aligned_seat_actions(episode, *, period_id, versions, resources):
                     observed.append(dict(event_index=i, **{k: event[k] for k in
                         ('kind', 'player', 'link', 'public_card', 'public_summoning_card', 'to_zone')
                         if k in event}))
-            dto = request.to_dict()
-            windows.append(dict(request_sha256=identity, actor_seat=seat, input=dict(
-                observation=dto['observation'], legal_actions=dto['actions'], prompt=dto['prompt']),
-                supervision=dict(action_id=selected, event_index=start, observed_public_events=observed,
-                    settlement_observed=any(e['kind'] in (50,61,63,65,73,75,76) for e in observed))))
+            window = _actor_window(identity, request, selected, seat)
+            window['observed']['settlement_window'] = True
+            window['supervision'].update(event_index=start, observed_public_events=observed,
+                settlement_observed=any(e['kind'] in (50,61,63,65,73,75,76) for e in observed))
+            windows.append(window)
     except (ValueError, KeyError, IndexError, TypeError) as exc:
         return excluded(str(exc))
     return dict(status='aligned', period_id=period_id, versions=versions, eligible_windows=len(windows),
         windows=windows)
 
 
-def read_aligned_seat_actions(index_root, artifact_id, trace_path, *, period_id, versions, resources):
+def _actor_window(identity, request, selected, seat):
+    dto = request.to_dict()
+    return dict(request_sha256=identity, actor_seat=seat, input=dict(
+        observation=dto['observation'], legal_actions=dto['actions'], prompt=dto['prompt']),
+        observed=dict(observation=True, legal_actions=True, action=True, settlement_window=False),
+        supervision=dict(action_id=selected, event_index=None, observed_public_events=None,
+                         settlement_observed=None))
+
+
+def read_aligned_seat_actions(index_root, artifact_id, trace_path=None, *, period_id, versions, resources):
     """Resolve an archived episode and its separately stored native trace without replaying it."""
     from ygo_kito.data_isolation import DataIndex
     from ygo_kito.validation import read_json
@@ -254,5 +274,62 @@ def read_aligned_seat_actions(index_root, artifact_id, trace_path, *, period_id,
     artifact = DataIndex(index_root, read_only=True).artifact(artifact_id)
     if artifact['family'] != 'duel':
         raise ReplayDataError('a duel episode is required')
-    return aligned_seat_actions(dict(artifact['payload'], _private_audit=read_json(Path(trace_path))),
+    trace = None if trace_path is None else read_json(Path(trace_path))
+    return aligned_seat_actions(dict(artifact['payload'], _private_audit=trace),
         period_id=period_id, versions=versions, resources=resources)
+
+
+def replay_verified_seat_actions(trace, receipt, *, assets):
+    """Recover the recorded actor's legal observations by replaying only the frozen responses."""
+    from contextlib import contextmanager
+    from ygo_kito.build_contracts import digest
+    from ygo_kito.opponent_pool import replay_private
+
+    seat = receipt.get('actor_seat')
+    binding = trace.get('opponent_binding', {})
+    if (type(seat) is not int or seat not in (0, 1) or receipt.get('replay_verified') is not True
+            or receipt.get('trace_sha256') != digest(trace) or receipt.get('outcome') != trace.get('outcome')
+            or receipt.get('native_decisions') != len(trace['responses'])
+            or receipt.get('opponent_id') != binding.get('opponent_id')
+            or binding.get('environment_id') != assets.environment['environment_id']
+            or trace.get('resources') != assets.receipt):
+        raise ReplayDataError('the verified result, frozen trace and period resources must agree')
+    profile = trace['profile']
+    for player, key in ((seat, 'own_deck_sha256'), (1 - seat, 'opponent_deck_sha256')):
+        deck = dict(main=profile['decks'][player], extra=profile.get('extras', [[], []])[player],
+                    side=profile.get('sides', [[], []])[player])
+        if digest(deck) != binding.get(key):
+            raise ReplayDataError('recorded actor seat differs from the registered deck binding')
+    requests = []
+
+    class ObservedEngine:
+        def __init__(self, engine):
+            self.engine = engine
+
+        def __getattr__(self, name):
+            return getattr(self.engine, name)
+
+        def next_decision(self):
+            request = self.engine.next_decision()
+            if request is not None and request.observation.observer == seat:
+                requests.append(request)
+            return request
+
+    @contextmanager
+    def observing_factory(root, **options):
+        with assets.engine_factory(root, **options) as engine:
+            yield ObservedEngine(engine)
+
+    checked = replay_private(assets.root, trace, engine_factory=observing_factory)
+    if not checked['replay_verified'] or checked['callback_errors']:
+        raise ReplayDataError('the native replay did not reproduce a clean terminal')
+    steps = []
+    responses = [row for row in trace['responses'] if row['player'] == seat]
+    for request, response in zip(requests, responses, strict=True):
+        index = [action.action_id for action in request.actions].index(response['action_id'])
+        steps.append(dict(request=request, action_index=index))
+    episode = dict(source='live-core-actor-seat', steps=steps, _private_audit=trace, summary=dict(
+        actor_seat=seat, outcome=trace['outcome'], opponent_binding=trace['opponent_binding'],
+        native_trace_sha256=receipt['trace_sha256'], trajectory_sha256=digest(trace['responses'])))
+    return aligned_seat_actions(episode, period_id=assets.period_id, versions=assets.environment['versions'],
+                                resources=assets.receipt)
