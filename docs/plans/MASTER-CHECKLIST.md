@@ -2,6 +2,19 @@
 
 本页维护优化系列以外的项目事项。18 项优化的实施、状态、验收和本轮授权统一在[全链路优化方案](../plans/2026-11-12-comprehensive-optimization-plan.md#order-18)维护。设计以[统一设计书](../current/design.md)为准。
 
+## 2026-12-01 后端集成候选
+
+本轮候选为 `codex/backend-closeout-20261201`，保留各作者分支及认知 WIP。本机 main 为 `93569c5`，候选未向远端发布。逐项状态与原始回执集中在[顺位 04–18](2026-11-12-comprehensive-optimization-plan.md#order-18)。
+
+| 范围 | 本轮结果 |
+| --- | --- |
+| 构筑与需求 | 旧批次在 CLI 与服务恢复，三语约束贯通候选硬检查、反馈、交付。课程偏好消费已验。2207 整数规划矩阵与牌表等价，整请求旧/新中位数为 0.53900/0.54594 秒。固定资源匹配按规模选路。 |
+| 卡组认知 | M1 一对一精确指派、分区与缺失掩码、成员批量解码和分粒度盲评均可调用。只读接口对齐 34 个真实本席窗口，6 窗有公开结算。b19 同设备 34 条预测的成员阈值与排序一致，发布版盲评精确命中 0/2。[真实窗口](<N:/YGO-Kito/.cache/backend-closeout-20261201/order09/actual-alignment/result.json>) |
+| CB、决斗与统筹 | 基础 CB 按共同起手比较路线，2210 神碑在 30 秒内完成 128 样本和原生取证，六档短时预算均守时。宿主 BO3 两次完成换备，74、251 个决策的逐局轨迹分别一致。公开窗口、隔离推理、有界搜索、逐局用卡与统筹调度已接入。CLI 回读真实小局 197 个窗口，四角色 LoRA 停用后整组可冷恢复。[CB 实测](<N:/YGO-Kito/.cache/backend-closeout-20261201/order14/REPORT.md>) · [BO3 对照](<N:/YGO-Kito/.cache/backend-closeout-20261201/order13/cli-final/comparison.json>) · [统筹与适配器](<N:/YGO-Kito/.cache/backend-closeout-20261201/order17-18/audit.md>) |
+| 验证与阶段边界 | 定稿时白名单仍在运行，最终精确提交及计数见 `N:/YGO-Kito/.cache/backend-closeout-20261201/merge-check/results.json`。代码提交 `a4c43fe` 的独立正常原生冒烟通过。正式课程、胜率与跨任务收益待验。第 7、8 号对手牌表、2610 逐卡官方发行资料及 Mono/代理权限缺口仍在。PC 产品和社区客户端真实交互留待产品阶段。[代码版原生冒烟](<N:/YGO-Kito/.cache/backend-closeout-20261201/native-smoke-code/native-smoke.json>) |
+
+## 历史实施记录
+
 2026-11-29，Gemini v5 双构筑模型与 M1 Plan C v1.3.2 的 2207 原候选通过 S5。正式入口核验了单雷诺直出和水仙盲堆，按统一资源分选中盲堆，统筹返回 `completed`，决斗回报 `ready`。当前证据覆盖赛前核验、选线和分段交付。实战选牌、跨牌表效果与正式训练按各自任务验收。[当前试跑](../development/coordinator-model-group.md#2207-基础-cb-实测) · [顺位 14](2026-11-12-comprehensive-optimization-plan.md#task-14) · [顺位 17](2026-11-12-comprehensive-optimization-plan.md#task-17)
 
 2026-11-26 的工作流确认记录为历史。构筑池同时交优化和认知，构筑主推基础 CB，决斗赛前检验，统筹依据就绪回执派工。当天的 `cb_run=false` 只对应构筑 `assist` 对照。[统一设计](../current/design.md#从任务到正式对战的交接) · [认知专题](2026-11-14-cognition-design-and-training-proposal.md#构筑池筛卡与跨模型调用) · [设计图谱](../current/design-atlas.json) · [11 月 26 日回执](../../../.cache/axis-cognition-2207-ab-20261125/ab_comparison_report.json)
