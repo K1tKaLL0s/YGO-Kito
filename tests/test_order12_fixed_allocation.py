@@ -3,8 +3,10 @@ import itertools
 import random
 import time
 import unittest
+from unittest.mock import patch
 
 from ygo_kito.multifactor import Condition, ConditionGroup, Resource, SolverBudget, solve_requirements
+from ygo_kito.multifactor import conditions
 from ygo_kito.multifactor.conditions import _solve_fixed_bipartite_python, _solve_fixed_bipartite_scipy
 
 
@@ -20,6 +22,36 @@ def _brute_force_feasible(slots_by_need):
 
 
 class Order12FixedAllocationTests(unittest.TestCase):
+    def test_every_three_by_three_graph_agrees_with_exhaustive_allocation(self):
+        condition = Condition('card', 'any')
+        for mask in range(1 << 9):
+            rows = [(condition, f'all.{i}', {('p', j): None for j in range(3)
+                     if mask & (1 << (3 * i + j))}) for i in range(3)]
+            expected = _brute_force_feasible(rows)
+            for solver in (conditions._solve_fixed_bipartite, _solve_fixed_bipartite_scipy):
+                ok, witness, failure = solver(rows)
+                self.assertEqual(ok, expected, (mask, solver.__name__))
+                if ok:
+                    self.assertEqual(len(set(witness)), 3)
+                    self.assertTrue(all(slot in row[2] for slot, row in zip(witness, rows)))
+                else:
+                    failed_need, path, _, _ = failure
+                    self.assertEqual(path, rows[failed_need][1])
+
+    def test_dispatch_at_measured_crossover_and_without_scipy(self):
+        condition = Condition('card', 'any')
+        rows = [(condition, f'all.{i}', {('p', i): None, ('p', i + 1): None})
+                for i in range(32)]
+        singletons = [(condition, path, {next(iter(slots)): None}) for _, path, slots in rows]
+        with patch.object(conditions, '_solve_fixed_bipartite_scipy', wraps=_solve_fixed_bipartite_scipy) as sparse:
+            for graph in ([], rows[:-1], singletons):
+                self.assertTrue(conditions._solve_fixed_bipartite(graph)[0])
+            sparse.assert_not_called()
+            self.assertTrue(conditions._solve_fixed_bipartite(rows)[0])
+            sparse.assert_called_once_with(rows)
+        with patch.object(conditions, '_solve_fixed_bipartite_scipy', side_effect=ImportError):
+            self.assertEqual(conditions._solve_fixed_bipartite(rows), _solve_fixed_bipartite_python(rows))
+
     def test_bottleneck_and_multi_solution_agreement(self):
         # 4 overlapping needs over 3 physical pools -> Hall shortage
         c1 = Condition("card", "A", stage="deck")

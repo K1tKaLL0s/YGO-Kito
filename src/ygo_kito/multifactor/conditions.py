@@ -415,6 +415,10 @@ def _solve_fixed_bipartite_scipy(slots_by_need):
 
 
 def _solve_fixed_bipartite(slots_by_need):
+    # Small deck-inventory queries cost less than building a CSR matrix.
+    # With a single possible slot per demand there is no branching to accelerate.
+    if len(slots_by_need) < 32 or all(len(slots) <= 1 for _, _, slots in slots_by_need):
+        return _solve_fixed_bipartite_python(slots_by_need)
     try:
         return _solve_fixed_bipartite_scipy(slots_by_need)
     except ImportError:
