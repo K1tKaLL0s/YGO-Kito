@@ -135,7 +135,7 @@ _NONBINDING_AFTER = re.compile(
     r"^[\"'’”」』]?\s*(?:(?:只|仅)(?:是|作|作为|用作)?(?:外挂|挂件|参考|例子|示例|可选)|可选|(?:只|仅)作为?辅助|(?:不是|不作|不做|不当)(?:为)?主轴|(?:可|可以)(?:作|作为|用作)?外挂|作(?:为)?例子|都可以|随便)"
     r"|^\s*(?:as\s+(?:an?\s+)?(?:optional\s+)?splash|(?:is\s+)?(?:optional|not required)|(?:is\s+)?(?:only|just)\s+(?:a\s+)?(?:splash|example))\b"
 )
-_NEGATED_AFTER = re.compile(r"^[\"'’”」』]?\s*(?:不要|不用|排除|不考虑|禁止)")
+_NEGATED_AFTER = re.compile(r"^[\"'’”」』]?\s*(?:不要|不用|排除|不考虑|禁止|(?:は|を)?(?:使わない|入れない|除く|ではない|以外|抜き))")
 _ANY_AXIS = re.compile(r"不限(?:主题|字段|种族|主轴)|任意(?:主题|字段|种族)|不限定(?:主题|字段|种族)|any\s+(?:archetype|theme|race)|regardless of\s+(?:archetype|theme|race)")
 _ALTERNATIVE = re.compile(r"还是|或者|或是|或|到底哪|二选一|\beither\b|\bor\b|/|／")
 _COORDINATION = re.compile(r"\s*[\"'’”」』]?\s*(?:和|与|及|以及|或者|或是|或|、|\+|/|and\b|or\b|plus\b)\s*[\"'‘“「『]?\s*")

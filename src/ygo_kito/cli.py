@@ -329,7 +329,7 @@ def main(argv=None) -> int:
                     read_json(args.duel_binding), DeckParts.from_dict(read_json(args.opponent_deck)),
                     policy_seed=args.policy_seed, device=args.model_device)
             case "construction-interpret":
-                from .construction_request_intent import interpret_construction_request
+                from .construction_request_intent import catalog_card_aliases, interpret_construction_request
 
                 latest_environment = None
                 if args.latest_environment is not None:
@@ -339,11 +339,14 @@ def main(argv=None) -> int:
                 card_aliases = None
                 if args.cards_db is not None:
                     with closing(sqlite3.connect(args.cards_db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-                        card_aliases = dict(db.execute(
-                            "SELECT trim(name), min(id) FROM texts "
-                            "WHERE typeof(name) = 'text' AND trim(name) <> '' AND id BETWEEN 1 AND 4294967295 "
-                            "GROUP BY trim(name) HAVING count(DISTINCT id) = 1"
-                        ))
+                        db.row_factory = sqlite3.Row
+                        full_catalog = (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='datas'").fetchone()
+                                        and any(r[1] == "desc" for r in db.execute("PRAGMA table_info(texts)")))
+                        query = ("SELECT d.*,t.name,t.desc FROM datas d JOIN texts t ON d.id=t.id" if full_catalog
+                                 else "SELECT id,name FROM texts")
+                        rows = {r["id"]: dict(r) for r in db.execute(query) if isinstance(r["name"], str)
+                                and type(r["id"]) is int and 0 < r["id"] <= 0xffffffff}
+                        card_aliases = catalog_card_aliases(rows)
                 output = interpret_construction_request(
                     args.request, latest_environment=latest_environment, card_aliases=card_aliases,
                 )

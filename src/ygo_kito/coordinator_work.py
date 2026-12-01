@@ -516,6 +516,7 @@ class WorkGoals:
 
             assets = getattr(self.host.release, "assets", None)
             payload = interpret_construction_request(subject["text"],
+                latest_environment=getattr(assets, "period_context", None),
                 card_aliases=catalog_card_aliases(assets.rows) if assets is not None else None)
             if self.host.release is not None:
                 payload["cognition"] = self.host.release.analyze_request(subject["text"], payload)

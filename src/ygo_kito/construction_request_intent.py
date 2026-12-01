@@ -61,6 +61,13 @@ _COUNTS = (
 )
 _OTHER = re.compile(r"其他|另外|额外|另有|別に|別の|\b(?:other|additional|besides)\b", re.I)
 _TOTAL = re.compile(r"总数|总计|合计|合計|\b(?:total|including)\b", re.I)
+_NEGATED_COUNT = re.compile(
+    r"(?:不要|不能|不应|不得|并非|不是|禁止)\s*(?:有|达到)?\s*$"
+    r"|\b(?:not|never|without)\s+(?:(?:have|include|contain|reach)\s+)?$"
+    r"|^\s*(?:ではない|は不可|は認めない|は避け)", re.I)
+_NAMED_AXIS = re.compile(
+    r"\b(?:built around|centered on|based on)\s+(?P<after>.+?)(?=\s+(?:in|for|using|with)\b|[.,;!?\n]|$)"
+    r"|(?P<before>[^\s、。,.]{1,36})(?:を軸に|を中心に)", re.I)
 _DIGITS = dict(zip("零一二三四五六七八九", range(10)), 〇=0, 两=2, 兩=2)
 _ENGLISH = dict(zip("zero one two three four five six seven eight nine ten".split(), range(11)))
 
@@ -195,9 +202,6 @@ def interpret_construction_request(text, *, latest_environment=None, card_aliase
     normalized = unicodedata.normalize("NFKC", text)
     if _NEGATED_BUILD.search(normalized.casefold()):
         raise ContractError("construction request explicitly declines building a deck")
-    scope = classify_build_intent(normalized.replace("ティアラメンツ", "珠泪哀歌"))
-    terms = {term.canonical: term.kind for term in DEFAULT_LEXICON.terms}
-    themes = [{"name": name, "kind": terms[name]} for name in scope.narrow_terms if name in terms]
     environment = _environment(normalized, latest_environment)
     opening = _opening(text)
     reliance = _RELIANCE.search(text)
@@ -209,6 +213,14 @@ def interpret_construction_request(text, *, latest_environment=None, card_aliase
         key = unicodedata.normalize("NFKC", name).casefold()
         aliases[key] = code if aliases.get(key, code) == code else None
     endboard = _endboard(text, aliases)
+    # A named terminal can contain a race or archetype word without setting the deck's theme.
+    axis_text = normalized.replace("ティアラメンツ", "珠泪哀歌")
+    for card in (endboard or {}).get("cards", ()):
+        wording = unicodedata.normalize("NFKC", card["source"]).replace("ティアラメンツ", "珠泪哀歌")
+        axis_text = axis_text.replace(wording, " ", 1)
+    scope = classify_build_intent(axis_text)
+    terms = {term.canonical: term.kind for term in DEFAULT_LEXICON.terms}
+    themes = [{"name": name, "kind": terms[name]} for name in scope.narrow_terms if name in terms]
     unresolved = []
     if environment["period_id"] is None:
         unresolved.append("environment")
@@ -219,6 +231,12 @@ def interpret_construction_request(text, *, latest_environment=None, card_aliase
     if endboard and (not endboard["cards"] and not endboard["interruptions"] or any(
             "unspecified" in (count["comparison"], count["scope"]) for count in endboard["interruptions"])):
         unresolved.append("endboard_conditions")
+    if endboard and endboard["interruptions"]:
+        clause = text[_END_BOARD.search(text).end():]
+        spans = sorted({match.span() for pattern in _COUNTS for match in pattern.finditer(clause)})
+        if (any(_NEGATED_COUNT.search(clause[:a]) or _NEGATED_COUNT.match(clause[b:]) for a,b in spans)
+                or any(_ALTERNATIVE.search(clause[b:c]) for (_, b), (c, _) in zip(spans, spans[1:]))):
+            unresolved.append("endboard_count_logic")
     if endboard and endboard["cards"]:
         # Never deliver a partially compiled conjunction. Polarity expressions
         # may overlap ("must not include" / "include") on the same card.
@@ -232,6 +250,16 @@ def interpret_construction_request(text, *, latest_environment=None, card_aliase
     if (len(scope.narrow_terms) > 1 or any(name not in theme_ids for name in scope.narrow_terms)
             or scope.excluded_terms or "conflicting_or_alternative_scope" in scope.reasons):
         unsupported.append("theme")
+    valid_names = {n.casefold() for t in DEFAULT_LEXICON.terms if t.canonical in scope.narrow_terms
+                   for n in (t.canonical, *t.aliases)}
+    if "theme" not in unsupported:
+        for named in _NAMED_AXIS.finditer(axis_text):
+            name = (named["after"] or named["before"]).strip(' 「」『』"').casefold()
+            if named["before"]:
+                name = re.split(r"環境(?:下)?で|(?:は|で)\s*", name)[-1].strip(' 「」『』"')
+            if name not in valid_names:
+                unsupported.append("theme")
+                break
     if endboard and any(c["scope"] == "other" and "excluding_card" not in c for c in endboard["interruptions"]):
         unresolved.append("other_interruptions_reference")
     clauses = {key: value for key, value in (("opening", opening), ("single_card_dependency", dependency),
@@ -249,14 +277,17 @@ def interpret_construction_request(text, *, latest_environment=None, card_aliase
                 if (_NEGATED_GOAL.search(lowered) or _OTHER_OPERATION.search(lowered) or
                         _CARD_COUNT.search(stripped) or scope.broad_terms):
                     raise ContractError("mixed or unsupported construction requirements")
-                if not themes:
-                    # Use the course parser's named-axis guard on the deck description.
-                    from .course_construction_request import _DECK_WITH_DESCRIPTION, _COMPETITIVE_DECK, _FREE_AXIS, _UNSUPPORTED_AXIS
-                    descriptions = [v.strip().removesuffix("的").removesuffix("の") for pattern in _DECK_WITH_DESCRIPTION
-                                    for v in pattern.findall(lowered)]
-                    if _UNSUPPORTED_AXIS.search(lowered) or any(v and not (_COMPETITIVE_DECK.fullmatch(v)
-                            or _FREE_AXIS.fullmatch(v)) for v in descriptions):
-                        raise ContractError("unresolved named construction axis")
+                # A known race inside a named archetype cannot substitute for that archetype.
+                from .course_construction_request import _DECK_WITH_DESCRIPTION, _COMPETITIVE_DECK, _FREE_AXIS
+                for pattern in _DECK_WITH_DESCRIPTION:
+                    for description in pattern.findall(axis_text.casefold()):
+                        remainder = description.strip().rstrip("的の").strip()
+                        for alias in sorted(valid_names, key=len, reverse=True):
+                            remainder = remainder.replace(alias, " ")
+                        remainder = remainder.strip().strip("的の").strip()
+                        if remainder and not (_COMPETITIVE_DECK.fullmatch(remainder) or _FREE_AXIS.fullmatch(remainder)
+                                or valid_names and remainder in ("均", "均构筑", "グッドスタッフ", "pile", "goodstuff", "-based")):
+                            raise ContractError("unresolved named construction axis")
                 formal_request = validate_construction_request(dict(text=text, period_id=environment["period_id"],
                     theme=theme_ids[themes[0]["name"]] if themes else None, play_constraints=clauses,
                     objective="competitive" if _COMPETITIVE_GOAL.search(lowered) else "satisfy_request"))

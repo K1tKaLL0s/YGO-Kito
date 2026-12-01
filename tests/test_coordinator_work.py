@@ -60,6 +60,19 @@ def episode(choice=0, summoned=None):
 
 
 class CoordinatorWorkTests(unittest.TestCase):
+    def test_interpret_latest_in_loaded_period_with_bound_catalog(self):
+        self.host.release = SimpleNamespace(assets=SimpleNamespace(
+            period_context={"period_id":"2022-07", "release_cutoff":"2022-09-30"},
+            rows={11:{"name":"Fixture"}}), analyze_request=lambda *_: {})
+        job = task("interpret", "construction_interpret",
+                   {"text":"Build a Plant deck for the latest OCG format. The end board must include Fixture."})
+        call(self.host, "goal.submit", goal("latest-host", [job]))
+        verdict = call(self.host, "work.dispatch", {"execution_id":"latest"})
+        self.assertEqual(verdict["status"], "completed")
+        parsed = verdict["result"]["formal_request"]
+        self.assertEqual(parsed["period_id"], "2022-07")
+        self.assertEqual(parsed["play_constraints"]["endboard"]["cards"][0]["card_id"], 11)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

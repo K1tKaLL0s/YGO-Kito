@@ -1,6 +1,7 @@
 from contextlib import redirect_stdout
 import io
 import json
+import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -127,6 +128,49 @@ class ConstructionRequestIntentTests(unittest.TestCase):
             request, card_aliases={"Cactus Bouncer": 31615285, "CACTUS BOUNCER": 17})
         self.assertIsNone(result["endboard"]["cards"][0]["card_id"])
         self.assertIn("endboard_card_identity", result["unresolved"])
+
+    def test_negation_alternatives_and_unresolved_named_axis_never_compile_as_positive(self):
+        for wording in (
+            "Build a Plant deck based on Sky Striker for 2207. One-card starter.",
+            "Build a Sunavalon Plant deck for 2207. One-card starter.",
+            "Build a Blue-Eyes Dragon deck for 2207. One-card starter.",
+            "2207環境でティアラメンツ以外のデッキを構築。1枚初動。",
+            "Build a Plant deck for 2207. The end board must not have at least two interruptions.",
+            "Build a Dragon deck for 2207. The end board needs exactly one interruption or exactly three interruptions.",
+            "用2207组植物卡组，终场不要恰好两个阻抗。",
+        ):
+            with self.subTest(wording=wording):
+                parsed = self.interpret(wording)
+                self.assertIsNone(parsed["formal_request"])
+                self.assertTrue(parsed["unresolved"] or parsed["unsupported_for_construction"])
+                with self.assertRaises(ContractError):
+                    parse_construction_request(wording)
+        good = self.interpret("Build a deck based on Plant for 2207. One-card starter.")
+        self.assertEqual(good["formal_request"]["theme"], "plant")
+        for requested, theme in (("a Plant deck", "plant"), ("a deck", None)):
+            named = interpret_construction_request(f"Build {requested} for 2207. The end board must include Dragon A.",
+                                                   card_aliases={"Dragon A": 7})
+            self.assertEqual(named["formal_request"]["theme"], theme)
+            self.assertEqual(named["formal_request"]["play_constraints"]["endboard"]["cards"][0]["card_id"], 7)
+
+    def test_cli_card_names_collapse_alternate_prints_but_keep_ambiguous_rules_unresolved(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "cards.cdb"
+            with sqlite3.connect(path) as db:
+                db.executescript("CREATE TABLE datas(id INTEGER, alias INTEGER, type INTEGER);"
+                                 "CREATE TABLE texts(id INTEGER, name TEXT, desc TEXT);")
+                db.executemany("INSERT INTO datas VALUES(?,?,1)", [(1,0), (2,1), (3,0), (4,3)])
+                db.executemany("INSERT INTO texts VALUES(?,?,?)", [(1,"Plant A","same"),(2,"Plant A","same"),
+                                                                    (3,"Dragon B","first"),(4,"Dragon B","other")])
+            for name, expected in (("Plant A", 1), ("Dragon B", None)):
+                with self.subTest(name=name):
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        result = main(["construction-interpret", "--request",
+                                       f"Build a deck for 2207. The end board must include {name}.",
+                                       "--cards-db", str(path)])
+                    self.assertEqual(result, 0)
+                    self.assertEqual(json.loads(output.getvalue())["endboard"]["cards"][0]["card_id"], expected)
 
 
 class CourseConstructionRequestTests(unittest.TestCase):

@@ -982,8 +982,30 @@ class NativeRuleChecks:
             ids.update(key for key in prior_routes if isinstance(key, str))
         probes = [self._evidence(raw) for key in sorted(ids)
                   if (raw := self._read_receipt(key, binding)) is not None and self._current_card_sources(raw["result"])]
-        return dict(task_sha256=task.sha256, deck_sha256=deck_sha,
-                    native_rule_evidence=dict(authority="locked_period_core", receipts=probes))
+        evidence = dict(task_sha256=task.sha256, deck_sha256=deck_sha,
+                        native_rule_evidence=dict(authority="locked_period_core", receipts=probes))
+        board = task.goal.get("play_constraints", {}).get("endboard", {})
+        source = getattr(self.assets, "native_registration_source", None)
+        if (source is not None and any(p.get("opening_board") is not None for p in probes) and
+                (board.get("interruptions") or any(c.get("require_active_effect") for c in board.get("cards", ())))):
+            from .construction_inventory import InventoryDependencies
+            from .construction_static_rules import static_rule_specs
+            from .effect_mechanisms import MechanismCatalog
+            from .native_registrations import NativeRegistryError
+
+            codes = sorted(set(deck.main + deck.extra))
+            try:
+                declarations = source.for_cards(codes)
+            except NativeRegistryError as error:
+                evidence["rule_source_error"] = str(error)
+            else:
+                dependencies = InventoryDependencies(MechanismCatalog(self.assets, task.pool))
+                details, rules = {}, {}
+                for code, registered in declarations.items():
+                    specs, rules[str(code)] = static_rule_specs(self.assets, code, registered, dependencies)
+                    details[str(code)] = dict(effects=specs)
+                evidence.update(coverage_details=details, static_rules=rules)
+        return evidence
 
     def _current_card_sources(self, result):
         overrides = getattr(self.assets, "native_code_overrides", {})
