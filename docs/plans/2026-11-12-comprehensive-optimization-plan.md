@@ -112,6 +112,8 @@
 
 `2b9e910` 已把列分组接入 `solve_candidates`。本轮 5 项求解器回归全过，其中矩阵用例比较旧列装配、目标、上下界和跨区同名限制。现有跑分记录给出请求总耗时，仍缺同一真实请求在旧、新装配上的准备和求解分段对照。[求解入口](../../../worktrees/ygo-construction/_publish_20261030/src/ygo_kito/build_semantics.py#L381) · [定向复跑](../../../.cache/optimization-status-audit-20261128/construction-tests.log)
 
+2026-12-01 在锁定 WSL CPU 上用同一 2207 `baseline_off` 正式请求交替运行旧、新装配各三次。12,237 张候选卡对应 24,474 列、11,819 行和 48,961 个非零项。矩阵、目标、边界、最优值和输出牌表均一致。准备耗时中位数从 0.10267 秒降至 0.10024 秒，HiGHS 求解从 0.39052 秒变为 0.39936 秒，整次求解请求从 0.53900 秒变为 0.54594 秒。本次未测得整请求加速。定向求解回归 5 项通过。[同请求分段实测](../../../.cache/backend-closeout-20261201/order07/timing.json) · [求解回归](../../../.cache/backend-closeout-20261201/order07/targeted.log)
+
 <a id="task-08"></a>
 
 ### 08 · 轴匹配与并列计分
