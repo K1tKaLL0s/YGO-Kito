@@ -114,8 +114,8 @@ def _adapter(config, registry, assets, opponent, profile, seat, *, seed, directo
 
 
 def _freeze(config, output):
-    config = _freeze_randomness(config)
     bot = _load(config)
+    config = _freeze_randomness(config)
     assets, registry = _assets(config), _registry(config)
     audited = read_json(Path(bot["audit_path"]))
     qualifications = {}
@@ -191,10 +191,19 @@ def _verified_private_game(assets, directory, trace, row):
     _write(directory / "result.json", row)
 
 
-def run_host_bo3(config, output):
+def _verify_frozen_plan(current, previous):
+    if previous is None:
+        return
+    # Process concurrency changes only the scheduling of independent cases.
+    expected = {key: value for key, value in previous.items() if key != "worker_count"}
+    if digest(current) != digest(expected):
+        raise ContractError("current resources or case configuration differ from the frozen plan")
+
+
+def run_host_bo3(config, output, *, frozen_plan=None):
     """Run the pinned executor on each effective deck chosen by the host match."""
-    config = _freeze_randomness(config)
     _load(config)
+    config = _freeze_randomness(config)
     if len(config["opponents"]) != 1:
         raise ContractError("host BO3 requires one explicit locked Ice executor")
     opponent, = config["opponents"]
@@ -207,11 +216,18 @@ def run_host_bo3(config, output):
     players = (MatchParticipant("actor", DeckParts.from_dict(config["actor"]["deck"])),
                MatchParticipant(bot_id, initial))
     state = MatchState("external-ice-host-bo3", players, rules, {"period": assets.period_context}, "actor")
-    output.mkdir(parents=True, exist_ok=False)
-    _write(output/"plan.json", {"period": assets.period_context, "ice_pin": list(PINS["ice"]), "executor": opponent["executor_id"],
+    initial_driver = _adapter(config, registry, assets, opponent, _profile(config, opponent, 0, assets),
+                              0, seed=config["seeds"][0], directory=output)
+    plan = {"kind": "locked-ice-windbot-host-bo3-v1", "config": config,
+           "native_receipt_sha256": digest(assets.receipt), "actor_policy_sha256": file_sha(ROOT / "src/ygo_kito/effect_duel.py"),
+           "driver_implementation_sha256": initial_driver.binding["driver_implementation_sha256"],
+           "period": assets.period_context, "ice_pin": list(PINS["ice"]), "executor": opponent["executor_id"],
            "source_audit_sha256": config["bot_runtime"]["audit_sha256"], "participants": [p.deck.to_dict() for p in players],
            "seeds": config["seeds"][:3], "case_randomness": config["case_randomness"][:3],
-           "side_policy": "first stock-preserving host change"})
+           "side_policy": "first stock-preserving host change"}
+    _verify_frozen_plan(plan, frozen_plan)
+    output.mkdir(parents=True, exist_ok=False)
+    _write(output/"plan.json", plan)
     games = []
 
     def bot_side(request):
@@ -232,9 +248,13 @@ def run_host_bo3(config, output):
                            seed=config["seeds"][spec.game_number-1], directory=directory)
         if adapter.binding["opponent_deck_sha256"] != digest(deck.to_dict()):
             raise ContractError("Ice execution was bound to a different effective deck")
-        trace, row = _game(config, opponent, config["seeds"][spec.game_number-1], actor_seat, assets, adapter)
-        row.update(game_number=spec.game_number, effective_deck=deck.to_dict())
-        _verified_private_game(assets, directory, trace, row)
+        try:
+            trace, row = _game(config, opponent, config["seeds"][spec.game_number-1], actor_seat, assets, adapter)
+            row.update(game_number=spec.game_number, effective_deck=deck.to_dict())
+            _verified_private_game(assets, directory, trace, row)
+        except Exception as error:
+            _write(directory / "anomaly.json", {"type": type(error).__name__, "message": str(error)})
+            raise
         games.append(row)
         return GameResult(spec.game_number, row["outcome"]["winner"], row["first_core_seat"], True,
                           "locked-native-ice", row["game_seconds"], row["native_decisions"])
@@ -315,13 +335,14 @@ def _attempt(case, *, output, plan_path, seconds, cancellation):
     return row
 
 
-def run_baseline(config, output, *, workers=1):
+def run_baseline(config, output, *, workers=1, frozen_plan=None):
     """Freeze all cases, execute each in an owned process, and retain every outcome."""
     integer(workers, "concurrent isolated native processes", 1, 8)
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     started = time.monotonic()
     plan = _freeze(config, output)
+    _verify_frozen_plan(plan, frozen_plan)
     plan["worker_count"] = workers
     plan_path = output / "frozen-plan.json"
     _write(plan_path, plan)
