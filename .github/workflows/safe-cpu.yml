@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   cpu-contracts:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 25
     env:
       OMP_NUM_THREADS: "2"

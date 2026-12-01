@@ -62,8 +62,14 @@ def _launch_command(command):
     for key in ("CUDA_VISIBLE_DEVICES", "CUBLAS_WORKSPACE_CONFIG"):
         if key in os.environ:
             environment[key] = os.environ[key]
+    ld_paths = []
     if Path("/usr/lib/wsl/lib/libcuda.so.1").exists():
-        environment["LD_LIBRARY_PATH"] = "/usr/lib/wsl/lib"
+        ld_paths.append("/usr/lib/wsl/lib")
+    base_lib = Path(sys.base_prefix) / "lib"
+    if base_lib.is_dir():
+        ld_paths.append(str(base_lib))
+    if ld_paths:
+        environment["LD_LIBRARY_PATH"] = ":".join(dict.fromkeys(ld_paths))
     for key, value in environment.items():
         args.extend(("--setenv", key, value))
     return [*args, "--", *command], None, "bubblewrap"
