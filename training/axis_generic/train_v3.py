@@ -141,28 +141,44 @@ def predict_saved(trainer,records,*,max_axis_queries=1000000):
     try:
         with torch.no_grad():
             output = trainer.model(batch)
-            scores = []
-            for start in range(0,len(queries),32):
-                scores.extend(trainer.model.score_queries(output,batch,queries[start:start+32]))
-            for (_,task,_,_),score,(rid,key) in zip(queries,scores,keys):
-                saved[rid]['raw'][key] = TASK_DOMAINS[task][int(score.argmax())] if task in CATEGORY_COORDINATES else float(score.sigmoid())
-                saved[rid]['probabilities'][key] = ({k:float(v) for k,v in zip(TASK_DOMAINS[task],score.softmax(-1))}
-                    if task in CATEGORY_COORDINATES else float(score.sigmoid()))
             # Decode all natural candidates over the full observable member
             # domain. Annotation coordinates never restrict candidate recall.
-            for b,(row,domain) in enumerate(zip(records,domains)):
+            member_logits = []
+            for b,domain in enumerate(domains):
                 for axis in domain['axes']:
-                    selected = []
-                    member_probabilities = {}
                     members = domain['members']
                     for start in range(0,len(members),32):
                         block = members[start:start+32]
                         logits = trainer.model.score_queries(output,batch,[(b,'axis_membership',(axis,m),'member') for m in block])
-                        member_probabilities.update({m:float(score.sigmoid()) for m,score in zip(block,logits)})
-                        selected.extend(m for m,score in zip(block,logits) if float(score.sigmoid())>=.5)
+                        member_logits.append(torch.stack(logits).reshape(-1))
+            member_scores = torch.cat(member_logits).sigmoid().cpu().tolist() if member_logits else []
+            cursor = 0
+            for row,domain in zip(records,domains):
+                members = domain['members']
+                for axis in domain['axes']:
+                    end = cursor + len(members)
+                    member_probabilities = dict(zip(members, member_scores[cursor:end], strict=True))
+                    cursor = end
                     saved[row['record_id']]['axis_probabilities'][axis] = member_probabilities
+                    selected = [m for m, prob in member_probabilities.items() if prob >= .5]
                     if len(selected)>1:
                         saved[row['record_id']]['axes']['raw'].append(dict(candidate_ref=axis,members=sorted(selected)))
+            other_queries = [q for q in queries if q[1] != 'axis_membership']
+            scores = (score for start in range(0,len(other_queries),32)
+                      for score in trainer.model.score_queries(output,batch,other_queries[start:start+32]))
+            for (_,task,subject,_),(rid,key) in zip(queries,keys):
+                if task == 'axis_membership':
+                    axis, member = subject
+                    raw = probabilities = saved[rid]['axis_probabilities'][axis][member]
+                else:
+                    score = next(scores)
+                    if task in CATEGORY_COORDINATES:
+                        raw = TASK_DOMAINS[task][int(score.argmax())]
+                        probabilities = dict(zip(TASK_DOMAINS[task], score.softmax(-1).tolist()))
+                    else:
+                        raw = probabilities = float(score.sigmoid())
+                saved[rid]['raw'][key] = raw
+                saved[rid]['probabilities'][key] = probabilities
     finally:
         trainer.model.train(was_training)
     return saved

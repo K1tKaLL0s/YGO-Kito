@@ -169,6 +169,36 @@ class WorkflowTests(unittest.TestCase):
             self.assertTrue(value["probabilities"])
             self.assertIn("axis_probabilities",value)
 
+    def test_member_probabilities_drive_threshold_and_order_across_records(self):
+        import torch
+        from ygo_kito.multifactor.task_queries import observation_view, query_domain
+        trainer = make()
+        domain = query_domain(*observation_view(record()))
+        axis_ref = domain["axes"][0]
+        labels = [("axis_membership", (axis_ref, "card:1"), "member", 1)]
+        samples = [record(labels,name="left"), record(labels,name="right")]
+        queried = []
+        def score_queries(output, batch, queries):
+            queried.extend(queries)
+            logits = {"card:1": 0., "card:2": 1., "card:3": -1.}
+            return [torch.tensor(logits.get(member, -1.) * (1 if row == 0 else -1))
+                    for row, _, (_, member), _ in queries]
+        with runner_module() as runner, patch.object(trainer.model, "score_queries", side_effect=score_queries):
+            saved = runner.predict_saved(trainer, samples)
+        self.assertEqual(len(queried), len(samples) * len(domain["axes"]) * len(domain["members"]))
+        for i, row in enumerate(samples):
+            result = saved[row["record_id"]]
+            self.assertTrue(result["axis_probabilities"])
+            key = query_key("axis_membership", (axis_ref, "card:1"), "member")
+            self.assertEqual(result["raw"][key], result["axis_probabilities"][axis_ref]["card:1"])
+            self.assertEqual(result["probabilities"][key], result["raw"][key])
+            emitted = {a["candidate_ref"]: a["members"] for a in result["axes"]["raw"]}
+            for axis, probabilities in result["axis_probabilities"].items():
+                self.assertEqual(probabilities["card:1"], .5)
+                self.assertEqual(probabilities["card:2"] > .5, i == 0)
+                selected = sorted(m for m, p in probabilities.items() if p >= .5)
+                self.assertEqual(emitted.get(axis, []), selected if len(selected) > 1 else [])
+
     def test_categorical_calibration_keeps_probabilities_and_rejects_missing_class(self):
         records=[];predictions={}
         labels=("open","conditional","closed")
