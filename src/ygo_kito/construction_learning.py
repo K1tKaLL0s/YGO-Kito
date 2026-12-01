@@ -155,13 +155,19 @@ def cycle_pairs(task,result,*,limit=8, _comparisons=None):
     return selected if _comparisons is not None else deepcopy(selected)
 
 
-def consume_optimizer_slice(course, result, *, pause_requested=lambda:False, status=None):
+def consume_optimizer_slice(course, result, *, pause_requested=lambda:False, status=None, inventories=None):
     """Future authorized training consumes strict pre-CB iteration evidence."""
-    from .semantic_training import supervision_projection
-    from .semantic_training import SOURCE
-    from .build_semantics import proof
     task = course._task()
-    pairs = cycle_pairs(task, result)
+    pair_input = result
+    if inventories:
+        phases = []
+        for phase in result.get('phases', ()):
+            rows = inventories.get(phase.get('optimization_iteration'))
+            if rows is not None and phase.get('role') == 'build_optimizer':
+                phase = dict(phase, stage_3=dict(phase.get('stage_3', {}), learning_candidates=rows))
+            phases.append(phase)
+        pair_input = dict(result, phases=phases)
+    pairs = cycle_pairs(task, pair_input)
     strict_count = len(pairs) if pairs else strict_pair_count(task, result)
     receipt = dict(iterations=(result.get('continuation') or {}).get('iteration', 0),
         eligible_pairs=strict_count, updates_before=course.models.builder.updates['build_optimizer'],
@@ -175,6 +181,47 @@ def consume_optimizer_slice(course, result, *, pause_requested=lambda:False, sta
         if pause_requested(): receipt['status'] = 'user_paused_before_learning'
         receipt['updates_after'] = course.models.builder.updates['build_optimizer']
         return receipt
+    receipt.update(_consume_pairs(course, task, pairs))
+    if status is not None: status('optimizer_construction_slice_learning', **receipt)
+    return receipt
+
+
+def consume_revision_preference(course, verification, incumbent):
+    """Consume a completed, prospectively partitioned comparison of the active revision."""
+    from .build_feedback import SOURCE as paired_source, validate_comparison
+    from .construction_progress import FEEDBACK_HARD_CHECK_VERSION
+    comparison = (verification or {}).get('comparison')
+    if not comparison:
+        return {'status': 'no_completed_feedback_comparison'}
+    task = course._task()
+    candidates = validate_comparison(task, course.assets, comparison)
+    if comparison['plan']['purpose'] != 'construction_train':
+        raise ContractError('held-out feedback comparison cannot train the optimizer')
+    hard_check = verification.get('hard_check') or {}
+    active, revised = (digest(deck.to_dict()) for deck in candidates)
+    if (active != digest(incumbent.to_dict()) or verification.get('active_deck_sha256') != active
+            or verification.get('revised_deck_sha256') != revised or hard_check.get('deck_sha256') != revised
+            or hard_check.get('task_sha256') != task.sha256 or hard_check.get('passed') is not True
+            or hard_check.get('version') != FEEDBACK_HARD_CHECK_VERSION):
+        raise ContractError('feedback comparison differs from the active and hard-checked revision')
+    winner = comparison['preferred_index']
+    if winner is None:
+        return {'status': 'no_strict_feedback_preference'}
+    if task.goal['kind'] != 'deck_constraints' or 'route_goal' in task.goal:
+        return {'status': 'requires_bound_goal_evidence_for_both_decks'}
+    if (course.root / 'pause.request').exists():
+        return {'status': 'user_paused_before_learning'}
+    loser = 1 - winner
+    scores = comparison['mean_scores']
+    pair = dict(better=candidates[winner].to_dict(), worse=candidates[loser].to_dict(),
+                better_value=scores[winner], worse_value=scores[loser], source=paired_source,
+                hard_constraints_checked=True, evidence=comparison)
+    return _consume_pairs(course, task, [pair])
+
+
+def _consume_pairs(course, task, pairs):
+    from .semantic_training import SOURCE, supervision_projection
+    from .build_semantics import proof
     decks={digest(pair[key]):DeckParts.from_dict(pair[key]) for pair in pairs for key in ('better','worse')}
     goals=[dict(deck=deck.to_dict(),label=1.,source='pinned_catalog_constraint_check',evidence=proof(task,deck,course.assets)) for deck in decks.values()]
     data = dict(source=SOURCE, purpose='train', task_sha256=task.sha256, goals=goals, pairs=pairs,
@@ -189,9 +236,8 @@ def consume_optimizer_slice(course, result, *, pause_requested=lambda:False, sta
     course.data_index.ingest_construction(dataset_id, artifact_id, task, course.assets, data, seeds=supervision_seeds(data))
     if not any(r['feedback_id'] == artifact_id for r in course.feedback.consumed):
         course.apply_feedback(artifact_id, artifact_id, kind='construction', task=task, roles=('build_optimizer',))
-    receipt.update(status='consumed', feedback_id=artifact_id,
-        updates_after=course.models.builder.updates['build_optimizer'])
+    receipt = dict(status='consumed', feedback_id=artifact_id,
+                   updates_after=course.models.builder.updates['build_optimizer'])
     receipt['consumption'] = [deepcopy(r) for r in course.feedback.consumed if r['feedback_id'] == artifact_id and r['role'] == 'build_optimizer']
     if not receipt['consumption']: raise ContractError('optimizer slice has no consumption receipt')
-    if status is not None: status('optimizer_construction_slice_learning', **receipt)
     return receipt

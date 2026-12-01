@@ -97,6 +97,7 @@ def validate(task,assets,data,*,for_training=True):
             validate_pair(task,pair)
             continue
         from .model_build_feedback import SOURCE as model_source,validate_model_comparison
+        from .build_feedback import SOURCE as paired_source, validate_comparison
         from .model_auxiliary import SOURCES as auxiliary_sources,validate_auxiliary_comparison
         if pair['source'] in auxiliary_sources:
             comparison=pair.get('evidence');candidates=validate_auxiliary_comparison(task,assets,comparison)
@@ -105,8 +106,10 @@ def validate(task,assets,data,*,for_training=True):
                     pair['hard_constraints_checked'] is not True or better!=candidates[preferred] or worse!=candidates[1-preferred] or
                     pair['better_value']!=1. or pair['worse_value']!=0.):
                 raise ContractError('Auxiliary rank must follow the actual paired goal evidence; 1/0 encodes order only')
-        elif pair['source']==model_source:
-            comparison=pair.get('evidence');candidates=validate_model_comparison(task,assets,comparison)
+        elif pair['source'] in (model_source, paired_source):
+            comparison=pair.get('evidence')
+            validate_evidence = validate_model_comparison if pair['source'] == model_source else validate_comparison
+            candidates=validate_evidence(task,assets,comparison)
             preferred=comparison['preferred_index']
             if (preferred is None or comparison['plan']['purpose']!='construction_train' or
                     pair['hard_constraints_checked'] is not True or better!=candidates[preferred] or worse!=candidates[1-preferred] or

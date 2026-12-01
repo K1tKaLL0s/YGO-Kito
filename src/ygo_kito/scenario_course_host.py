@@ -432,7 +432,7 @@ class ScenarioCourseHost:
         if feedback is not None:
             # Actual-duel feedback enters the course here; a pending verification
             # left by an earlier invocation resumes from its own durable record.
-            course.queue_feedback_revision(feedback)
+            course.queue_feedback_revision(feedback, learn_preference=purpose == "train")
         if progress is not None:
             progress({"kind": "scenario-course-host-run", "status": "running", "native_executed": None,
                 "csharp_executed": None, "formal_training_success_verified": False, "host_config_sha256": self.spec_sha256})

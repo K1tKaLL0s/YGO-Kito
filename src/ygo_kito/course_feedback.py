@@ -154,10 +154,16 @@ class CourseFeedbackUpdater:
             raise ContractError("optimizer requires actual strict comparison labels; goal-only data cannot update it")
         request={"kind":"indexed_semantic_construction","task_sha256":task.sha256}
         request_sha,keys=self._prepare(feedback_id,artifact,request,roles)
+        from .build_feedback import SOURCE as rule_comparison
+        sources = {p["source"] for p in artifact["payload"]["pairs"]}
+        optimizer_label = "explicit_catalog_constraints_and_user_preferences_not_strength"
+        if rule_comparison in sources:
+            optimizer_label = "paired_frozen_rule_driver_feedback_revision"
+        elif "real_core_paired_frozen_neural_audited_bot_v1" in sources:
+            optimizer_label = "actual_frozen_model_paired_training_signal_not_acceptance"
         return [self._step(feedback_id,artifact,request_sha,keys[role],role,
             lambda role=role:construction_loss(role,self._loss_context(role),self.models.builder,task,artifact["payload"],data_admission=admission),
-            label_source=("actual_frozen_model_paired_training_signal_not_acceptance" if role=="build_optimizer" and
-                          any(p['source']=="real_core_paired_frozen_neural_audited_bot_v1" for p in artifact['payload']['pairs']) else
+            label_source=(optimizer_label if role=="build_optimizer" else
                           "explicit_catalog_constraints_and_user_preferences_not_strength")) for role in roles]
 
     def apply_coordinator(self,feedback_id,artifact_id,examples):

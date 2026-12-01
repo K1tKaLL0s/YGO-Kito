@@ -504,12 +504,19 @@ class ScenarioCourse:
             if selected.get('status') != 'model_selected_task':
                 raise ContractError('no model-selected original construction task')
             self.selection = selected
+        inventories = {}
+        def retain_candidates(stage):
+            rows = stage['stage_3'].get('learning_candidates', ())
+            if rows:
+                inventories[stage['iteration']] = rows
         result = kernel.run_selected(self.selection, feedback=feedback, base=self.deck,
-            basic_cb_enabled=True, pause_requested=lambda: (self.root / 'pause.request').exists())
+            basic_cb_enabled=True, pause_requested=lambda: (self.root / 'pause.request').exists(),
+            **({'_on_stage3_complete': retain_candidates} if learn else {}))
+        if learn:
+            from .construction_learning import consume_optimizer_slice
+            consume_optimizer_slice(self, result, inventories=inventories,
+                                    pause_requested=lambda: (self.root / 'pause.request').exists())
         if not completed(result):
-            if learn:
-                from .construction_learning import consume_optimizer_slice
-                consume_optimizer_slice(self,result,pause_requested=lambda:(self.root/'pause.request').exists())
             from .construction_progress import ConstructionSuspended, construction_report
             self.construction = deepcopy(construction_report(result))
             self.desired = 'paused'
@@ -540,7 +547,7 @@ class ScenarioCourse:
         os.replace(temporary, path)
 
     def queue_feedback_revision(self, feedback, *, opponent_bot_id=None, seeds=(7, 24), seconds=120.,
-                                basic_cb_enabled=True):
+                                basic_cb_enabled=True, learn_preference=False):
         """Queue an actual-duel feedback revision for the next clean run boundary."""
         if getattr(self, "pending", None) is not None:
             raise ContractError("feedback revision requires a closed match boundary")
@@ -575,7 +582,7 @@ class ScenarioCourse:
             "course_binding_sha256": digest(self.binding), "status": "queued",
             "feedback": deepcopy(bound), "opponent_bot_id": opponent_bot_id,
             "seeds": list(seeds), "seconds": seconds, "basic_cb_enabled": bool(basic_cb_enabled),
-            "attempts": 0, "queued_revision": self.revision,
+            "learn_preference": learn_preference, "attempts": 0, "queued_revision": self.revision,
             "incumbent_deck_sha256": incumbent}
         if existing is not None:
             record["previous"] = {key: deepcopy(existing.get(key)) for key in
@@ -610,7 +617,8 @@ class ScenarioCourse:
             opponent_bot_id=record.get("opponent_bot_id"),
             seeds=tuple(record.get("seeds") or (7, 24)),
             seconds=record.get("seconds", 120.),
-            basic_cb_enabled=bool(record.get("basic_cb_enabled", True)))
+            basic_cb_enabled=bool(record.get("basic_cb_enabled", True)),
+            learn_preference=record.get("learn_preference", False))
         comparison = result.get("feedback_duel_comparison") or {}
         pending = (result.get("stop_reason") == "feedback_duel_comparison_pending"
                    or comparison.get("status") == "pending_verification")
@@ -627,7 +635,7 @@ class ScenarioCourse:
             verification=({key: deepcopy(comparison.get(key)) for key in
                 ("kind", "status", "adopt", "reason", "stage", "message", "static_scoring_calls")
                 if key in comparison} if comparison else None),
-            updated_revision=self.revision)
+            optimizer_learning=deepcopy(result.get("optimizer_learning")), updated_revision=self.revision)
         self._write_feedback_revision(record)
         self.events.append(dict(kind="post_admission_feedback_" + record["status"],
             status=record["status"], stop_reason=record.get("stop_reason"),
@@ -653,7 +661,7 @@ class ScenarioCourse:
         return dict(record=self.feedback_revision_record(), result=result)
 
     def revise_deck_from_feedback(self, feedback, *, opponent_bot_id=None, seeds=(7, 24), seconds=120.,
-                                  basic_cb_enabled=True, basic_cb_verifier=None):
+                                  basic_cb_enabled=True, basic_cb_verifier=None, learn_preference=False):
         """Revise an already-admitted deck via hard check + targeted verification (0 static scoring)."""
         if getattr(self, "pending", None) is not None:
             raise ContractError("post-admission feedback revision requires a closed match boundary")
@@ -665,10 +673,14 @@ class ScenarioCourse:
         from .construction_progress import feedback_hard_check
         kernel = self.models.kernel
         stage = self.stage()
-        choices = sorted(i for i, b in self.bots.items() if b["stage"] == stage and b["purpose"] == "validation")
+        partition = "train" if learn_preference else "validation"
+        choices = sorted(i for i, b in self.bots.items() if b["stage"] == stage and b["purpose"] == partition)
         if not choices:
-            choices = sorted(i for i, b in self.bots.items() if b["purpose"] in ("validation", "train"))
+            choices = sorted(i for i, b in self.bots.items() if b["purpose"] == partition or
+                             (not learn_preference and b["purpose"] == "train"))
         bot_id = opponent_bot_id if opponent_bot_id is not None else (choices[0] if choices else None)
+        if learn_preference and bot_id is not None and self.bots[bot_id]["purpose"] != "train":
+            raise ContractError("optimizer feedback comparison requires a training-partition opponent")
         opponent_deck = self.bots[bot_id]["deck"] if bot_id is not None else None
         feedback_items = list(feedback) if isinstance(feedback, (list, tuple)) else [feedback]
         duel_verifier = None
@@ -677,7 +689,8 @@ class ScenarioCourse:
                 with self._frozen():
                     return compare_feedback_revision(
                         task, assets, active_deck, revised_deck, opponent_deck,
-                        seeds=seeds, purpose="construction_validation", seconds=seconds, hard_check=hard_check,
+                        seeds=seeds, purpose="construction_train" if learn_preference else "construction_validation",
+                        seconds=seconds, hard_check=hard_check,
                     )
         result = kernel.run_selected(
             self.selection, optimization_feedback=feedback_items, base=self.deck,
@@ -690,6 +703,10 @@ class ScenarioCourse:
             cb.get("inference_completed") is True and cb.get("status") == "routes_inferred" and bool(cb.get("routes"))
         )
         duel_cmp = result.get("feedback_duel_comparison")
+        learning = None
+        if learn_preference:
+            from .construction_learning import consume_revision_preference
+            learning = consume_revision_preference(self, duel_cmp, self.deck)
         duel_ok = duel_cmp is None or duel_cmp.get("adopt") is True
         adopted = bool(result.get("construction_passed") and result.get("best") and duel_ok and cb_ok)
         if adopted:
@@ -723,6 +740,7 @@ class ScenarioCourse:
             static_scoring_calls=result.get("static_scoring_calls", 0),
             feedback_hard_check=result.get("feedback_hard_check"),
             feedback_duel_comparison=duel_cmp,
+            optimizer_learning=learning,
             result=result,
         )
 
@@ -1033,7 +1051,7 @@ class ScenarioCourse:
             attached_usage = None
             if kind == "construction":
                 effective_roles = roles if roles is not None else ("build_goal", "build_optimizer")
-                if "build_optimizer" in effective_roles:
+                if "build_optimizer" in effective_roles and self.deck is not None:
                     from .duel_usage import construction_card_use
                     attached_usage = construction_card_use((receipt for match in self.records for receipt in match["receipts"]),
                                                            digest(self.deck.to_dict()))
@@ -1048,7 +1066,8 @@ class ScenarioCourse:
             event = {"kind": "indexed_feedback_applied", "feedback_id": feedback_id,
                      "artifact_id": artifact_id, "quality_inferred_from_single_duel": False}
             if attached_usage is not None:
-                result = dict(result, duel_card_use=attached_usage)
+                result = (dict(result, duel_card_use=attached_usage) if isinstance(result, dict)
+                          else {"consumption": result, "duel_card_use": attached_usage})
                 event["duel_card_use"] = attached_usage
             self.events.append(event)
             self.active_seconds += time.monotonic()-started

@@ -140,5 +140,100 @@ class ConstructionSelectionTests(unittest.TestCase):
         consume_optimizer_slice(course,result)
         self.assertEqual(len(consumed),1);self.assertEqual(admitted[0],admitted[1])
 
+        # The live controller compacts its phase after calling the stage-3 hook.
+        compact = dict(phases=[dict(role='build_optimizer', optimization_iteration=1,
+                                    stage_3={'status': 'completed'})])
+        receipt = consume_optimizer_slice(course, compact, inventories={1: fill['learning_candidates']})
+        self.assertEqual(receipt['status'], 'consumed')
+        self.assertNotIn('learning_candidates', compact['phases'][0]['stage_3'])
+
+    def test_revision_preference_indexes_only_bound_training_comparisons(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock, patch
+        from ygo_kito.build_feedback import compare_feedback_revision
+        from ygo_kito.construction_learning import consume_revision_preference
+        from ygo_kito.data_isolation import DataIndex
+        from ygo_kito.scenario_course import ScenarioCourse
+        from ygo_kito.validation import ContractError
+
+        task, assets, decks, _ = functional_fill()
+        active, revised = decks[:2]
+        def synthetic_game(root, profile, *, replay=None, **kwargs):
+            if replay is not None:
+                return {"replay_verified": True}, replay
+            winner = int(profile["decks"][1] == list(revised.main))
+            return {"decisions": 1}, {"outcome": {"winner": winner, "reason_code": 1},
+                                      "events": [{"kind": 5}], "turns": 1}
+
+        with TemporaryDirectory() as directory, patch("ygo_kito.build_feedback.run_effect_duel", synthetic_game):
+            assets.root = Path(directory)
+            course = ScenarioCourse.__new__(ScenarioCourse)
+            course.root = Path(directory)
+            course.assets, course._task = assets, lambda: task
+            course.config = {"course_id": "revision-contract"}
+            course.data_index = DataIndex(course.root / "index")
+            course.models = SimpleNamespace(builder=SimpleNamespace(updates={"build_optimizer": 0}))
+            course.deck, course.records, course.events = active, [], []
+            course.active_seconds, course.save = 0., Mock()
+            course.pending = course.frozen_evaluation = None
+            consumed = []
+            def consume(fid, aid, bound_task, *, roles):
+                artifact = course.data_index.artifact(aid, for_training=True)
+                self.assertEqual(roles, ("build_optimizer",))
+                self.assertEqual(artifact["payload"]["pairs"][0]["better"], revised.to_dict())
+                consumed.append({"feedback_id": fid, "role": roles[0]})
+                return list(consumed)
+            course.feedback = SimpleNamespace(consumed=consumed, apply_construction=consume)
+            def compare(purpose):
+                return compare_feedback_revision(task, assets, active, revised, decks[2], purpose=purpose)
+            with self.assertRaisesRegex(ContractError, "held-out"):
+                consume_revision_preference(course, compare("construction_validation"), active)
+            self.assertEqual(consume_revision_preference(course, {}, active)["status"],
+                             "no_completed_feedback_comparison")
+            comparison = compare("construction_train")
+            with self.assertRaisesRegex(ContractError, "hard-checked revision"):
+                consume_revision_preference(course, comparison, revised)
+            for _ in range(2):
+                receipt = consume_revision_preference(course, comparison, active)
+                self.assertEqual(receipt["status"], "consumed")
+            self.assertEqual(len(consumed), 1)
+            self.assertEqual(course.events[0]["duel_card_use"]["completed_games"], 0)
+
+            from contextlib import nullcontext
+            course.selection, course.construction = {"id": "fixture"}, {"admitted": True}
+            course.stage, course._frozen = lambda: "bots-bo1", nullcontext
+            course.bots = {"training-bot": {"stage": "bots-bo1", "purpose": "train", "deck": decks[2]},
+                           "held-out-bot": {"stage": "bots-bo1", "purpose": "validation", "deck": decks[3]}}
+            course.rules = SimpleNamespace(validate=lambda deck: assets.validate(task, deck))
+            def run_selected(selection, *, feedback_duel_verifier, **kwargs):
+                check = feedback_duel_verifier(task, assets, active, revised)
+                return {"feedback_duel_comparison": check, "construction_passed": True,
+                        "best": {"deck": revised.to_dict()}}
+            course.models.kernel = SimpleNamespace(run_selected=run_selected)
+            with self.assertRaisesRegex(ContractError, "training-partition opponent"):
+                course.revise_deck_from_feedback({}, opponent_bot_id="held-out-bot", learn_preference=True)
+            revision = course.revise_deck_from_feedback({}, learn_preference=True, basic_cb_enabled=False)
+            self.assertTrue(revision["adopted"])
+            self.assertEqual(revision["optimizer_learning"]["feedback_id"], receipt["feedback_id"])
+            self.assertEqual(len(consumed), 1)
+
+    def test_feedback_before_first_admission_has_no_active_deck(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock
+        from ygo_kito.scenario_course import ScenarioCourse
+        with TemporaryDirectory() as directory:
+            course = ScenarioCourse.__new__(ScenarioCourse)
+            course.deck = course.pending = course.frozen_evaluation = None
+            course.root, course.events, course.save = Path(directory), [], Mock()
+            course.active_seconds = 0.
+            course.feedback = Mock()
+            course.feedback.apply_construction.return_value = [{"role": "build_optimizer"}]
+            result = course.apply_feedback("slice", "slice", kind="construction", task=object(),
+                                           roles=("build_optimizer",))
+            self.assertEqual(result, [{"role": "build_optimizer"}])
+            self.assertFalse((course.root / "feedback-in-flight.json").exists())
+
 
 if __name__=='__main__':unittest.main()
