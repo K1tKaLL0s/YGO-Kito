@@ -16,9 +16,11 @@ import hashlib
 import io
 import json
 import math
+import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -132,6 +134,47 @@ def validate_lock(lock):
     return deepcopy(lock)
 
 
+def _verify_open_tree(root, source):
+    """Hash each registered regular file via its verified directory on POSIX."""
+    expected = {f["path"]: f for f in source["files"]}
+    withheld = {f["path"] for f in source["withheld_binary_resources"]}
+    total = 0
+    def unreadable(error):
+        raise ContractError("bot source tree cannot be read") from error
+
+    for base, dirs, files, fd in os.fwalk(root, follow_symlinks=False, onerror=unreadable):
+        dirs[:] = [name for name in dirs if name != ".git"]
+        if any(stat.S_ISLNK(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode) for name in dirs):
+            raise ContractError("bot source directory symlinks are unsupported")
+        prefix = os.path.relpath(base, root)
+        for name in files:
+            if name == ".git":
+                continue
+            rel = name if prefix == "." else prefix + "/" + name
+            if rel in withheld and rel not in expected:
+                if not stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                    raise ContractError("withheld bot resource is not a regular file: " + rel)
+                continue
+            entry = expected.pop(rel, None)
+            if entry is None:
+                raise ContractError("source file set differs; no silent source/Executor omission")
+            try:
+                handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                with os.fdopen(handle, "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_size != entry["bytes"]:
+                        raise ContractError("source byte identity differs: " + rel)
+                    raw = stream.read(entry["bytes"] + 1)
+            except OSError as error:
+                raise ContractError("bot source symlink or unreadable file: " + rel) from error
+            if not _check_bytes(raw, entry):
+                raise ContractError("source byte identity differs: " + rel)
+            total += len(raw)
+    if expected:
+        raise ContractError("source file set differs; no silent source/Executor omission")
+    return total
+
+
 def verify_sources(lock, roots):
     lock = validate_lock(lock)
     if set(roots) != set(PINS):
@@ -139,6 +182,9 @@ def verify_sources(lock, roots):
     total = 0
     for source in lock["sources"]:
         root = Path(roots[source["source_id"]]).resolve()
+        if os.open in os.supports_dir_fd and hasattr(os, "fwalk") and hasattr(os, "O_NOFOLLOW"):
+            total += _verify_open_tree(root, source)
+            continue
         expected = {f["path"] for f in source["files"]}
         actual = {p.relative_to(root).as_posix() for p in root.rglob("*")
                   if p.is_file() and ".git" not in p.relative_to(root).parts}

@@ -1,4 +1,5 @@
 """Isolated inert package files; never edits production source or imports them."""
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -38,6 +39,22 @@ class ImplementationIdentityTests(unittest.TestCase):
         assert_source_tree(self.root,expected)
         (self.root/'linked.py').symlink_to(self.root/'left/codec.py')
         with self.assertRaises(ContractError):source_tree_snapshot(self.root)
+
+    def test_large_tree_verifies_content_with_unchanged_size_and_timestamp(self):
+        for i in range(24):
+            (self.root / f"mod{i}.py").write_bytes(b"#x")
+        file = self.root / "mod11.py"
+        expected = source_tree_snapshot(self.root)
+        stat = file.stat()
+        file.write_bytes(b"#y")
+        os.utime(file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        with self.assertRaises(ContractError):
+            assert_source_tree(self.root, expected)
+        file.write_bytes(b"#x")
+        assert_source_tree(self.root, expected)
+        (self.root / "linked_dir").symlink_to(self.root / "left", target_is_directory=True)
+        with self.assertRaises(ContractError):
+            assert_source_tree(self.root, expected)
 
 
 if __name__=='__main__':unittest.main()
