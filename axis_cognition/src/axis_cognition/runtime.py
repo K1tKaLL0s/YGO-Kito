@@ -506,6 +506,7 @@ class AxisCognitionRuntime:
         use_cache: bool = False,
         catalog: Any = None,
         assets: Any = None,
+        include_natural_candidates: bool = False,
     ) -> dict[str, Any]:
         """Run proposer + calibrated Plan C scorer (or Plan A fallback) on `deck_counts`.
 
@@ -576,6 +577,10 @@ class AxisCognitionRuntime:
             "banlist_section": public_sec,
             "emitted_axes": emitted_axes,
             "candidates": topk_cands,
+            **({"natural_candidates": [
+                {"candidate_id": c.candidate_id, "members": list(c.members)}
+                for c in prop["candidates"]
+            ]} if include_natural_candidates else {}),
             "standalone_generics": list(prop.get("standalone_generics") or ()),
             "summon_procedures": summon_procs,
             "cross_effect_links": cross_links,
