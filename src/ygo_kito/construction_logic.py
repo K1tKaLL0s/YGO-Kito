@@ -324,6 +324,8 @@ class ConstructionSession:
             expected = validate_construction_request(construction_request)
             if request != expected["text"]:
                 raise ContractError("structured construction request differs from user wording")
+            if task.goal.get("play_constraints") != expected.get("play_constraints"):
+                raise ContractError("formal task differs from the original play constraints")
             self.construction_request = expected
         self._task = task.to_dict()
         self.task_sha256 = task.sha256

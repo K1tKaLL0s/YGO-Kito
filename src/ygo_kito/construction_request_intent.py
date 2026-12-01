@@ -5,7 +5,8 @@ import unicodedata
 
 from .build_intent import DEFAULT_LEXICON, classify_build_intent
 from .course_construction_request import (
-    _NEGATED_BUILD, _PERIOD_PATTERNS, _checked_text, parse_construction_request,
+    _CARD_COUNT, _COMPETITIVE_GOAL, _NEGATED_BUILD, _NEGATED_GOAL, _OTHER_OPERATION,
+    _PERIOD_PATTERNS, _checked_text, _parse_course_request, validate_construction_request,
 )
 from .validation import ContractError, text as validate_text
 
@@ -113,9 +114,12 @@ def _opening(text):
         return None
     modes = list(dict.fromkeys("pseudo_one_card" if m["pseudo"] else "one_card" for m in matches))
     source = text[matches[0].start():matches[-1].end()]
-    if len(modes) == 1 or _ALTERNATIVE.search(source):
+    prefix = text[max(0, matches[0].start()-24):matches[0].start()]
+    if re.search(r"(?:不要|不接受|禁止|without|not|no)\s*(?:a\s+)?$", prefix, re.I):
+        relation = "unspecified"
+    elif len(modes) == 1 or _ALTERNATIVE.search(source):
         relation = "any_of"
-    elif _TOGETHER.search(source):
+    elif _TOGETHER.search(text[max(0, matches[0].start()-12):matches[-1].end()+6]):
         relation = "all_of"
     else:
         relation = "unspecified"
@@ -141,6 +145,9 @@ def _endboard(text, card_aliases):
     if selected is not None:
         strength, match = selected
         name = match["name"].strip(" \t「」『』《》\"“”")
+        if any(pattern.search(name) for pattern in _COUNTS):
+            selected = None
+    if selected is not None:
         key = unicodedata.normalize("NFKC", name).casefold()
         code = (card_aliases or {}).get(key)
         if not name or (code is not None and (type(code) is not int or not 1 <= code <= 0xffffffff)):
@@ -159,7 +166,7 @@ def _endboard(text, card_aliases):
             before = re.split(r"[。;；\n]", clause[:match.start()])[-1][-20:]
             after = re.split(r"[。;；\n]", clause[match.end():])[0][:20]
             nearby = before + match.group() + after
-            scope = "other" if _OTHER.search(nearby) else "total" if _TOTAL.search(nearby) else "unspecified"
+            scope = "other" if _OTHER.search(nearby) else "total" if _TOTAL.search(nearby) or not cards else "unspecified"
             counts.append({"comparison": comparison, "count": number, "scope": scope, "source": match.group().strip()})
     if len(cards) == 1 and cards[0]["strength"] == "required":
         for count in counts:
@@ -169,6 +176,17 @@ def _endboard(text, card_aliases):
         if counts and re.search(r"including its lock|包含其封锁|含该卡封锁|ロックを含", clause, re.I):
             cards[0]["require_active_effect"] = True
     return {"cards": cards, "interruptions": counts}
+
+
+def catalog_card_aliases(rows):
+    from .card_identity import canonical_card_id
+    aliases = {}
+    for code, row in rows.items():
+        if name := row.get("name"):
+            key = unicodedata.normalize("NFKC", name.strip()).casefold()
+            identity = canonical_card_id(rows, code)
+            aliases[key] = identity if aliases.get(key, identity) == identity else None
+    return aliases
 
 
 def interpret_construction_request(text, *, latest_environment=None, card_aliases=None):
@@ -201,14 +219,49 @@ def interpret_construction_request(text, *, latest_environment=None, card_aliase
     if endboard and (not endboard["cards"] and not endboard["interruptions"] or any(
             "unspecified" in (count["comparison"], count["scope"]) for count in endboard["interruptions"])):
         unresolved.append("endboard_conditions")
-    unsupported = [key for key, value in (
-        ("theme", any(theme["name"] != "珠泪哀歌" for theme in themes)),
-        ("opening", opening), ("single_card_dependency", dependency), ("endboard", endboard),
-    ) if value]
+    if endboard and endboard["cards"]:
+        # Never deliver a partially compiled conjunction. Polarity expressions
+        # may overlap ("must not include" / "include") on the same card.
+        clause = text[_END_BOARD.search(text).end():]
+        if any(m["name"].strip(' \t「」『』《》"“”') not in {c["name"] for c in endboard["cards"]}
+               and not any(p.search(m["name"]) for p in _COUNTS)
+               for _, pat in _CARD_PATTERNS for m in pat.finditer(clause)):
+            unresolved.append("endboard_card_conjunction")
+    theme_ids = {"珠泪哀歌": "tearlaments", "植物族": "plant", "龙族": "dragon"}
+    unsupported = []
+    if (len(scope.narrow_terms) > 1 or any(name not in theme_ids for name in scope.narrow_terms)
+            or scope.excluded_terms or "conflicting_or_alternative_scope" in scope.reasons):
+        unsupported.append("theme")
+    if endboard and any(c["scope"] == "other" and "excluding_card" not in c for c in endboard["interruptions"]):
+        unresolved.append("other_interruptions_reference")
+    clauses = {key: value for key, value in (("opening", opening), ("single_card_dependency", dependency),
+                                              ("endboard", endboard)) if value}
     formal_request = None
     if not unsupported and not unresolved:
         try:
-            formal_request = parse_construction_request(text)
+            if clauses:
+                lowered = normalized.casefold()
+                stripped = lowered
+                for marker in _OPENING.finditer(lowered):
+                    stripped = stripped.replace(marker.group(), " ")
+                if dependency:
+                    stripped = stripped.replace(unicodedata.normalize("NFKC", dependency["source"]).casefold(), " ")
+                if (_NEGATED_GOAL.search(lowered) or _OTHER_OPERATION.search(lowered) or
+                        _CARD_COUNT.search(stripped) or scope.broad_terms):
+                    raise ContractError("mixed or unsupported construction requirements")
+                if not themes:
+                    # Use the course parser's named-axis guard on the deck description.
+                    from .course_construction_request import _DECK_WITH_DESCRIPTION, _COMPETITIVE_DECK, _FREE_AXIS, _UNSUPPORTED_AXIS
+                    descriptions = [v.strip().removesuffix("的").removesuffix("の") for pattern in _DECK_WITH_DESCRIPTION
+                                    for v in pattern.findall(lowered)]
+                    if _UNSUPPORTED_AXIS.search(lowered) or any(v and not (_COMPETITIVE_DECK.fullmatch(v)
+                            or _FREE_AXIS.fullmatch(v)) for v in descriptions):
+                        raise ContractError("unresolved named construction axis")
+                formal_request = validate_construction_request(dict(text=text, period_id=environment["period_id"],
+                    theme=theme_ids[themes[0]["name"]] if themes else None, play_constraints=clauses,
+                    objective="competitive" if _COMPETITIVE_GOAL.search(lowered) else "satisfy_request"))
+            else:
+                formal_request = _parse_course_request(text)
         except ContractError:
             unresolved.append("formal_task")
     return {"text": text, "environment": environment, "themes": themes, "opening": opening,

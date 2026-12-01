@@ -11,7 +11,7 @@ REFERENCE_STAGE_VERSION = 'construction-reference-stage-v1'
 FEEDBACK_HARD_CHECK_VERSION = 'construction-feedback-hard-check-v1'
 
 
-def feedback_hard_check(task, deck, assets, *, candidate_version=1):
+def feedback_hard_check(task, deck, assets, *, candidate_version=1, prior_routes=()):
     """Post-admission hard check for feedback revisions: legality and task hard constraints only, 0 static scoring."""
     from collections import Counter
     reasons = []
@@ -40,6 +40,13 @@ def feedback_hard_check(task, deck, assets, *, candidate_version=1):
         missing = sorted(set(task.goal.get(key, ())) - present_ids)
         if missing:
             reasons.append(f'original_goal:{key}_missing:' + ','.join(map(str, missing)))
+    play = None
+    if task.goal.get("play_constraints"):
+        from .construction_play_constraints import play_constraint_receipt
+        authority = getattr(assets, "construction_rules", None)
+        evidence = authority.saved_candidate_play_evidence(task, deck, prior_routes) if authority is not None else None
+        play = play_constraint_receipt(task, deck, assets.rows, evidence)
+        reasons.extend("original_play:" + why for why in play["reasons"])
     return dict(
         version=FEEDBACK_HARD_CHECK_VERSION,
         passed=not reasons,
@@ -48,6 +55,7 @@ def feedback_hard_check(task, deck, assets, *, candidate_version=1):
         deck_sha256=digest(deck.to_dict()),
         candidate_version=max(1, int(candidate_version or 1)),
         static_scoring_calls=0,
+        **({"play_constraints": play} if play is not None else {}),
     )
 
 
@@ -489,13 +497,23 @@ def construction_gate(task, deck, assets, evaluation, *, policy=None, candidate_
                       reference_quality=None, _comparisons=None, _reference_validated=False):
     policy = quality_policy(policy)
     if policy is None:
-        return dict(version=FUNCTIONAL_GATE_VERSION, task_sha256=task.sha256, deck_sha256=digest(deck.to_dict()),
+        gate = dict(version=FUNCTIONAL_GATE_VERSION, task_sha256=task.sha256, deck_sha256=digest(deck.to_dict()),
             candidate_version=candidate_version, status='pending', policy=None, metrics=[],
             reasons=['quality_policy_unconfigured'], quality_binding={'required':True,'present':False}, cb_result_used=False)
-    from .construction_quality import EvaluationComparisons
-    return _functional_gate(task, deck, assets, evaluation, policy, candidate_version, quality,
-                            reference_quality, _comparisons or EvaluationComparisons(),
-                            reference_validated=_reference_validated)
+    else:
+        from .construction_quality import EvaluationComparisons
+        gate = _functional_gate(task, deck, assets, evaluation, policy, candidate_version, quality,
+                                reference_quality, _comparisons or EvaluationComparisons(),
+                                reference_validated=_reference_validated)
+    if task.goal.get("play_constraints"):
+        from .construction_play_constraints import play_constraint_receipt
+        play = play_constraint_receipt(task, deck, assets.rows, quality)
+        gate["play_constraints"] = play
+        if play["reasons"]:
+            gate["status"] = "pending"
+            gate["reasons"].extend("original_play:" + why for why in play["reasons"])
+            gate["outcome"] = gate_outcome(gate)
+    return gate
 
 
 def record_reference_attempt(state, gate):
@@ -611,7 +629,8 @@ def restore_progress(session, value, assets, *, policy=None, _comparisons=None):
         handoff = pending_revision['handoff']
         post = state.get('post_admission_feedback') or {}
         revised = DeckParts.from_dict(proposal['deck'])
-        expected = feedback_hard_check(session.task, revised, assets, candidate_version=state['candidate_version'] + 1)
+        expected = feedback_hard_check(session.task, revised, assets, candidate_version=state['candidate_version'] + 1,
+            prior_routes=(proposal.get('feedback_hard_check') or {}).get('play_constraints', {}).get('verified_routes', ()))
         if (not feedback_mode or state['status'] == 'passed' or not expected['passed']
                 or expected != proposal.get('feedback_hard_check') or expected != state['feedback_hard_check']
                 or post.get('trigger_kind') != 'duel' or post.get('active_deck') != deck.to_dict()

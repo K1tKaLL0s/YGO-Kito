@@ -37,7 +37,10 @@ def validate_predicate(value,pool,depth=0):
 
 
 def validate_goal(goal,pool):
-    d=fields(goal,{'kind','constraints','preferences'},{'route_goal','required_activations','required_chain_resolutions'})
+    d=fields(goal,{'kind','constraints','preferences'},{'route_goal','required_activations','required_chain_resolutions','play_constraints'})
+    if 'play_constraints' in d:
+        from .construction_play_constraints import validate_play_constraints
+        validate_play_constraints(d['play_constraints'])
     if d['kind']!='deck_constraints':raise ContractError('unsupported semantic goal')
     for key in ('required_activations','required_chain_resolutions'):
         if key not in d:continue

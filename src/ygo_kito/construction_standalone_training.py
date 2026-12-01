@@ -121,7 +121,15 @@ def build_period_theme_task(assets, *, setcode=0x181, sizes=None, candidate_budg
     }
     env = assets.environment_for("construction")
     if construction_request is not None:
-        theme_id = f"setcode-{format(int(setcode), 'x')}"
+        from .course_construction_request import REQUEST_THEMES, validate_construction_request
+        from .construction_play_constraints import apply_play_constraints
+        validate_construction_request(construction_request, expected_period=getattr(assets, "period_id", None))
+        theme_id = REQUEST_THEMES.get(construction_request["theme"], f"setcode-{int(setcode):x}")
+        field, value = theme_id.split("-")
+        axis = goal["constraints"].pop()
+        axis["predicate"] = dict(field=field, value=int(value, 16))
+        apply_play_constraints(goal, construction_request, pool, assets.rows)
+        goal["constraints"].append(axis)
         task_id = "formal-" + digest({
             "theme": theme_id,
             "pool": pool,
@@ -267,8 +275,8 @@ class StandaloneConstructionTrainer:
 
     def _theme_id(self, scopes):
         for s in scopes:
-            if s.field == "setcode":
-                return f"setcode-{format(s.value, 'x')}"
+            if s.field in ("setcode", "race_any"):
+                return f"{s.field}-{s.value:x}"
         return None
 
     def _ensure_reference_evaluation(

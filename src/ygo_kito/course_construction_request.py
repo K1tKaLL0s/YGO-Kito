@@ -61,6 +61,7 @@ _UNQUALIFIED_DECK = re.compile(r"(?:^|[,，.。!！?？;；\n])\s*(?:卡组|牌�
 _UNSUPPORTED_AXIS = re.compile(r"\b(?:built around|centered on|based on)\b|(?:を軸に|を中心に)")
 _NEGATED_TEARLAMENTS = re.compile(r"ティアラメンツ(?:は|を)?(?:使わない|入れない|除く|ではない|以外|抜き)")
 TEARLAMENTS_THEME_ID = "setcode-181"
+REQUEST_THEMES = {"tearlaments": TEARLAMENTS_THEME_ID, "plant": "race_any-400", "dragon": "race_any-2000"}
 
 
 def course_construction_text(period_id):
@@ -71,15 +72,20 @@ def course_construction_text(period_id):
 
 
 def validate_construction_request(request, *, expected_period=None):
-    row = fields(request, {"text", "period_id", "theme", "objective"})
+    row = fields(request, {"text", "period_id", "theme", "objective"}, {"play_constraints"})
     _checked_text(row["text"])
     period = row["period_id"]
     if not isinstance(period, str) or period not in _PERIOD_CODES:
         raise ContractError("unknown construction period")
     if expected_period is not None and period != expected_period:
         raise ContractError("construction request period differs from the loaded period")
-    if row["theme"] not in ("tearlaments", None) or row["objective"] != "competitive":
+    if (row["theme"] not in (*REQUEST_THEMES, None)
+            or row["objective"] not in ("competitive", "satisfy_request")
+            or row["objective"] == "satisfy_request" and "play_constraints" not in row):
         raise ContractError("unsupported structured construction theme or objective")
+    if "play_constraints" in row:
+        from .construction_play_constraints import validate_play_constraints
+        validate_play_constraints(row["play_constraints"])
     return dict(row)
 
 
@@ -89,7 +95,18 @@ def _checked_text(value):
     return value
 
 
-def parse_construction_request(text, *, expected_period=None):
+def parse_construction_request(text, *, expected_period=None, latest_environment=None, card_aliases=None):
+    from .construction_request_intent import interpret_construction_request
+    interpretation = interpret_construction_request(text, latest_environment=latest_environment, card_aliases=card_aliases)
+    if interpretation["formal_request"] is not None:
+        return validate_construction_request(interpretation["formal_request"], expected_period=expected_period)
+    if any(interpretation[k] for k in ("opening", "single_card_dependency", "endboard")):
+        reasons = interpretation["unresolved"] + interpretation["unsupported_for_construction"]
+        raise ContractError("construction play constraints unresolved: " + ", ".join(reasons))
+    return _parse_course_request(text, expected_period=expected_period)
+
+
+def _parse_course_request(text, *, expected_period=None):
     """Interpret the supported period, optional axis, and competitive goal."""
     normalized = unicodedata.normalize("NFKC", _checked_text(text)).casefold()
     periods = [period for period, pattern in _PERIOD_PATTERNS.items() if pattern.search(normalized)]

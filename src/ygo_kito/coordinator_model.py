@@ -288,10 +288,11 @@ class CoordinatorTrainer:
                 "supervision_evidence_verified": False, "real_win_rate_supervision": False, "calibration": "pending"}
 
     @staticmethod
-    def parse_construction_request(text, *, expected_period=None):
+    def parse_construction_request(text, *, expected_period=None, latest_environment=None, card_aliases=None):
         from .course_construction_request import parse_construction_request
 
-        return parse_construction_request(text, expected_period=expected_period)
+        return parse_construction_request(text, expected_period=expected_period, latest_environment=latest_environment,
+                                          card_aliases=card_aliases)
 
     def advice(self, context):
         self.model.eval()

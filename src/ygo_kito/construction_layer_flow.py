@@ -3077,7 +3077,8 @@ def normalize_function_uses(task, deck, catalog, *, policy, budget=None, context
     role = ("reference" if layer_evaluation is not None and layer_evaluation["axis"].get("logic") is None
             else "candidate")
     frontier = native_rules.frontier_binding(task, deck, role, policy) if native_rules is not None else None
-    query_routes = requires_route or frontier is not None
+    query_routes = requires_route or frontier is not None or (
+        role == "candidate" and bool(task.goal.get("play_constraints")))
     binding=digest(dict(task=task.sha256,inventory=inventory,policy=policy,
         assets=facts['asset_version'],normalization=NORMALIZATION_VERSION,
         relations=relation_binding,evidence=None if callable(quality_evidence) else quality_evidence,

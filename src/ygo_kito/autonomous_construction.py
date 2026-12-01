@@ -24,7 +24,7 @@ from .construction_controller import ConstructionController
 from .construction_fill import existing_goal_verifier
 from .construction_logic import ConstructionSession, LogicTag, ThemeScope
 from .construction_model import LogicCodec, LogicFeatureEncoder, LogicModelAdapter, task_request_features
-from .course_construction_request import TEARLAMENTS_THEME_ID, validate_construction_request
+from .course_construction_request import REQUEST_THEMES, TEARLAMENTS_THEME_ID, validate_construction_request
 from .construction_effect_blocks import logic_vocabulary, requested_logic_tags
 from .device import model_device
 from .duel_model import parameter_digest
@@ -292,6 +292,8 @@ class AutonomousConstructionKernel:
         else:
             goal = {"kind": "deck_constraints", "constraints": [], "preferences": []}
             base.update(source="user_provided", requirements=[], annotations=[])
+            from .construction_play_constraints import apply_play_constraints
+            apply_play_constraints(goal, construction_request, pool, self.assets.rows)
         if len(goal["constraints"]) >= 12:
             raise ContractError("autonomous axis needs an available semantic constraint slot")
         goal["constraints"].append({"id":"autonomous-axis", "zones":["main","extra"],
@@ -367,7 +369,7 @@ class AutonomousConstructionKernel:
             mandatory = {r['card_id'] for r in self.builder.task.requirements} | _referenced_ids(goal)
             route = goal.get('route_goal')
         else:
-            allowed_theme_ids = (TEARLAMENTS_THEME_ID,) if construction_request["theme"] else None
+            allowed_theme_ids = (REQUEST_THEMES[construction_request["theme"]],) if construction_request["theme"] else None
         themes, candidates, omitted = self.enumerate_themes(), [], []
         if allowed_theme_ids is not None:
             themes = [t for t in themes if t["theme_id"] in allowed_theme_ids]
@@ -472,7 +474,8 @@ class AutonomousConstructionKernel:
         theme=selection["theme"]
         actual=next((t for t in self.enumerate_themes() if t["theme_id"]==theme.get("theme_id")),None)
         request = self._check_construction_request(selection.get("construction_request"))
-        invalid_formal_theme = request is not None and request["theme"] is not None and theme["theme_id"] != TEARLAMENTS_THEME_ID
+        invalid_formal_theme = (request is not None and request["theme"] is not None
+                                and theme["theme_id"] != REQUEST_THEMES[request["theme"]])
         route = task.goal.get("route_goal")
         if (task.pool != self.task_ids or actual!=theme or ident!=task.sha256 or selection["binding_sha256"]!=self._binding_sha256 or
                 selection["goal_sha256"]!=digest(task.goal) or selection.get("status")!="model_selected_task" or

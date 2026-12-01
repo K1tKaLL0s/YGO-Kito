@@ -561,6 +561,9 @@ def run_window(assets, deck, query, *, selection_key, decision_budget, should_st
     summon_message = (response_source or {}).get("summon_message")
     completed_normal = (response_source or {}).get("completed_normal")
     response_started = response_seen = False
+    opening_board = None
+    inspect_board = query["setup"] == "opening_board"
+    controlled_opening = False
     opposing_start = None
     waiting_to_set = query.get("prepare_set", False)
     source_summoned = False
@@ -581,6 +584,9 @@ def run_window(assets, deck, query, *, selection_key, decision_budget, should_st
             return play_trajectory(engine, query, public, _menu, read_rule_trace, decision_budget=decision_budget,
                                    should_stop=should_stop, counters=counters)
         request = engine.next_decision()
+        if inspect_board:
+            controlled_opening = Counter(c.card_id for c in engine._observation(0).cards if c.zone == "hand"
+                                         and c.controller == 0) == Counter(query["opening"])
         for _ in range(decision_budget):
             if should_stop is not None and should_stop():
                 status = "paused"
@@ -589,6 +595,49 @@ def run_window(assets, deck, query, *, selection_key, decision_budget, should_st
                 status = "ended"
                 break
             msg = request.prompt.message
+            if query.get("record_opening_board") and opening_board is None and engine.turn == 2:
+                boundary = next((i for i, event in enumerate(engine.events)
+                                 if event["kind"] == 40 and event.get("turn") == 2), None)
+                if boundary is not None and not any(event["kind"] in (50, 60, 62, 64, 70)
+                                                    for event in engine.events[boundary+1:]):
+                    opening_board = [dict(card_id=c.card_id, zone=c.zone, ref=c.ref,
+                                          disabled=public_monster_disabled(engine, c))
+                                     for c in engine._observation(0).cards
+                                     if c.controller == 0 and c.card_id and c.zone in ("monster", "spell_trap")]
+                if inspect_board:
+                    status = "opening_board_observed" if opening_board is not None and controlled_opening else "board_unknown"
+                    break
+            if inspect_board:
+                # Only a legal normal summon/set followed by voluntary passes
+                # belongs to this simple terminal witness. Mandatory choices,
+                # effects, and additional hand resources need a different probe.
+                menu = _menu(request)
+                own = request.observation.observer == 0
+                pick = next((a for a in menu if own and setup and a["kind"] == "summon"
+                             and a["cards"] == [setup[0]]), None)
+                if pick is not None:
+                    setup.popleft()
+                elif own and waiting_to_set:
+                    pick = next((a for a in menu if a["kind"] == "set" and a["cards"] == [subject]), None)
+                    if pick is not None:
+                        waiting_to_set = False
+                if pick is None and own and msg in (18, 19):
+                    # The first legal slot/position commits the chosen play.
+                    # Passing a cancellable placement would return it to hand.
+                    pick = next((a for a in menu if a["kind"] in ("select", "position")), None)
+                if pick is None:
+                    pick = next((a for a in reversed(menu) if a["kind"] in ("pass", "no")), None)
+                if pick is None or any(e["kind"] == 70 for e in engine.events):
+                    status = "board_unknown"
+                    break
+                trace.append(dict(request=request_digest(request), seat=request.observation.observer,
+                    turn=request.observation.turn, phase=request.observation.phase,
+                    prompt=msg, menu=menu, selection=pick["action_id"]))
+                engine.submit(ActionSelection(request.context.run_id, request.duel_id, request.decision_id, pick["action_id"]))
+                if counters is not None:
+                    counters["submitted_decisions"] += 1
+                request = engine.next_decision()
+                continue
             own = request.observation.observer == seat
             known, menu = _visible(request), _menu(request)
             own_cards = {c.ref: c for c in request.observation.cards if c.controller == seat}
@@ -796,6 +845,8 @@ def run_window(assets, deck, query, *, selection_key, decision_budget, should_st
         metadata = dict(period=engine.period_context, scripts=sorted(engine.loaded_scripts),
                         subgroup_replay_version=_SUBGROUP_REPLAY_VERSION,
                         effect_confirmation_version=_EFFECT_CONFIRMATION_VERSION)
+        if query.get("record_opening_board"):
+            metadata["opening_board"] = opening_board
         if read_rule_trace is not None:
             metadata["rule_trace"] = read_rule_trace(events)
         if hasattr(engine, "_catalog_assets"):
@@ -920,6 +971,20 @@ class NativeRuleChecks:
         projected = {c: overrides[c] for c in sorted(codes & overrides.keys())}
         return digest(projected) if projected else None
 
+    def saved_candidate_play_evidence(self, task, deck, prior_routes=()):
+        """Read candidate-owned rule probes without reevaluating a feedback revision's score."""
+        binding = self._binding(task, deck)
+        deck_sha = digest(deck.to_dict())
+        reports = [*self.inventories, *(row for row, _ in self.frontiers.values())]
+        ids = {key for row in reports if row["task"] == task.sha256 and row["deck"] == deck_sha
+               and row["role"] == "candidate" for key in row["receipts"]}
+        if isinstance(prior_routes, (list, tuple)):
+            ids.update(key for key in prior_routes if isinstance(key, str))
+        probes = [self._evidence(raw) for key in sorted(ids)
+                  if (raw := self._read_receipt(key, binding)) is not None and self._current_card_sources(raw["result"])]
+        return dict(task_sha256=task.sha256, deck_sha256=deck_sha,
+                    native_rule_evidence=dict(authority="locked_period_core", receipts=probes))
+
     def _current_card_sources(self, result):
         overrides = getattr(self.assets, "native_code_overrides", {})
         if not overrides:
@@ -935,6 +1000,14 @@ class NativeRuleChecks:
         goal_query = declared_goal_query(task, deck) if queries is None else None
         if previous is None:
             initial, excluded = planned_queries(deck, self.assets, include_side=include_side) if queries is None else (list(queries), [])
+            if queries is None and role == "candidate" and task.goal.get("play_constraints"):
+                initial = [dict(q, record_opening_board=True) for q in initial if not q.get("side_swaps")]
+                if task.goal["play_constraints"].get("endboard"):
+                    for card in sorted(set(deck.main)):
+                        monster = bool(self.assets.rows[card]["type"] & 1)
+                        initial.append(dict(card=card, seat=0, setup="opening_board", opening=[card],
+                            summons=[card] if monster else [], prepare_set=not monster, record_opening_board=True,
+                            registrations=[], destinations=[], priority=1, seed=7, path=[]))
             if goal_query is not None:
                 initial.insert(0, goal_query)
             return dict(initial=initial, excluded=excluded, queue=list(initial),
@@ -989,6 +1062,8 @@ class NativeRuleChecks:
             planned, current_excluded = planned_queries(deck, self.assets, include_side=include_side)
             prepared = [q for q in planned if q["setup"] in ("response", "trajectory") or q.get("side_swaps")
                         or any(r.get("initialized") for r in q["registrations"])]
+            if role == "candidate" and task.goal.get("play_constraints"):
+                prepared = [dict(q, record_opening_board=True) for q in prepared if not q.get("side_swaps")]
             for query in prepared:
                 identity = digest(query)
                 if identity not in seen:
@@ -1093,6 +1168,8 @@ class NativeRuleChecks:
 
     def _ask(self, task, deck, query, role, budget, should_stop):
         binding = dict(self._binding(task, deck), decision_limit=budget, query=query)
+        if query.get("record_opening_board"):
+            binding["opening_board_policy"] = "controlled-opening-endboard-v2"
         if observer := getattr(self.assets, "construction_rule_trace", None):
             binding["rule_trace"] = observer.binding
         key = digest(binding)
@@ -1230,6 +1307,7 @@ class NativeRuleChecks:
                     else:
                         prefix["opposing_normal_summon"] = events[starts[-1]]
         return dict(receipt=row["id"], status=result["status"], offered=result.get("offered"),
+                    **({"opening_board": result["opening_board"]} if "opening_board" in result else {}),
                     query=query, decisions=result["decisions"], moves=result.get("moves", []) if resolved else [],
                     field_moves=field_moves, prepared_moves=prepared, stock_prefix=prefix,
                     activation_event=activation, chain_links=links, resolved=resolved, native_executions=execution,

@@ -202,9 +202,8 @@ def task_request_features(context):
     if request is None:
         return _numbers(context["request"])
     periods = ("2022-07", "2022-10", "2026-10")
-    if (request["period_id"] not in periods or request["theme"] not in ("tearlaments", None)
-            or request["objective"] != "competitive"):
-        raise ContractError("invalid structured construction request")
+    from .course_construction_request import validate_construction_request
+    validate_construction_request(request)
     return [
         *(float(request["period_id"] == period) for period in periods),
         float(request["theme"] == "tearlaments"),

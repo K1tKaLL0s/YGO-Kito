@@ -51,9 +51,13 @@ class ConstructionRequestIntentTests(unittest.TestCase):
                 self.assertTrue(card["require_active_effect"])
                 self.assertIn(interruption["source"], text)
                 self.assertEqual(result["unresolved"], ["environment"])
-                self.assertEqual(result["unsupported_for_construction"],
-                                 ["theme", "opening", "single_card_dependency", "endboard"])
+                self.assertEqual(result["unsupported_for_construction"], [])
                 self.assertIsNone(result["formal_request"])
+                bound = self.interpret(text, latest_environment={"period_id": "2022-07", "release_cutoff": "2022-09-30"})
+                formal = bound["formal_request"]
+                self.assertEqual((formal["period_id"], formal["theme"], formal["objective"]),
+                                 ("2022-07", "plant", "satisfy_request"))
+                self.assertEqual(formal["play_constraints"]["endboard"], bound["endboard"])
 
     def test_counts_opening_and_card_polarity_are_independent(self):
         examples = (
@@ -85,7 +89,8 @@ class ConstructionRequestIntentTests(unittest.TestCase):
         self.assertEqual(result["environment"]["release_cutoff"], "2026-11-01")
         self.assertEqual(result["environment"]["banlist_section"], "2026.10")
         self.assertEqual(result["unresolved"], [])
-        self.assertIsNone(result["formal_request"])
+        self.assertEqual(result["formal_request"]["theme"], "plant")
+        self.assertEqual(result["formal_request"]["play_constraints"]["endboard"], result["endboard"])
         alternatives = self.interpret("2207或最新环境都可以，构筑植物均。", latest_environment=environment)
         self.assertEqual(alternatives["environment"]["alternatives"], ["2022-07", "latest"])
         self.assertEqual(alternatives["environment"]["mode"], "alternatives")

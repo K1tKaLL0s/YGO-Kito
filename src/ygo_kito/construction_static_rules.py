@@ -3661,6 +3661,9 @@ def _static_record(lua, rule, code, ordinal, rows, cards_sha256, *, floodgate_op
                       block_id=rule_id + ":operation:0")
         trigger = dict(event="continuous", zone=zone, event_code=rule["event"],
                        rule_condition=cbs.get("condition"), source=ref)
+        ranges = _initial_effect_field_info(lua, rule, code, constants)
+        if ranges and not cbs and rule["range"] == _const(constants, "LOCATION_MZONE"):
+            trigger["opposing_player_range"] = ranges.get("o_range")
         return dict(
             record_version="native-construction-static-v2",
             semantic_version="native-construction-static-v2",

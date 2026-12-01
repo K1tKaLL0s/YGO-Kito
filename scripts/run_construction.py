@@ -260,7 +260,9 @@ def main(argv=None):
                 status('finished', status='construction_suspended', stop_reason='user_pause')
                 return 130
             request_text = args.request if args.request is not None else course_construction_text(args.period)
-            request = models.coordinator.parse_construction_request(request_text, expected_period=args.period)
+            from ygo_kito.construction_request_intent import catalog_card_aliases
+            request = models.coordinator.parse_construction_request(request_text, expected_period=args.period,
+                latest_environment=assets.period_context, card_aliases=catalog_card_aliases(assets.rows))
             selection = kernel.select_task(construction_request=request)
         if selection.get('status') != 'model_selected_task':
             raise ValueError('construction task selection unresolved: '+str(selection.get('status')))

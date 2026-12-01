@@ -512,12 +512,14 @@ class WorkGoals:
             if not numbers:
                 status = "waiting_evidence"
         else:
-            from .construction_request_intent import interpret_construction_request
+            from .construction_request_intent import catalog_card_aliases, interpret_construction_request
 
-            payload = interpret_construction_request(subject["text"])
+            assets = getattr(self.host.release, "assets", None)
+            payload = interpret_construction_request(subject["text"],
+                card_aliases=catalog_card_aliases(assets.rows) if assets is not None else None)
             if self.host.release is not None:
                 payload["cognition"] = self.host.release.analyze_request(subject["text"], payload)
-            if payload["unresolved"]:
+            if payload["unresolved"] or payload["unsupported_for_construction"]:
                 status = "waiting_evidence"
         return _insert(db, goal, task, execution_id, status=status, units=units, job_id=job_id,
                        result=payload, decision=decision)
