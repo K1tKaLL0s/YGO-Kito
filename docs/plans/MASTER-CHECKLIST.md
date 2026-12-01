@@ -11,7 +11,7 @@
 | 构筑与需求 | 旧批次在 CLI 与服务恢复，三语约束贯通候选硬检查、反馈、交付。课程偏好消费已验。2207 整数规划矩阵与牌表等价，整请求旧/新中位数为 0.53900/0.54594 秒。固定资源匹配按规模选路。 |
 | 卡组认知 | M1 一对一精确指派、分区与缺失掩码、成员批量解码和分粒度盲评均可调用。只读接口对齐 34 个真实本席窗口，6 窗有公开结算。b19 同设备 34 条预测的成员阈值与排序一致，发布版盲评精确命中 0/2。[真实窗口](<N:/YGO-Kito/.cache/backend-closeout-20261201/order09/actual-alignment/result.json>) |
 | CB、决斗与统筹 | 基础 CB 按共同起手比较路线，2210 神碑在 30 秒内完成 128 样本和原生取证，六档短时预算均守时。宿主 BO3 两次完成换备，74、251 个决策的逐局轨迹分别一致。公开窗口、隔离推理、有界搜索、逐局用卡与统筹调度已接入。CLI 回读真实小局 197 个窗口，四角色 LoRA 停用后整组可冷恢复。[CB 实测](<N:/YGO-Kito/.cache/backend-closeout-20261201/order14/REPORT.md>) · [BO3 对照](<N:/YGO-Kito/.cache/backend-closeout-20261201/order13/cli-final/comparison.json>) · [统筹与适配器](<N:/YGO-Kito/.cache/backend-closeout-20261201/order17-18/audit.md>) |
-| 验证与阶段边界 | 定稿时白名单仍在运行，最终精确提交及计数见 `N:/YGO-Kito/.cache/backend-closeout-20261201/merge-check/results.json`。代码提交 `a4c43fe` 的独立正常原生冒烟通过。正式课程、胜率与跨任务收益待验。第 7、8 号对手牌表、2610 逐卡官方发行资料及 Mono/代理权限缺口仍在。PC 产品和社区客户端真实交互留待产品阶段。[代码版原生冒烟](<N:/YGO-Kito/.cache/backend-closeout-20261201/native-smoke-code/native-smoke.json>) |
+| 验证与阶段边界 | 代码提交 `e31021a` 已通过锁定 WSL CPU 白名单（`1790 / 0 / 0 / 0`，耗时 `1539.82` 秒）与同提交正常原生冒烟（seed 7，召唤 1 次，回调错误 0；此前 `dfd64d9` 首次全跑 `1786 / 2 / 2 / 0` 已保全并修复）。最终文档提交复验见 `N:/YGO-Kito/.cache/backend-closeout-20261201/merge-check/results.json`。未向远端发布、未执行 GitHub Actions CI、未合入 `main`。正式课程、胜率与跨任务收益待验。第 7、8 号对手牌表、2610 逐卡官方发行资料及 Mono/代理权限缺口仍在。PC 产品和社区客户端真实交互留待产品阶段。[e31021a 白名单](<N:/YGO-Kito/.cache/backend-closeout-20261201/merge-check-e31021a/results.json>) · [e31021a 原生冒烟](<N:/YGO-Kito/.cache/backend-closeout-20261201/merge-check-e31021a/native-smoke.json>) |
 
 ## 历史实施记录
 

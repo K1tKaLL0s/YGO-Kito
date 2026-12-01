@@ -10,7 +10,7 @@
 
 2026-12-01 的软件收口在本机候选分支 `codex/backend-closeout-20261201`。本机 `main` 为 `93569c5`，构筑、决斗、统筹作者分支分别为 `c10e7d1`、`a76a384`、`d830646`。统筹及独立认知树各自的 15 项修改和 12 项未跟踪 WIP 已逐文件核对并另存。候选未发布或合入 main。本轮原始回执目录为 `N:/YGO-Kito/.cache/backend-closeout-20261201`。[作者树与候选清单](<N:/YGO-Kito/.cache/backend-closeout-20261201/candidate-manifest.json>) · [WIP 清单](<N:/YGO-Kito/.cache/backend-closeout-20261201/wip/inventory.json>)
 
-本页定稿时锁定 WSL CPU 白名单仍在运行。最终精确检出的提交身份与 pass/fail/error/skip 总数以 `N:/YGO-Kito/.cache/backend-closeout-20261201/merge-check/results.json` 为准。此前代码提交 `a4c43fe` 的独立正常原生冒烟使用种子 7，得到 4 次响应、1 次通常召唤及 0 个回调错误。[代码版原生冒烟](<N:/YGO-Kito/.cache/backend-closeout-20261201/native-smoke-code/native-smoke.json>)
+本轮代码提交 `e31021a`（`e31021a12e7abe0986caba54282cc8be661843bb`）已通过完整锁定 WSL CPU 白名单（`1790 / 0 / 0 / 0`，耗时 `1539.82` 秒，`selected_source_clean: true`）及同提交独立正常原生冒烟（seed 7，`ok=true`，4 次响应、1 次通常召唤及 0 个回调错误）。此前 `dfd64d9` 的首次白名单录得 `1786 / 2 / 2 / 0`（已保全），经排查在 `e31021a` 一并修复：对齐顺位 06 首次构筑偏好消费后的 2 项课程旧断言、为 `tests/test_coordinator_work.py` CLI 子进程注入 `PYTHONPATH`、并将 Order 08 纯数学分配测试迁入无本机磁盘依赖的 `test_exact_axis_assignment`。本文档提交的最终精确检出复验结果见 `N:/YGO-Kito/.cache/backend-closeout-20261201/merge-check/results.json`；候选尚未推送远端或执行 GitHub Actions CI。[e31021a 白名单回执](<N:/YGO-Kito/.cache/backend-closeout-20261201/merge-check-e31021a/results.json>) · [e31021a 原生冒烟](<N:/YGO-Kito/.cache/backend-closeout-20261201/merge-check-e31021a/native-smoke.json>) · [dfd64d9 原始回执](<N:/YGO-Kito/.cache/backend-closeout-20261201/merge-check-dfd64d9/results.json>)
 
 | 顺位 | 事项与验收 | 主责／协作 | 重要性／复杂度 | 状态 |
 | --- | --- | --- | --- | --- |
