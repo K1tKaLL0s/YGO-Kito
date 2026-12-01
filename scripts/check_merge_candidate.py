@@ -109,6 +109,7 @@ MODULES=(
     "tests.test_construction_summon_scoring",
     "tests.test_construction_feedback_boundary",
     "tests.test_construction_interruption_bonus",
+    "tests.test_formal_training_readiness",
     "test_exact_axis_assignment", "test_replay_source_groups", "test_blind_evaluation",
 )
 DP_HEAD="a7085e23a74fb04bff571c1c679e0097dd1ae430"

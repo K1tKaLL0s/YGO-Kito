@@ -257,6 +257,64 @@ def restore_saved_course_bots(target,runtime):
     return bots
 
 
+def resolve_course_period_environment(foundation_env,resource_root,native_root):
+    """Bind period artifacts to verified non-symlink files inside native_root."""
+    native=Path(native_root).resolve()
+    resources=Path(resource_root).resolve()
+    env=deepcopy(foundation_env)
+    defaults={
+        'catalog':native/'engine-src/database/locales/zh-CN/cards.cdb',
+        'banlist':native/'engine-src/client/lflist.conf',
+    }
+    for key,native_candidate in defaults.items():
+        spec=dict(env[key])
+        raw_path=Path(spec['path'])
+        chosen=None
+        if raw_path.exists() and not raw_path.is_symlink():
+            resolved=raw_path.resolve()
+            if resolved.is_relative_to(native) and hashlib.sha256(resolved.read_bytes()).hexdigest()==spec['sha256']:
+                chosen=resolved
+        if chosen is None:
+            if native_candidate.is_symlink() or not native_candidate.is_file():
+                raise RuntimeError(f'Missing non-symlink native artifact for period {key}: {native_candidate}')
+            resolved=native_candidate.resolve()
+            if not resolved.is_relative_to(native) or hashlib.sha256(resolved.read_bytes()).hexdigest()!=spec['sha256']:
+                raise RuntimeError(f'Native artifact checksum mismatch for period {key}: {resolved}')
+            chosen=resolved
+        spec['path']=str(chosen.relative_to(native))
+        env[key]=spec
+    rel_spec=dict(env['releases'])
+    rel_raw=Path(rel_spec['path'])
+    rel_resolved=rel_raw.resolve() if rel_raw.exists() else None
+    if rel_resolved is not None and not rel_raw.is_symlink() and rel_resolved.is_relative_to(native):
+        if hashlib.sha256(rel_resolved.read_bytes()).hexdigest()!=rel_spec['sha256']:
+            raise RuntimeError('Period release manifest checksum differs inside native root')
+        rel_spec['path']=str(rel_resolved.relative_to(native))
+    else:
+        candidates=[rel_raw]
+        period_dir='2022-07' if env.get('banlist_effective')=='2022-07-01' else ''
+        if period_dir:
+            candidates.append(resources/'source/.cache/training-prep-20261027/environments'/period_dir/'releases.json')
+        source_bytes=None
+        for cand in candidates:
+            if cand.is_file():
+                data=cand.read_bytes()
+                if hashlib.sha256(data).hexdigest()==rel_spec['sha256']:
+                    source_bytes=data
+                    break
+        if source_bytes is None:
+            raise RuntimeError('Period release manifest missing or checksum differs')
+        staged=native/'course-period-releases.json'
+        if staged.exists():
+            if staged.is_symlink() or not staged.is_file() or hashlib.sha256(staged.read_bytes()).hexdigest()!=rel_spec['sha256']:
+                raise RuntimeError('Preserve differing staged period release manifest')
+        else:
+            staged.write_bytes(source_bytes)
+        rel_spec['path']=staged.name
+    env['releases']=rel_spec
+    return env,native
+
+
 def run(base,directory,stop,status,*,resume=False,unit_boundary=None,continuation=None,
         execution_source_root=None,resource_base=None,comparison_policy=None,cb_signal_consumer=None,
         restore_only=False,required_device=None):
@@ -310,7 +368,8 @@ def run(base,directory,stop,status,*,resume=False,unit_boundary=None,continuatio
     old=source/'.cache/local-base-training-20261027/2207-base-006'
     foundation=source/'.cache/local-base-training-20261027/2207-base-005'
     target=Path(continuation['state_root']).resolve() if continuation else source/'.cache/local-base-training-20261027/2207-course-005'
-    assets=PeriodBuildAssets(native,'2022-07',read(foundation/'active-environment.local.json'),resources,adapter_revision=5,evidence_source='user_supplied')
+    period_env,period_workspace=resolve_course_period_environment(read(foundation/'active-environment.local.json'),resources,native)
+    assets=PeriodBuildAssets(native,'2022-07',period_env,period_workspace,adapter_revision=5,evidence_source='user_supplied')
     if target.exists():
         if not resume: raise RuntimeError('Existing course preserved; inspect then Resume')
         binding=read(target/'model-binding.json')

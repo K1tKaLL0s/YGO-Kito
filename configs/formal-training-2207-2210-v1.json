@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "config_id": "formal-training-2207-2210-v1",
+  "formal_training_authorized_now": false,
+  "cb_scoring_version": "common_fork_own_resources_v2",
+  "active_periods": {
+    "2022-07": {
+      "banlist_effective": "2022-07-01",
+      "release_cutoff": "2022-09-30",
+      "banlist_section": "2022.7",
+      "mode": "fixed_theme",
+      "theme": "tearlaments",
+      "bo1_opponents": {
+        "source": "ygopro_existing_bots",
+        "registry_config": "configs/bot-sources-v1.json"
+      },
+      "bo3_opponents": {
+        "source": "ygopro_existing_bots",
+        "registry_config": "configs/bot-sources-v1.json",
+        "self_play_mix_allowed": true,
+        "self_play_mix_ratio": null
+      }
+    },
+    "2022-10": {
+      "banlist_effective": "2022-10-01",
+      "release_cutoff": "2022-12-31",
+      "banlist_section": "2022.10",
+      "mode": "fixed_theme",
+      "theme": "tearlaments",
+      "bo1_opponents": {
+        "source": "ygopro_existing_bots",
+        "registry_config": "configs/bot-sources-v1.json"
+      },
+      "bo3_opponents": {
+        "source": "ygopro_existing_bots",
+        "registry_config": "configs/bot-sources-v1.json",
+        "self_play_mix_allowed": true,
+        "self_play_mix_ratio": null
+      }
+    }
+  },
+  "deferred_periods": {
+    "2026-10": {
+      "status": "deferred_until_local_catalog_update",
+      "banlist_effective": "2026-10-01",
+      "release_cutoff": "2026-11-01",
+      "theme_selection": "model_autonomous",
+      "main_03_reference_status": "deprecated"
+    }
+  },
+  "compute_targets": {
+    "primary": {
+      "platform": "google_colab",
+      "accelerator": "cuda",
+      "checkpoint_storage": "google_drive"
+    },
+    "overflow": {
+      "platform": "ssh_cloud_gpu",
+      "accelerator": "cuda",
+      "sync_method": "rsync_or_tar_sha256"
+    }
+  },
+  "pending_user_decisions": [
+    "2207 training initialization: start a clean 2207 run on main HEAD or explicitly migrate weights from legacy Nov-11 checkpoint 2207-course-006-cuda",
+    "Google Colab GPU tier (T4 / L4 / A100), Drive checkpoint directory, and session autosave/resume cadence",
+    "BO3 self-play mix ratio and frozen historical snapshot cadence alongside YGOPro bots",
+    "2207 -> 2210 stage promotion threshold and per-stage BO1/BO3 match budgets",
+    "Explicit sign-off to lift training.hold.json before starting formal updates"
+  ]
+}

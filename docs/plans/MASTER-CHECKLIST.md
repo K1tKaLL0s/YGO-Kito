@@ -2,9 +2,9 @@
 
 本页维护优化系列以外的项目事项。18 项优化的实施、状态、验收和本轮授权统一在[全链路优化方案](../plans/2026-11-12-comprehensive-optimization-plan.md#order-18)维护。设计以[统一设计书](../current/design.md)为准。
 
-## 2026-12-01 后端集成候选
+## 2026-12-01 / 12-02 后端集成与正式训练前就绪
 
-本轮候选为 `codex/backend-closeout-20261201`，保留各作者分支及认知 WIP。本机 main 为 `93569c5`，候选未向远端发布。逐项状态与原始回执集中在[顺位 04–18](2026-11-12-comprehensive-optimization-plan.md#order-18)。
+本轮集成分支为 `codex/backend-closeout-20261201`（在完整验证后快进合入 `main` 并同步三主工作树）。2026-12-02 新增基础 CB `common_fork_own_resources_v2`（修正纯手牌与终端价值倒挂及低分岔盲区）、`configs/formal-training-2207-2210-v1.json`、只读预检脚本与 Colab/SSH 训练手册。确定先训 2207/2210（BO1/BO3 复用既有 YGOPro 人机，BO3 允许混入自对抗）、暂缓 2610（弃用第三主参考 `main-03`，待本地卡库更新后模型自选主题）；认知 27 项 WIP 独立归档保留。逐项状态与原始回执集中在[顺位 04–18](2026-11-12-comprehensive-optimization-plan.md#order-18)。
 
 | 范围 | 本轮结果 |
 | --- | --- |

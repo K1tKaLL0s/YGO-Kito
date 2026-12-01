@@ -137,3 +137,9 @@ PYTHONPATH=src .venv/bin/python -m ygo_kito agent-serve \
 基础云端训练不依赖PC产品或真实provider。进入第二阶段后，2A在获准的实际主机安装GPU锁，进行有界数值/采样/恢复/资源验证与吞吐小试；这些是训练启动步骤，不是当前软件开发完成前置。2B逐期导入并核对其发行/禁表/规则来源、真实牌表与对手隔离；三个截止已定，2026-11-01最终卡池仍待到日及来源核验。独立能力统计/分类校准在相应评估前冻结，正式训练和能力验收也属于第二阶段；PC标准回放、UI及本地性能归阶段3。DeepSeek等provider只用于其专属可选路径，不能成为无LLM基线启动条件。G-01/G-02的整体目标不因工程通过自动勾选，未进行第二阶段训练也不否定当前软件交付。现有本地 stop 不能证明腾讯云计费停止。保留已有简单资源/用量记录，不新增精密预算系统。Codex 剩余额度须当前实查，≤20% 保存停止，不使用重置卡。
 
 当前默认计划仍用原schema/文件路径`training-plan-v1.json`，plan_id升为three-environments-v2并移除PC产品P-01前置；旧计划可读且不改原始字节/账本摘要，预检按有效训练门槛解释。价格/预算计算、实际云资源采购与付费启动能力没有因此改变。
+
+## 6. 2026-12-02 正式训练前就绪与 Colab / SSH 执行约定
+
+- **期别与算力策略**：正式训练配置文件已落地为 `configs/formal-training-2207-2210-v1.json`，操作手册见 `docs/development/colab-formal-training.md`；优先推进 2207 与 2210（BO1/BO3 使用既有 YGOPro 人机，BO3 允许混入自对抗），`2026-10` 暂缓至本地卡库更新后由模型自主选题（第三主参考 `main-03` 明确弃用）。主算力采用 Google Colab（Drive 持久化检查点），扩容/长跑接续采用 SSH 云 Linux GPU 平台。
+- **只读预检工具**：使用 `scripts/colab_formal_training_preflight.py --config configs/formal-training-2207-2210-v1.json` 校验配置、CB 评分版本（`common_fork_own_resources_v2`）、Python/CUDA 运行态及 `training.hold.json`（仍保持 `formal_training_authorized_now: false`）。
+- **课程恢复路径修复与旧检查点边界**：`scripts/local_foundation_course.py` 已增加 `resolve_course_period_environment`，在复用本机 `N:/YGO-Kito/_local_cpu_20261027` 符号链接缓存时绑定解包后的非符号链接原生资产并通过 `PeriodBuildAssets` 路径校验；同时实测确认 2026-11-11 遗留检查点 `2207-course-006-cuda` 在 `ScenarioCourse.restore_latest()` 阶段会因 `binding.rules_sha256` 变更触发 fail-closed 拒绝静默回滚，需在正式开训前决定「以新 2207 干净起点开训」或「为 11-11 检查点执行显式迁移」。
