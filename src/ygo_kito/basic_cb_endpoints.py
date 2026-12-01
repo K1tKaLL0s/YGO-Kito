@@ -14,6 +14,7 @@ import time
 from .cb_effect_points import average_resource_score, resource_bundle, resource_points
 
 PROFILE = '2207-tearlaments-merrli-kitkallos-mill-3-5-v1'
+STOCK_PROFILE = 'fixed-own-stock-window-v1'
 SAMPLES = 8192
 SEND_TO_GRAVE_OPTION = 1191  # Native system string ID for the offered send option.
 
@@ -258,7 +259,7 @@ def sample_endpoints(stock, extra, revive, rows, *, trials, seed, deadline=None)
     initial_resources, extended_resources = Counter(), Counter()
     count = 0
     for index in range(trials):
-        if deadline is not None and index % 32 == 0 and time.monotonic() >= deadline:
+        if deadline is not None and time.monotonic() >= deadline:
             break
         sim = Trial(stock, extra, revive, rng, rows)
         new = sim.window(sim.mill(8))
@@ -428,3 +429,147 @@ def estimate_endpoints(deck, rows, native, *, deadline, samples=SAMPLES):
                 resource_score=dict(first_window=average_resource_score(first_resources),
                                     after_continuation=average_resource_score(extended_resources)),
                 endpoints=endpoints)
+
+
+def _grave_draws(stock, catalog, used_codes, deadline):
+    """One fresh, unconditional self draw triggered by being milled by effect."""
+    result = {}
+    for code in stock:
+        if time.monotonic() >= deadline:
+            break
+        if code in used_codes:
+            continue
+        for record in catalog.effect_records(code):
+            trigger, operations = record['trigger'], record['operations']
+            if (trigger.get('event') != 'sent_to_grave' or trigger.get('zone') != 'grave'
+                    or trigger.get('reason') not in (None, 'effect') or trigger.get('origin') not in (None, 'deck')
+                    or trigger.get('additional_conditions') != 'none_in_recognized_activation_clause'
+                    or record['conditions'].get('status') != 'recognized' or record.get('unknown')
+                    or any(record.get(k) for k in ('costs','targets','restrictions','card_restrictions',
+                                                   'activation_requirements','activation_state_conditions'))
+                    or any(limit.get('status') != 'known' or limit.get('scope') not in
+                           ('same_name_shared_effects','same_name_all_effects','same_name_effect','this_card_effect')
+                           or limit.get('maximum',0) < 1 for limit in record.get('count_limits', ()))
+                    or len(operations) != 1):
+                continue
+            op = operations[0]
+            if (op['kind'] == 'draw' and op.get('owner') == 'self' and op.get('from_zones') == ['deck']
+                    and op.get('reason') == 'effect' and type(op.get('quantity')) is int and op['quantity'] > 0
+                    and not op.get('depends_on') and not op.get('optional')):
+                result[code] = max(result.get(code,0), op['quantity'])
+    return result
+
+
+def estimate_supply_window(deck, route, native, *, deadline, samples=128, assets=None):
+    """Estimate physical end-zone resources after fixed, native-confirmed random transfers.
+
+    The native audit supplies counts and provenance. Sample identities come
+    exclusively from the candidate inventory. Never turn an unseen combo
+    continuation into a proven summon or interruption.
+    """
+    from .route_search import effect_goal_witness
+    evidence = native.get('route_evidence', {})
+    scope = evidence.get('basic_cb_scope', {})
+    events = evidence.get('core_event_audit_not_policy_input', ())
+    observation = evidence.get('final_observation', {})
+    effects = {e['order']:e for e in evidence.get('basic_cb_resource_effects', ())}
+    held = sum(item['quantity'] for item in scope.get('known_outputs', ()) if item['zone'] == 'hand')
+    bodies = sum(item['quantity'] for item in scope.get('known_outputs', ()) if item['zone'] == 'monster')
+    terminal = route['kind'] != 'effect_resolution' and any(item['zone'] == 'monster' and
+        item['card_id'] == route['card_id'] and item['quantity'] > 0 for item in scope.get('known_outputs', ()))
+    def unknown(reason):
+        return dict(profile=STOCK_PROFILE, status='unestimated', reason=reason)
+    batches, observed_effects = [], set()
+    for step in scope.get('steps', ()):
+        outputs = step.get('random_outputs', ())
+        if not outputs:
+            continue
+        if len(step.get('card_ids', ())) != 1:
+            return unknown('ambiguous_random_effect')
+        code, index = step['card_ids'][0], effects.get(step['order'], {}).get('effect_index')
+        payments = [op for op in outputs if op.get('phase') == 'activation_payment']
+        if payments:
+            payment = payments[0]
+            paid = [e for e in events if e.get('player') == 0 and e['kind'] == 50 and e.get('reason',0) & 0x80
+                    and e.get('from_zone') == 1 and e.get('to_zone') == 32]
+            actors = [e.get('public_card') for e in events if e['kind'] == 70 and e.get('player') == 0]
+            if (len(payments) != 1 or actors != [code] or payment.get('kind') != 'banish'
+                    or payment.get('reason') != 'cost' or payment.get('from_zones') != ['deck']
+                    or payment.get('random') is not True or payment.get('owner') != 'self'
+                    or not paid or len(paid) != payment.get('quantity')):
+                return unknown('random_payment_unconfirmed')
+            batches.append(dict(card_id=code,effect_index=index,zone='banished',quantity=len(paid),reason='cost'))
+        resolved = [op for op in outputs if op.get('phase') == 'resolution']
+        if len(resolved) != 1 or len(outputs) != len(payments) + len(resolved):
+            return unknown('ambiguous_random_resolution')
+        op = resolved[0]
+        kind = op['kind']
+        if (op.get('phase') != 'resolution' or op.get('reason') != 'effect' or op.get('owner') != 'self'
+                or op.get('optional') or type(op.get('quantity')) is not int or op['quantity'] <= 0
+                or not (kind == 'draw' or kind in ('mill', 'send_grave') and op.get('random') is True
+                        and op.get('to_zone') in ('grave', 'graveyard') and op.get('from_zones') == ['deck'])):
+            return unknown('unsupported_random_transfer')
+        if type(index) is not int or (code, index) in observed_effects:
+            return unknown('ambiguous_random_resolution')
+        observed_effects.add((code, index))
+        objective = dict(kind='draw' if kind == 'draw' else 'mill', minimum=op['quantity'], effect_index=index)
+        witness = effect_goal_witness(dict(card_id=code, effect_objective=objective), events)
+        if not witness or witness['quantity'] != op['quantity']:
+            return unknown('random_supply_unconfirmed')
+        batches.append(dict(card_id=code, effect_index=index, zone='hand' if kind == 'draw' else 'graveyard',
+                            quantity=witness['quantity'], reason='effect'))
+    fixed = resource_bundle(terminal, held, bodies - int(terminal) > 0)
+    if not batches:
+        if route.get('effect_objective', {}).get('kind') in ('draw','mill'):
+            return unknown('random_supply_unconfirmed')
+        return dict(status='deterministic', resource_score=average_resource_score({fixed:1}))
+    # A later top-deck arrangement or return from a random destination
+    # changes the conditional stock. Keep its probabilities open.
+    if any(op.get('kind') in ('reorder', 'reorder_deck', 'excavate', 'top_deck', 'place_deck_top', 'reveal', 'reveal_deck', 'return_deck')
+           for step in scope['steps'] for op in step.get('operations', ())):
+        return unknown('ordered_deck_window')
+    stock = Counter(deck.main)
+    for item in scope.get('known_outputs', ()):
+        if item['zone'] not in ('extra', 'deck') and item['card_id'] in stock:
+            stock[item['card_id']] -= item['quantity']
+    size = sum(b['quantity'] for b in batches)
+    counts = observation.get('deck_counts', ())
+    if (not counts or min(stock.values(), default=0) < 0 or stock.total() != counts[0] + size
+            or observation.get('observer') != 0 or not observation.get('hand_counts')
+            or observation['hand_counts'][0] != held + sum(b['quantity'] for b in batches if b['zone'] == 'hand')):
+        return unknown('remaining_stock_unconfirmed')
+    sampled = list(stock.elements())
+    drawn = sum(b['quantity'] for b in batches if b['zone'] == 'hand')
+    bonuses = {}
+    if (assets is not None and any(b['zone'] == 'graveyard' for b in batches)
+            and not any(item['zone'] in ('monster','spell_trap') for item in scope.get('known_outputs', ()))
+            and not any(effect.get('restrictions') for effect in effects.values())):
+        from .effect_mechanisms import MechanismCatalog
+        catalog = MechanismCatalog(assets, tuple(+stock))
+        used_codes = {e['public_card'] for e in events if e['kind'] == 70 and e.get('public_card')}
+        bonuses = _grave_draws(+stock,catalog,used_codes,deadline)
+    rng, hits, scores, continuation_hits = random.Random(7), Counter(), Counter(), Counter()
+    for _ in range(samples):
+        if time.monotonic() >= deadline:
+            break
+        cards = iter(rng.sample(sampled, size))
+        reached = {(b['zone'], next(cards)) for b in batches for _ in range(b['quantity'])}
+        hits.update(reached)
+        continuations = {c for zone,c in reached if zone == 'graveyard' and c in bonuses
+                         and bonuses[c] <= len(sampled) - size}
+        continuation_hits.update(continuations)
+        # Choose a single attainable continuation; shared limits and competing
+        # effects cannot turn mutually exclusive draws into a larger bundle.
+        gain = max((bonuses[c] for c in continuations), default=0)
+        scores[resource_bundle(terminal, held + drawn + gain, bodies - int(terminal) > 0)] += 1
+    count = scores.total()
+    if not count:
+        return unknown('inference_budget_exhausted')
+    return dict(profile=STOCK_PROFILE, status='estimated' if count == samples else 'sample_budget_limited',
+                method='own_inventory_sampling', samples=count, seed=7, deck_cards_before_transfer=len(sampled),
+                batches=batches, opponents_considered=False, further_activations='one_unconditional_grave_draw',
+                continuation_endpoints=[dict(kind='grave_draw',card_id=c,quantity=n,hits=continuation_hits[c],
+                                             probability=continuation_hits[c]/count) for c,n in sorted(bonuses.items())],
+                resource_score=average_resource_score(scores), endpoints=[
+                    dict(zone=zone, card_id=c, hits=hits[zone,c], probability=hits[zone,c]/count)
+                    for zone in sorted({b['zone'] for b in batches}) for c in sorted(+stock)])

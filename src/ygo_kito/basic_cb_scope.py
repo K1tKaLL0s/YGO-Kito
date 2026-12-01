@@ -36,6 +36,7 @@ class LinearMainline:
         self.resolving_effect = None
         self.trigger_history_start = 0
         self.steps = []
+        self.resource_effects = []
         self.random_seen = False
         self.random_source_zones = set()
         self.event_cursor = 0
@@ -252,6 +253,9 @@ class LinearMainline:
             selection_role='materials' if getattr(request,'sum_selection',None) is not None or request.prompt.message == 20 else 'targets_or_cost' if action.kind == 'select' else None,
             random_outputs=deepcopy(random), random_result_branches_expanded=False)
         self.steps.append(step)
+        if record:
+            self.resource_effects.append(dict(order=step['order'], effect_index=record.get('effect_index'),
+                restrictions=deepcopy([*record.get('restrictions',()), *record.get('card_restrictions',())])))
         deck_choices = self._deck_choices(request)
         for ref in action.card_refs:
             if ref in deck_choices and getattr(cards[ref], 'scope', 'search') == 'search':

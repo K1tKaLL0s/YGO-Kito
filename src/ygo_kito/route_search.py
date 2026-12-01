@@ -19,6 +19,7 @@ from .duel_usage import REASON_COST, REASON_MATERIAL
 from .extra_routes import completed_special_summon, completed_fusion_summon, matches_fusion_summon_evidence, profile_for
 from .fusion_witness import is_fusion_material_transfer
 from .native import NativeError, NativeNormalEngine
+from .native_assets import RESOURCE_DEADLINE, ResourceDeadlineExceeded
 from .normal_duel import request_digest
 from .native_protocol import public_operation
 from .validation import ContractError, array, canonical_json, fields, integer
@@ -41,13 +42,15 @@ def shared_probe_seeds():
 
 
 @contextmanager
-def conditional_cb_search(*, preference=None):
+def conditional_cb_search(*, preference=None, deadline=None):
     """Explore an explicitly hypothesized own hand, never opening probability."""
     token = _CONDITIONAL_CB.set(True)
     preference_token = _CB_PREFERENCE.set(preference)
+    resource_token = RESOURCE_DEADLINE.set(deadline)
     try:
         yield
     finally:
+        RESOURCE_DEADLINE.reset(resource_token)
         _CB_PREFERENCE.reset(preference_token)
         _CONDITIONAL_CB.reset(token)
 
@@ -233,6 +236,7 @@ def _retained(engine, observation):
 def discover_goal(task, deck, assets, *, seconds=10., attempts=16, decision_budget=100, branch_budget=24,
                   width=4, required_activations=(), required_chain_resolutions=(), probe_seed=None,
                   selection_key=None, total_decision_budget=None):
+    started = time.monotonic()
     assets.validate(task, deck)
     integer(attempts, "discovery attempts", 0, 64)
     integer(decision_budget, "discovery decisions per branch", 1, 100)
@@ -262,7 +266,9 @@ def discover_goal(task, deck, assets, *, seconds=10., attempts=16, decision_budg
         from .fusion_witness import validate_fusion_witness
         validate_fusion_witness(witness,task.pool,assets)
     fusion_effects=witness if task.goal['kind']=='fusion_summon' else None
-    started, trials, branches, failures = time.monotonic(), [], 0, []
+    if RESOURCE_DEADLINE.get() is not None:
+        seconds = min(seconds, max(0., RESOURCE_DEADLINE.get() - started))
+    trials, branches, failures = [], 0, []
     branch_diagnostics=[]; expanded=0; incomplete=set(); pending=[]
     submitted = 0
     first_resources = last_resources = None
@@ -367,6 +373,8 @@ def discover_goal(task, deck, assets, *, seconds=10., attempts=16, decision_budg
                         audit.append({"player": req.observation.observer, "request_sha256": fingerprint, "action_id": action.action_id})
                         if linear is not None:
                             linear.select(req, action)
+                        if time.monotonic() - started >= seconds:
+                            break
                         engine.submit(ActionSelection(req.context.run_id, req.duel_id, req.decision_id, action.action_id))
                         submitted += 1
                         req = engine.next_decision()
@@ -387,7 +395,8 @@ def discover_goal(task, deck, assets, *, seconds=10., attempts=16, decision_budg
                                     "core_attempts": trials, "responses": audit, "core_event_kinds": [e["kind"] for e in engine.events],
                                     "trajectory_sha256": digest(audit), "elapsed_seconds": time.monotonic() - started, "unmet": [],
                                     "route_evidence": {"driver": DRIVER, "opponent": "neutral-pass-engineering-only", "conditional_only": True,
-                                        **({'basic_cb_scope':linear.receipt()} if linear is not None else {}),
+                                        **({'basic_cb_scope':linear.receipt(), 'basic_cb_resource_effects':linear.resource_effects}
+                                           if linear is not None else {}),
                                         **({"opening_assumption":assumption} if assumption is not None else {}),
                                         "material_preference": "public-fact-ranked", "sum_choices": sums,
                                         **({'fusion_summon_evidence':completed} if task.goal['kind'] == 'fusion_summon' else {}),
@@ -403,6 +412,9 @@ def discover_goal(task, deck, assets, *, seconds=10., attempts=16, decision_budg
                                                         **({'required_activations':list(required_activations)} if required_activations else {}),
                                                         **({'required_chain_resolutions':list(required_chain_resolutions)} if required_chain_resolutions else {})}}}
                     if len(audit) >= decision_budget:incomplete.add('decision_budget_exhausted')
+                    if time.monotonic() - started >= seconds:
+                        incomplete.add('time_budget_exhausted')
+                        break
                     if linear is not None and linear.unknown:incomplete.add('unknown_linear_conditions')
                     last_resources = _retained(engine, engine._observation(0))
                     if first_resources is None:
@@ -418,6 +430,9 @@ def discover_goal(task, deck, assets, *, seconds=10., attempts=16, decision_budg
                         'last_own_legal_intents':intents[-20:],
                         'chain_and_summon_events':[e for e in engine.events if e['kind'] in (62,63,70,72,73,74,75,76)][-32:]})
                     branch_diagnostics=branch_diagnostics[-4:]
+            except ResourceDeadlineExceeded:
+                incomplete.add('time_budget_exhausted')
+                break
             except NativeError as error:
                 # Unsupported messages terminate this branch; never replace a rule.
                 failures.append({"status": "unsupported_native_branch", "reason": str(error)[:256]})
@@ -455,7 +470,7 @@ def replay_discovered_goal(task, deck, assets, proof,*,required_activations=(),r
     fields(proof, {"status", "card_list_legal", "task_sha256", "deck_sha256", "starting_condition", "random_dependency",
                    "core_attempts", "responses", "core_event_kinds", "trajectory_sha256", "elapsed_seconds", "unmet", "route_evidence"})
     evidence = fields(proof["route_evidence"], {"driver", "opponent", "conditional_only", "material_preference", "sum_choices",
-        "final_observation", "core_event_audit_not_policy_input", "versions", "exploration"}, {"private_selection_key_audit_only","fusion_summon_evidence","opening_assumption","basic_cb_scope","objective_evidence"})
+        "final_observation", "core_event_audit_not_policy_input", "versions", "exploration"}, {"private_selection_key_audit_only","fusion_summon_evidence","opening_assumption","basic_cb_scope","objective_evidence","basic_cb_resource_effects"})
     exploration = discovery_exploration(evidence["exploration"])
     intent_schema=exploration.get('intent_schema_version',1)
     integer(intent_schema,'discovered intent schema',1,2)
@@ -531,8 +546,8 @@ def replay_discovered_goal(task, deck, assets, proof,*,required_activations=(),r
             req = engine.next_decision()
         if linear is not None:
             linear.observe(engine._observation(0), engine.events)
-            if (not linear.supports_goal(task.goal)
-                    or linear.receipt() != evidence['basic_cb_scope']):
+            if (not linear.supports_goal(task.goal) or linear.receipt() != evidence['basic_cb_scope']
+                    or 'basic_cb_resource_effects' in evidence and linear.resource_effects != evidence['basic_cb_resource_effects']):
                 raise ContractError('replayed basic CB mainline scope differs')
         activated={e['public_card'] for e in engine.events if e['kind']==70 and e.get('player')==0 and 'public_card' in e}
         completed = route_witness(task.goal, engine.events, engine._observation(0), fusion_effects=fusion_effects, **binding)

@@ -1,25 +1,73 @@
 """Integrity receipts for locally built, pinned native smoke resources."""
 
 from datetime import datetime
+from contextvars import ContextVar
+from contextlib import contextmanager
 import hashlib
 import json
+from os.path import normcase
 from pathlib import Path
 import re
+import time
 from zoneinfo import ZoneInfo
 
 from .engine import EngineUnavailable
 
 LOCK_PATH = Path(__file__).resolve().parents[2] / "configs/native-sources.lock.json"
 PERIOD_SCRIPT_LOCKS = LOCK_PATH.parent / "native-period-script-locks"
+RESOURCE_DEADLINE = ContextVar("native_resource_verification_deadline", default=None)
+
+
+class ResourceDeadlineExceeded(RuntimeError):
+    """The caller's budget ended before the resource lock could be checked."""
+
+
+def _check_deadline(deadline):
+    if time.monotonic() >= deadline:
+        raise ResourceDeadlineExceeded("native resource verification deadline reached")
+
+
+@contextmanager
+def resource_time_window(deadline):
+    token = RESOURCE_DEADLINE.set(deadline)
+    try:
+        yield
+    finally:
+        RESOURCE_DEADLINE.reset(token)
 
 
 def digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    deadline = RESOURCE_DEADLINE.get()
+    if deadline is None:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    _check_deadline(deadline)
+    result = hashlib.sha256()
+    with path.open('rb') as stream:
+        while block := stream.read(1024 * 1024):
+            result.update(block)
+            _check_deadline(deadline)
+    return result.hexdigest()
+
+
+def locked_script_paths(path: Path):
+    """Visit scripts in the lock's platform Path ordering, including short-budget reads."""
+    files = path.rglob("*.lua")
+    deadline = RESOURCE_DEADLINE.get()
+    if deadline is None:
+        yield from sorted(files)
+        return
+    entries = []
+    for entry in files:
+        _check_deadline(deadline)
+        entries.append((tuple(normcase(part) for part in entry.parts), entry))
+    for _, entry in sorted(entries):
+        _check_deadline(deadline)
+        yield entry
 
 
 def scripts_digest(path: Path) -> str:
     h = hashlib.sha256()
-    for entry in sorted(path.rglob("*.lua")):
+    for entry in locked_script_paths(path):
         h.update(entry.relative_to(path).as_posix().encode() + b"\0")
         h.update(bytes.fromhex(digest(entry)))
     return h.hexdigest()

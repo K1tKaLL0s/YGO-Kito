@@ -10,6 +10,93 @@ from ygo_kito.route_search import discover_goal, shared_probe_seeds
 
 
 class BasicCbProbeBudgetTests(unittest.TestCase):
+    def test_finite_resource_window_preserves_complete_hash_and_stops_an_expired_scan(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import time
+        from ygo_kito.native_assets import ResourceDeadlineExceeded, resource_time_window, scripts_digest
+        with TemporaryDirectory() as location:
+            root=Path(location)
+            (root/'sub').mkdir()
+            for name in ('z.lua','sub/a.lua','A.lua'):
+                (root/name).write_text(name)
+            expected=scripts_digest(root)
+            with resource_time_window(time.monotonic()+5):
+                self.assertEqual(scripts_digest(root), expected)
+            with resource_time_window(time.monotonic()-1):
+                with self.assertRaises(ResourceDeadlineExceeded):
+                    scripts_digest(root)
+            self.assertEqual(scripts_digest(root), expected)
+
+    def test_generic_common_hand_scores_distinct_goals_and_excludes_another_opening(self):
+        from tests.fixtures import synthetic_cb_mainline
+        from tests.test_basic_cb_scope import SymbolicObjectiveTests
+        from ygo_kito.basic_cb_inference import derived_candidate
+        from ygo_kito.build_contracts import digest
+        task, deck, assets = SymbolicObjectiveTests().fixture()
+        filtered = dict(player=0,turn=1,requires_opening_hand=[5])
+        fixed = derived_candidate(task,deck,dict(kind='link_summon',card_id=101,starting_conditions=filtered))
+        draw = dict(kind='effect_resolution',card_id=4,effect_objective=dict(kind='draw',effect_index=1,minimum=2))
+        random = derived_candidate(task,deck,dict(draw,starting_conditions=filtered))
+        other = derived_candidate(task,deck,dict(draw,starting_conditions=dict(filtered,requires_opening_hand=[4])))
+        calls = []
+        def verify(candidate,*args,**kwargs):
+            calls.append(candidate.sha256)
+            mainline = synthetic_cb_mainline([])
+            if candidate == fixed:
+                mainline['known_outputs'] = [dict(zone='monster',card_id=101,quantity=1)]
+            native = dict(exploration=dict(nodes_expanded=1),route_evidence=dict(basic_cb_scope=mainline))
+            return dict(status='constraints_and_route_verified',task_sha256=candidate.sha256,
+                        deck_sha256=digest(deck.to_dict()),native_route=native)
+        from ygo_kito.basic_cb_endpoints import estimate_supply_window
+        from ygo_kito.cb_effect_points import average_resource_score
+        def payoff(deck,goal,native,**kwargs):
+            if goal['kind'] == 'link_summon':
+                return estimate_supply_window(deck,goal,native,**kwargs)
+            return dict(profile='fixture',status='estimated',samples=2,
+                        resource_score=average_resource_score({(1,1,0):1,(0,2,0):1}))
+        with patch('ygo_kito.basic_cb_inference.proposals',return_value=[fixed,random,other]), \
+                patch('ygo_kito.basic_cb_endpoints.estimate_supply_window',side_effect=payoff):
+            result=infer_basic_cb(task,deck,assets,verifier=verify,**synthetic_cb_authorization(task,deck))
+        self.assertEqual(calls,[fixed.sha256,random.sha256])
+        self.assertEqual(result['route_selection']['rule'],'common_fork_resource_score')
+        self.assertEqual(result['route_selection']['selected_task_sha256'],random.sha256)
+        self.assertEqual(result['routes'][0]['score'],1.25)
+
+    def test_preparation_consumes_total_budget_without_starting_a_route(self):
+        from tests.test_basic_cb_scope import SymbolicObjectiveTests
+        task, deck, assets = SymbolicObjectiveTests().fixture()
+        clock = [0.]
+        def prepare(*args,**kwargs):
+            clock[0] = 2.
+            return []
+        with patch('ygo_kito.basic_cb_inference.time.monotonic',side_effect=lambda:clock[0]), \
+                patch('ygo_kito.basic_cb_inference.proposals',side_effect=prepare):
+            result = infer_basic_cb(task,deck,assets,**synthetic_cb_authorization(task,deck),seconds=1,
+                                    verifier=lambda *a,**kw:self.fail('expired verification'))
+        self.assertEqual(result['stop_reason'],'inference_budget_exhausted')
+        self.assertEqual(result['preparation_seconds'],2.)
+        self.assertFalse(result['failure_count_eligible'])
+
+    def test_verified_mainline_with_unpriced_random_window_remains_unknown(self):
+        from tests.test_basic_cb_scope import SymbolicObjectiveTests
+        from tests.fixtures import synthetic_cb_mainline
+        from ygo_kito.basic_cb_inference import proposals
+        from ygo_kito.build_contracts import digest
+        task,deck,assets = SymbolicObjectiveTests().fixture()
+        candidate = proposals(task,deck,assets)[0]
+        def verified(*args,**kwargs):
+            return dict(status='constraints_and_route_verified',task_sha256=candidate.sha256,deck_sha256=digest(deck.to_dict()),
+                        native_route=dict(normal_completion=True,exploration=dict(nodes_expanded=1),
+                                          route_evidence=dict(basic_cb_scope=synthetic_cb_mainline([]))))
+        with patch('ygo_kito.basic_cb_inference.proposals',return_value=[candidate]), \
+                patch('ygo_kito.basic_cb_endpoints.estimate_supply_window',return_value=dict(
+                    status='unestimated',reason='remaining_stock_unconfirmed')):
+            result=infer_basic_cb(task,deck,assets,verifier=verified,**synthetic_cb_authorization(task,deck))
+        self.assertEqual(result['stop_reason'],'random_payoff_unestimated')
+        self.assertFalse(result['failure_count_eligible'])
+        self.assertTrue(result['random_endpoint_estimates'][0]['native_mainline_verified'])
+
     def test_shared_cursor_is_lazy_and_scope_restores_after_exit_or_failure(self):
         clock = [0.]
         task = SimpleNamespace(schema_version=3, pool=(1, 9), goal={

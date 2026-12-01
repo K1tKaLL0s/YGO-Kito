@@ -2343,10 +2343,11 @@ class LuaEffectSource:
     """One receipt-bound byte snapshot shared by all catalogs for the asset instance."""
 
     def __init__(self, root, receipt):
+        from .native_assets import locked_script_paths
         directory = (Path(root) / "engine-src/scripts").resolve()
         self._scripts = {}
         hashes = sha256()
-        for path in sorted(directory.rglob("*.lua")):
+        for path in locked_script_paths(directory):
             relative = path.relative_to(directory).as_posix()
             if not path.resolve().is_relative_to(directory):
                 raise ContractError("Lua script resolves outside the locked source directory")

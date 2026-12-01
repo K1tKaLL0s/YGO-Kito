@@ -2,10 +2,12 @@ from copy import deepcopy
 from collections import Counter
 from types import SimpleNamespace
 import random
+import time
 import unittest
+from unittest.mock import patch
 
 from ygo_kito.basic_cb_endpoints import (
-    KAL, KIT, MERRLI, REINO, RULK, SCHEIREN, Trial, confirmed_supply, estimate_endpoints,
+    KAL, KIT, MERRLI, REINO, RULK, SCHEIREN, Trial, confirmed_supply, estimate_endpoints, estimate_supply_window,
 )
 from ygo_kito.cb_effect_points import RESOURCE_SCORE, average_resource_score, select_verified_route
 
@@ -39,6 +41,45 @@ def supply_receipt():
 
 
 class BasicCBEndpointTest(unittest.TestCase):
+    def test_generic_random_supply_uses_physical_stock_and_resolved_effect_only(self):
+        for starter, engine_card in ((11111,22222),(33333,44444)):
+            with self.subTest(starter=starter):
+                deck = SimpleNamespace(main=(starter,engine_card,engine_card,77))
+                operation = dict(kind='mill', phase='resolution', reason='effect', owner='self',
+                                 from_zones=['deck'], to_zone='grave', random=True, quantity=1)
+                evidence = dict(basic_cb_scope=dict(
+                    known_outputs=[dict(zone='graveyard',card_id=starter,quantity=1)],
+                    steps=[dict(order=1,card_ids=[starter],random_outputs=[operation],operations=[operation])]),
+                    basic_cb_resource_effects=[dict(order=1,effect_index=1,restrictions=[])],
+                    core_event_audit_not_policy_input=[dict(kind=70,player=0,public_card=starter,link=1,description=starter*16),
+                        dict(kind=72,link=1),dict(kind=50,player=0,public_card=987,from_zone=1,to_zone=16,reason=64),
+                        dict(kind=73,link=1)],
+                    final_observation=dict(observer=0,deck_counts=[2,40],hand_counts=[0,0]))
+                grave_draw = dict(trigger=dict(event='sent_to_grave',zone='grave',reason='effect',
+                                  additional_conditions='none_in_recognized_activation_clause'),
+                    conditions=dict(status='recognized'), operations=[dict(kind='draw',quantity=1,owner='self',
+                                    reason='effect',from_zones=['deck'])], count_limits=[])
+                records = SimpleNamespace(effect_records=lambda card:[grave_draw] if card == engine_card else [])
+                def estimate():
+                    return estimate_supply_window(deck,dict(kind='effect_resolution',card_id=starter),
+                        dict(route_evidence=evidence),deadline=time.monotonic()+10,samples=64,assets=object())
+                with patch('ygo_kito.effect_mechanisms.MechanismCatalog',return_value=records):
+                    good = estimate()
+                    self.assertEqual((good['status'],good['samples']),('estimated',64))
+                    self.assertNotIn(987,[row['card_id'] for row in good['endpoints']])
+                    payoff = good['continuation_endpoints'][0]
+                    self.assertTrue(0 < payoff['hits'] < 64)
+                    self.assertEqual(good['resource_score']['score'],.5*payoff['hits']/64)
+                    evidence['core_event_audit_not_policy_input'][2]['public_card'] = 55555
+                    self.assertEqual(estimate(),good)
+                    grave_draw['costs'] = [dict(kind='discard')]
+                    self.assertEqual(estimate()['resource_score']['score'],0.)
+                    evidence['core_event_audit_not_policy_input'][2]['reason'] = 128
+                    self.assertEqual(estimate()['reason'],'random_supply_unconfirmed')
+                    evidence['core_event_audit_not_policy_input'][2]['reason'] = 64
+                    evidence['final_observation']['deck_counts'][0] = 1
+                    self.assertEqual(estimate()['reason'],'remaining_stock_unconfirmed')
+
     def test_a_terminal_cannot_count_possible_hand_material_as_retained(self):
         sim = Trial([], Counter((KIT, KAL, RULK)), MERRLI, random.Random(7), {})
         sim.hand[REINO] = 2

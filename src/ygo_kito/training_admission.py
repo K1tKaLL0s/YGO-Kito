@@ -63,7 +63,8 @@ def _verified_native_receipt(task,deck,assets,proof):
                    'core_attempts','responses','core_event_kinds','trajectory_sha256','elapsed_seconds','unmet','route_evidence'})
     evidence=fields(native['route_evidence'],{'driver','opponent','conditional_only','material_preference','sum_choices',
         'final_observation','core_event_audit_not_policy_input','versions','exploration'},
-        {'private_selection_key_audit_only','fusion_summon_evidence','objective_evidence','opening_assumption','basic_cb_scope'})
+        {'private_selection_key_audit_only','fusion_summon_evidence','objective_evidence','opening_assumption','basic_cb_scope',
+         'basic_cb_resource_effects'})
     exploration=discovery_exploration(evidence['exploration'])
     integer(exploration['branch_budget'],'CB receipt branch budget',1,64)
     integer(exploration['branches_executed'],'CB receipt branch count',1,exploration['branch_budget'])
@@ -177,8 +178,14 @@ def verified_conditional_basic_cb(task,deck,basic_cb,*,assets=None):
                 or scope.get('random_result_branches_expanded') is not False or scope.get('unknown')):continue
         try:
             if route.get('random_supply_profile') is not None:
-                from .basic_cb_endpoints import PROFILE, confirmed_supply
-                if route['random_supply_profile'] != PROFILE or confirmed_supply(proof['native_route']) is None:
+                from .basic_cb_endpoints import PROFILE, STOCK_PROFILE, confirmed_supply, estimate_supply_window
+                profile = route['random_supply_profile']
+                if profile == PROFILE and confirmed_supply(proof['native_route']) is None:
+                    continue
+                if profile == STOCK_PROFILE and estimate_supply_window(deck,derived.goal['route_goal'],
+                        proof['native_route'],deadline=float('inf'),samples=1).get('status') != 'estimated':
+                    continue
+                if profile not in (PROFILE, STOCK_PROFILE):
                     continue
             if (proof.get('status')==accepted_status(derived) and proof.get('task_sha256')==derived.sha256 and
                     proof.get('deck_sha256')==subject and _verified_native_receipt(derived,deck,assets,proof)):return True

@@ -85,7 +85,7 @@ def _starting(cards):
     return {'player': 0, 'turn': 1, 'requires_opening_hand': list(cards)}
 
 
-def _ritual_openings(record, counts, rows, inventory):
+def _ritual_openings(record, counts, rows, inventory, *, deadline=None):
     from .construction_inventory import matches, selector, query_supported
     from .effect_records import operation_record
     from .effect_text import RITUAL_MATERIAL_RELEASE
@@ -114,6 +114,8 @@ def _ritual_openings(record, counts, rows, inventory):
             materials = [c for c in stock if rows[c]['type'] & 1 and 0 < (rows[c]['level'] & 255)]
             for size in (1, 2, 3):
                 for cards in combinations_with_replacement(materials, size):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return
                     if Counter(cards) - stock:
                         continue
                     levels = [rows[c]['level'] & 255 for c in cards]
@@ -139,6 +141,9 @@ def _effect_objectives(record, deck, rows, *, from_opening_hand=True):
             continue
         costs = scoped['costs']
         if any(not (cost['kind'] == 'pay_lp' and type(cost.get('quantity')) is int and 0 < cost['quantity'] < 8000
+                    or cost['kind'] == 'banish' and cost.get('from_zones') == ['deck']
+                    and cost.get('random') is True and cost.get('owner') == 'self' and cost.get('face_down') is True
+                    and type(cost.get('quantity')) is int and 0 < cost['quantity'] < len(deck.main)-count
                     or cost['kind'] == 'banish' and cost.get('from_zones') == ['extra']
                     and (cost.get('selector_query') or {}).keys() <= {'selector', 'face_up'}
                     and type(cost.get('quantity')) is int and 0 < cost['quantity'] <= len(deck.extra)) for cost in costs):
@@ -289,11 +294,21 @@ def derived_candidate(task, deck, route, effects=()):
     return BuildTask.from_dict(raw)
 
 
-def proposals(task,deck,assets,limit=8):
+def proposals(task,deck,assets,limit=8,*,deadline=None):
     integer(limit,'basic CB proposal limit',1,8)
+    # An explicit objective already binds its route. Catalog-wide proposal
+    # generation contributes no facts to this native verification.
+    if isinstance(task.goal.get('route_goal'),dict):
+        return [derived_candidate(task, deck, deepcopy(task.goal['route_goal']))]
     rows=assets.rows;counts=Counter(deck.main);result=[]
     catalog=MechanismCatalog(assets,tuple(set(deck.main+deck.extra)))
-    profiles={c:catalog.card(c) for c in counts}
+    def expired():
+        return deadline is not None and time.monotonic() >= deadline
+    profiles={}
+    for c in counts:
+        if expired():
+            return result
+        profiles[c]=catalog.card(c)
     starters=[c for c,p in profiles.items() if any(o['kind'] in ('mill','send_grave') and
         o.get('from_zones')==('deck',) and o.get('random') is False for e in p.effects for o in e.observed_operations)
         and rows[c]['type']&1 and not rows[c]['type']&EXTRA and rows[c]['level']&255<=4]
@@ -301,11 +316,6 @@ def proposals(task,deck,assets,limit=8):
         if len(result)>=limit:return
         candidate = derived_candidate(task, deck, route, () if effect is None else (effect,))
         if candidate not in result:result.append(candidate)
-    # An explicit construction objective is authoritative. Verify that same
-    # route and its activation requirements instead of replacing its meaning.
-    if isinstance(task.goal.get('route_goal'),dict):
-        add(deepcopy(task.goal['route_goal']))
-        return result
     groups={}
     from .construction_inventory import InventoryDependencies, matches, printed_extra_material_slots, printed_link_material
     inventory = InventoryDependencies(catalog)
@@ -317,10 +327,14 @@ def proposals(task,deck,assets,limit=8):
     # must not exhaust every proposal before a shorter Fusion is considered.
     for kind,target in ((kind,target) for kind in EXTRA_ROUTE_GOALS
                         for target in dict.fromkeys(deck.extra) if rows[target]['type'] & SUMMON_ROUTE_TYPES[kind]):
+        if expired():
+            break
         row=rows[target]
         bucket=groups.setdefault((kind,target),[])
         if kind=='fusion_summon':
             for code,profile in profiles.items():
+                if len(bucket) >= limit or expired():
+                    break
                 for effect in profile.effects:
                     if not any(o['kind']=='fusion_summon' for o in effect.operations):continue
                     # Only parsed material instructions establish sources and
@@ -362,6 +376,8 @@ def proposals(task,deck,assets,limit=8):
             if sum(counts[c] for c in materials) < count:
                 continue
             for cards in combinations_with_replacement(materials, count):
+                if expired():
+                    break
                 if not Counter(cards) - counts and (count != 2 or two_material_opening(cards, target, 'link', inventory)):
                     bucket.append((dict(kind=kind, card_id=target, starting_conditions=_starting(cards)), None))
                     if len(bucket) == limit:
@@ -373,6 +389,8 @@ def proposals(task,deck,assets,limit=8):
                 continue
             for a in mains:
                 for b in mains:
+                    if expired():
+                        break
                     if not rows[a]['type']&1 or not rows[b]['type']&1:continue
                     if a==b and counts[a]<2:continue
                     if xyz:
@@ -386,8 +404,10 @@ def proposals(task,deck,assets,limit=8):
                         break
                 if len(bucket)>=limit:break
     for code in mains:
+        if expired():
+            break
         for record in catalog.effect_records(code):
-            for target, opening in _ritual_openings(record, counts, rows, inventory):
+            for target, opening in _ritual_openings(record, counts, rows, inventory, deadline=deadline):
                 bucket = groups.setdefault(('ritual_summon', target), [])
                 if len(bucket) == limit:
                     break
@@ -407,6 +427,7 @@ def proposals(task,deck,assets,limit=8):
 
 def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=None,budget=None,scoring_theme=None,
                    construction_gate=None, execution_authorized=False, feedback_hard_check=None):
+    started = time.monotonic()
     from .construction_progress import FEEDBACK_HARD_CHECK_VERSION, FUNCTIONAL_GATE_VERSION, GATE_VERSION
     deck_sha = digest(deck.to_dict())
     valid_gate = (
@@ -431,31 +452,47 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
             stop_reason='construction_pass_and_execution_authorization_required')
     from .build_pipeline import verify_goal
     from .build_semantics import accepted_status
-    from .route_search import conditional_cb_search
     if budget is not None:seconds=min(seconds,budget.check('basic_cb_inference_start'))
     before=(task.sha256,digest(deck.to_dict()));assets.validate(task,deck)
     integer(limit, 'basic CB proposal limit', 1, 8)
-    from .basic_cb_endpoints import estimate_endpoints, profile_candidates
-    planned = profile_candidates(task, deck, assets)[:limit]
-    candidates = [p[0] for p in planned]
-    if len(candidates) < limit:
-        candidates.extend(c for c in proposals(task, deck, assets, limit=limit) if c not in candidates)
-        candidates = candidates[:limit]
+    from .native_assets import ResourceDeadlineExceeded, resource_time_window
+    # Returning a checked receipt also consumes the caller's wall budget.
+    # Native file reads and action submissions finish their current operation
+    # at a cooperative checkpoint, so leave a short closing interval.
+    deadline = started + seconds - (min(.25, seconds / 20) if verifier is None else 0.)
+    planned, candidates = (), []
+    # Every native launch must hash the physical resource lock again. Use
+    # this asset instance's measured check time for admission of new work.
+    native_setup = getattr(assets, 'native_resource_check_seconds', 0.) if verifier is None else 0.
+    startup_fits = deadline - time.monotonic() > native_setup
+    with resource_time_window(deadline):
+        try:
+            if startup_fits:
+                from .basic_cb_endpoints import estimate_endpoints, estimate_supply_window, profile_candidates
+                planned = profile_candidates(task, deck, assets)[:limit]
+            candidates = [p[0] for p in planned]
+            if startup_fits and len(candidates) < limit and time.monotonic() < deadline:
+                candidates.extend(c for c in proposals(task, deck, assets, limit=limit, deadline=deadline) if c not in candidates)
+                candidates = candidates[:limit]
+        except ResourceDeadlineExceeded:
+            pass  # Retain completed proposals. No unverified route can be scored.
     from .cb_effect_points import (
-        RESOURCE_SCORE, average_resource_score, resource_bundle, route_comparison_key,
+        RESOURCE_SCORE, route_comparison_key,
         route_effect_points, select_verified_route,
     )
     theme=scoring_theme or 'material_summon'
     points=route_effect_points(theme)
     scores=[0.]*len(candidates);ranking='bounded_public_effect_material_proposals'
-    if builder is not None and len(candidates) > len(planned):
+    if builder is not None and len(candidates) > len(planned) and time.monotonic() < deadline:
         import torch
         model=builder.models['build_goal'];mode=model.training;model.eval()
         try:
             from .device import model_device
             with torch.no_grad():
-                scores[len(planned):] = [float(model(builder.encoder.batch(c, [deck], device=model_device(model))).item())
-                                         for c in candidates[len(planned):]]
+                for i in range(len(planned), len(candidates)):
+                    if time.monotonic() >= deadline:
+                        break
+                    scores[i] = float(model(builder.encoder.batch(candidates[i], [deck], device=model_device(model))).item())
         finally:model.train(mode)
         if any(not math.isfinite(n) for n in scores):raise ContractError('Non-finite basic CB search ordering')
         ranking='existing_goal_model_search_order_uncalibrated_not_quality'
@@ -473,23 +510,37 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
         families.setdefault((route['kind'],route['card_id']),[]).append(i)
     order=list(range(len(planned))) + [i for group in zip_longest(*(sorted(indices,key=lambda i:-scores[i])
            for indices in families.values())) for i in group if i is not None]
-    # Setup, including a cold torch import, is not action exploration time.
-    started=time.monotonic()
+    prepared = time.monotonic()
+    shortest_verified_seconds = None
     for i in order:
         candidate = candidates[i]
-        if i >= len(planned) and verified_routes:
-            if planned and comparison_key is None:
-                break  # The registered common-fork alternatives were both considered.
-            if route_comparison_key(candidate.goal['route_goal']) != comparison_key:
-                continue
-        remaining=seconds-(time.monotonic()-started)
+        if comparison_key is not None and route_comparison_key(candidate.goal['route_goal'])[:3] != comparison_key:
+            continue
+        remaining=deadline-time.monotonic()
+        if remaining <= 0:
+            break
         if budget is not None:remaining=min(remaining,budget.check('before_basic_cb_route'))
+        # Keep enough time to serialize the existing winner after optional
+        # exploration. The same absolute cutoff reaches core setup and search.
+        reserve = min(.25, seconds / 20) if verified_routes else 0.
+        remaining -= reserve
         if remaining<=0:break
+        if remaining < native_setup:
+            break
+        if shortest_verified_seconds is not None and remaining < shortest_verified_seconds:
+            break
         # Allow native startup and action exploration within the original
         # inference deadline; later interleaved proposals may remain untried.
         blind = i < len(planned) and planned[i][1]
-        with conditional_cb_search(preference=planned[i][2] if i < len(planned) else None):
-            proof=verify(candidate,deck,assets,seconds=min(10.,remaining),attempts=16,decision_budget=100)
+        route_seconds = min(30. if len(order) == 1 else 10., remaining)
+        from .route_search import conditional_cb_search
+        with conditional_cb_search(preference=planned[i][2] if i < len(planned) else None,
+                                   deadline=min(deadline - reserve, time.monotonic() + route_seconds)):
+            try:
+                proof=verify(candidate,deck,assets,seconds=route_seconds,attempts=16,decision_budget=100)
+            except ResourceDeadlineExceeded:
+                proof=dict(status='not_run',search_started=False,normal_completion=False,
+                           incomplete_reasons=['time_budget_exhausted'])
         if budget is not None:budget.check('after_basic_cb_route')
         attempts.append({'task':candidate.to_dict(),'task_sha256':candidate.sha256,'model_score_uncalibrated':scores[i],
                          'proof':proof,'unknown_used_as_negative_label':False})
@@ -499,14 +550,18 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
                 and scope.get('random_result_branches_expanded') is False
                 and proof.get('status')==accepted_status(candidate) and
                 proof.get('task_sha256')==candidate.sha256 and proof.get('deck_sha256')==before[1])
-        if blind:
-            deadline = started + seconds
+        if blind or verified:
+            estimate_deadline = deadline - reserve
             if budget is not None:
-                deadline = min(deadline, time.monotonic() + budget.check('before_endpoint_estimation'))
-            estimate = estimate_endpoints(deck, assets.rows, proof['native_route'] if verified else {},
-                                          deadline=deadline)
-            random_endpoints.append(dict(estimate, task=candidate.to_dict(), task_sha256=candidate.sha256,
-                                         deck_sha256=before[1], native_mainline_verified='batches' in estimate))
+                estimate_deadline = min(estimate_deadline, time.monotonic() + budget.check('before_endpoint_estimation'))
+            native = proof.get('native_route', proof)
+            if blind:
+                estimate = estimate_endpoints(deck, assets.rows, native if verified else {}, deadline=estimate_deadline)
+            else:
+                estimate = estimate_supply_window(deck, candidate.goal['route_goal'], native, assets=assets, deadline=estimate_deadline)
+            if estimate['status'] != 'deterministic':
+                random_endpoints.append(dict(estimate, task=candidate.to_dict(), task_sha256=candidate.sha256,
+                                             deck_sha256=before[1], native_mainline_verified=verified))
             if not verified or 'resource_score' not in estimate:
                 continue
         if verified:
@@ -519,30 +574,24 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
                    'assumption':'conditional_own_opening_from_this_deck',
                    'mainline':deepcopy(scope),
                    'origin':'inferred_after_construction_gate'}
-            if blind:
+            if estimate.get('profile'):
                 row['random_supply_profile'] = estimate['profile']
-            elif i >= len(planned) and comparison_key is None:
-                comparison_key = route_comparison_key(candidate.goal['route_goal'])
-            if i < len(planned):
-                if blind:
-                    value = estimate['resource_score']['after_continuation']
-                else:
-                    known_outputs = scope['known_outputs']
-                    target = candidate.goal['route_goal']['card_id']
-                    kept_hand = sum(item['quantity'] for item in known_outputs if item['zone'] == 'hand')
-                    spare = any(item['zone'] == 'monster' and item['card_id'] != target for item in known_outputs)
-                    value = average_resource_score({resource_bundle(True, kept_hand, spare): 1})
-                row['block_score'] = row['score']
-                row.update(score=value['score'], score_breakdown=value['score_breakdown'],
-                           score_minimum=value['minimum'], score_method=RESOURCE_SCORE)
+            comparison_key = route_comparison_key(candidate.goal['route_goal'])[:3]
+            value = estimate['resource_score']['after_continuation'] if blind else estimate['resource_score']
+            row['block_score'] = row['score']
+            row.update(score=value['score'], score_breakdown=value['score_breakdown'],
+                       score_minimum=value['minimum'], score_method=RESOURCE_SCORE)
             verified_routes.append(row)
+            elapsed = native.get('elapsed_seconds', 0.)
+            shortest_verified_seconds = elapsed if shortest_verified_seconds is None else min(shortest_verified_seconds, elapsed)
     selected, selection_rule = select_verified_route(verified_routes)
     routes = [selected] if selected is not None else []
     alternatives = [row for row in verified_routes if row is not selected]
     if before!=(task.sha256,digest(deck.to_dict())):raise ContractError('Basic CB inference cannot modify construction or its goal')
     searched = any(expanded(attempt['proof']) for attempt in attempts)
     endpoints_estimated = any(result.get('samples', 0) > 0 for result in random_endpoints)
-    completed=bool(routes) or endpoints_estimated or (searched and len(attempts)==len(candidates) and
+    pending_random = any(row['native_mainline_verified'] and row['status'] == 'unestimated' for row in random_endpoints)
+    completed=bool(routes) or endpoints_estimated or (not pending_random and searched and len(attempts)==len(candidates) and
         all(a['proof'].get('native_route',a['proof']).get('normal_completion') is True for a in attempts))
     from .basic_cb_scope import VERSION
     cand_version = (
@@ -557,9 +606,12 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
         'subject_deck_sha256':before[1],'status':('routes_inferred' if routes else 'endpoints_estimated' if endpoints_estimated else
             'no_route_found' if completed else 'bounded_inference_unknown' if searched else 'not_run'),
         'stop_reason':('route_inferred' if routes else 'random_endpoints_completed' if endpoints_estimated else
-            'no_supported_proposals' if not candidates else
+            'random_payoff_unestimated' if pending_random else
+            'insufficient_native_startup_budget' if not startup_fits and native_setup else
+            'inference_budget_exhausted' if time.monotonic() >= deadline else 'no_supported_proposals' if not candidates else
             'completed_without_route' if completed else 'incomplete_route_search' if searched else 'no_action_expansion'),
         'candidate_generation':ranking,'candidate_count':len(candidates),'attempts':attempts,'routes':routes,
+        'preparation_seconds':prepared-started, 'elapsed_seconds':time.monotonic()-started,
         'route_selection': {'rule': selection_rule,
                             'selected_task_sha256': selected['proof']['task_sha256'] if selected is not None else None,
                             'alternative_task_sha256s': [row['proof']['task_sha256'] for row in alternatives]},

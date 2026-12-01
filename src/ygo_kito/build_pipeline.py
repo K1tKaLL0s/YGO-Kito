@@ -93,7 +93,9 @@ class CatalogNativeEngine(NativeNormalEngine):
 class BuildAssets:
     def __init__(self, root):
         self.root = Path(root).resolve()
+        verified_at = time.monotonic()
         self.receipt = verify_resources(self.root)
+        self.native_resource_check_seconds = time.monotonic() - verified_at
         self._lua_assets_verified = True
         src = self.root / "engine-src"
         with sqlite3.connect((src / "database/locales/zh-CN/cards.cdb").as_uri() + "?mode=ro", uri=True) as db:
