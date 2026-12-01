@@ -154,6 +154,7 @@ def extract_replay_summary(
         "budget_truncated": truncated,
         "attribution_mode": "mode_a_heuristic",
         "truth_eligible": True,
+        "action_truth_eligible": False,
         "replay_sha256": raw["replay_sha256"],
         "format": raw["format"],
         "recorded_at_unix": raw["recorded_at_unix"],
@@ -192,3 +193,66 @@ def stratified_replay_batch(
         "stats": dict(stats),
         "records": records,
     }
+
+
+def aligned_seat_actions(episode, *, period_id, versions, resources):
+    """Read verified actor actions and public events until the next legal prompt."""
+    from ygo_kito.contracts import Versions
+    from ygo_kito.coordinator_review import _native_trace, _played_windows, _replay_steps
+    from ygo_kito.model_auxiliary import align_observations
+
+    if not period_id or not versions or not resources:
+        raise ReplayDataError('a period and its locked versions and resource receipt are required')
+    def excluded(reason):
+        return dict(status='excluded', reason=reason, windows=[], eligible_windows=0)
+    if episode.get('source') != 'live-core-actor-seat':
+        return excluded('missing_seat_native_episode')
+    expected = Versions.from_dict(versions)
+    try:
+        played = _played_windows(episode)
+        trace = _native_trace(episode)
+        if trace is None or trace.get('resources') != resources:
+            return excluded('unbound_native_resources')
+        if any(req.context.versions != expected for req, _ in played.values()):
+            return excluded('period_or_core_version_mismatch')
+        seat = episode['summary']['actor_seat']
+        frames = align_observations(trace, _replay_steps(played), seat)
+        indices = {index: digest for index, _, digest in frames if digest is not None}
+        events = trace['events']
+        prompts = [i for i, event in enumerate(events) if 10 <= event['kind'] <= 26 and event['kind'] != 17]
+        windows = []
+        for start, stop, response in zip(prompts, prompts[1:] + [len(events)], trace['responses']):
+            if start not in indices:
+                continue
+            identity = indices[start]
+            request, selected = played[identity]
+            if response['action_id'] != selected:
+                return excluded('action_differs_from_native_response')
+            observed = []
+            for i in range(start + 1, stop):
+                event = events[i]
+                if event['kind'] in (5, 50, 60, 61, 62, 63, 64, 65, 70, 71, 72, 73, 74, 75, 76):
+                    observed.append(dict(event_index=i, **{k: event[k] for k in
+                        ('kind', 'player', 'link', 'public_card', 'public_summoning_card', 'to_zone')
+                        if k in event}))
+            dto = request.to_dict()
+            windows.append(dict(request_sha256=identity, actor_seat=seat, input=dict(
+                observation=dto['observation'], legal_actions=dto['actions'], prompt=dto['prompt']),
+                supervision=dict(action_id=selected, event_index=start, observed_public_events=observed,
+                    settlement_observed=any(e['kind'] in (50,61,63,65,73,75,76) for e in observed))))
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        return excluded(str(exc))
+    return dict(status='aligned', period_id=period_id, versions=versions, eligible_windows=len(windows),
+        windows=windows)
+
+
+def read_aligned_seat_actions(index_root, artifact_id, trace_path, *, period_id, versions, resources):
+    """Resolve an archived episode and its separately stored native trace without replaying it."""
+    from ygo_kito.data_isolation import DataIndex
+    from ygo_kito.validation import read_json
+
+    artifact = DataIndex(index_root, read_only=True).artifact(artifact_id)
+    if artifact['family'] != 'duel':
+        raise ReplayDataError('a duel episode is required')
+    return aligned_seat_actions(dict(artifact['payload'], _private_audit=read_json(Path(trace_path))),
+        period_id=period_id, versions=versions, resources=resources)

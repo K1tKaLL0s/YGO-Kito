@@ -20,7 +20,6 @@ import gzip
 import json
 from pathlib import Path
 import random
-import sqlite3
 from typing import Any, Optional
 
 from .contracts import (
@@ -41,7 +40,8 @@ from .facts_and_index import (
 )
 from .hard_rules import evaluate_gravekeeper_spiritualist_counterfactual
 from .proposals import ONLINE_REGULAR_BUDGET, NaturalCandidateProposer
-from .replay_pipeline import stratified_replay_batch
+from .replay_pipeline import extract_replay_summary, stratified_replay_batch
+from .replay_source_groups import partition_replay_seats
 
 
 def _write_jsonl_gz(path: Path, rows: list[dict[str, Any]]):
@@ -189,6 +189,7 @@ def _make_sample(
     state_flags: Optional[dict[str, Any]] = None,
     use_cache: bool = True,
     versions: Optional[dict[str, Any]] = None,
+    replay_seat: Optional[dict[str, Any]] = None,
     as_of: str = "2026-11-01",
 ) -> dict[str, Any]:
     banlist_sec = (versions or {}).get("banlist")
@@ -225,6 +226,11 @@ def _make_sample(
         "environment_ref": env_ref,
         "quantities": q_dict,
     }
+    if replay_seat is not None:
+        query['deck'] = {zone: None if cards is None else [c for c, n in cards for _ in range(n)]
+                         for zone, cards in replay_seat['deck'].items()}
+        query['deck']['observed'] = replay_seat['observed']
+        query['deck']['unknown_cards'] = replay_seat['unknown_cards']
     rec = SampleRecord(
         schema_version=SCHEMA_VERSION,
         sample_id=sample_id,
@@ -256,6 +262,8 @@ def build_all_datasets(
     out_dir: Path,
     seed: int = 20261124,
     run_wsl_e1_e2: bool = True,
+    replay_index: Optional[Path] = None,
+    replay_links=(),
 ) -> dict[str, Any]:
     rng = random.Random(seed)
     out_dir = Path(out_dir)
@@ -282,81 +290,60 @@ def build_all_datasets(
                 return sec
         return None
 
-    # Hold out specific reference replay files so live OOD self-audit remains strictly unseen
     held_out_replays = {"000001.yrp", "000021.yrp", "000041.yrp", "000061.yrp"}
-    replay_batch = stratified_replay_batch(replay_dir, limit=260, full_game_ratio=0.10) if replay_dir.exists() else {"records": []}
-    replay_decks: list[tuple[str, str, dict[int, int], set[int]]] = []
-    seen_replay_sigs: set[str] = set()
-    for r in replay_batch.get("records", []):
-        if r.get("status") != "ok" or not r.get("decks"):
+    records = (stratified_replay_batch(replay_dir, limit=260)["records"] if replay_dir.exists() else [])
+    sampled_names = {Path(r['path']).name for r in records}
+    for name in sorted(held_out_replays - sampled_names):
+        if (replay_dir / name).is_file():
+            records.append(extract_replay_summary(replay_dir / name))
+    seats = partition_replay_seats(records, store, rng=rng, holdout_names=held_out_replays,
+        links=replay_links, deck_index=replay_index)
+    replay_by_split = defaultdict(list)
+    seen = set()
+    all_replay_scs = {sc for row in seats for sc in row['setcodes']}
+    dominant_splits = {}
+    for row in seats:
+        if row['dominant_setcode'] is not None:
+            dominant_splits[row['dominant_setcode']] = row['split']
+        if not row['observed']['main'] or not row['observed']['extra'] or row['unknown_cards']:
+            row['eligibility'] = 'masked_incomplete_inventory'
             continue
-        if Path(r.get("path", "")).name in held_out_replays:
+        if sum(n for _, n in row['deck']['main']) < 40:
+            row['eligibility'] = 'insufficient_main'
             continue
-        for d in r["decks"]:
-            counts: Counter[int] = Counter()
-            main_total = 0
-            for cid, n in d.get("main", ()):
-                counts[int(cid)] += int(n)
-                main_total += int(n)
-            for cid, n in d.get("extra", ()):
-                counts[int(cid)] += int(n)
-            if main_total < 40:
-                continue
-            banlist_sec = _deck_legal_banlist(dict(counts))
-            if banlist_sec is None:
-                continue
-            sig = canonical_digest(sorted(counts.items()))
-            if sig in seen_replay_sigs:
-                continue
-            seen_replay_sigs.add(sig)
-            sc_freq: Counter[int] = Counter()
-            deck_scs: set[int] = set()
-            for cid, n in counts.items():
-                f = store.get(cid)
-                if f:
-                    for sc in f.archetype_setcodes:
-                        sc_freq[sc] += n
-                        deck_scs.add(sc)
-            dom_sc = sc_freq.most_common(1)[0][0] if sc_freq else 0
-            gid = f"replay_dom:{dom_sc:#06x}"
-            replay_decks.append((gid, banlist_sec, dict(counts), deck_scs))
+        banlist = _deck_legal_banlist(row['counts'])
+        if banlist is None or row['split'] == 'reserved':
+            row['eligibility'] = 'reserved' if row['split'] == 'reserved' else 'no_compatible_banlist'
+            continue
+        if row['deck_identity'] in seen:
+            row['eligibility'] = 'duplicate_after_grouping'
+            continue
+        seen.add(row['deck_identity'])
+        row['eligibility'] = 'eligible'
+        replay_by_split[row['split']].append((row['source_group_id'], banlist, row['counts'], row))
+    _write_jsonl(out_dir / 'replay-source-partitions.jsonl', seats)
+    train_replays, dev_replays, cal_replays = (replay_by_split[k] for k in ('train', 'dev', 'calibration'))
 
-    # Reserve test_clusters strictly disjoint from any archetype setcode seen in replay_decks
-    all_replay_scs: set[int] = set()
-    for _, _, _, scs in replay_decks:
-        all_replay_scs.update(scs)
     rng.shuffle(clusters)
     pure_unseen_clusters = [c for c in clusters if c["setcode"] not in all_replay_scs]
-    mixed_clusters = [c for c in clusters if c["setcode"] in all_replay_scs]
     assert len(pure_unseen_clusters) >= 55, f"Need >=55 unseen clusters, got {len(pure_unseen_clusters)}"
-
     test_clusters = pure_unseen_clusters[:45]
-    rem_clusters = pure_unseen_clusters[45:] + mixed_clusters
-    rng.shuffle(rem_clusters)
-    cal_clusters = rem_clusters[:20]
-    dev_clusters = rem_clusters[20:50]
-    reg_clusters = rem_clusters[50:62]
-    train_clusters = rem_clusters[62:]
-
-    # Group replay decks by source_group_id BEFORE disjointly assigning to train / dev / calibration
-    replay_by_gid: dict[str, list[tuple[str, str, dict[int, int]]]] = defaultdict(list)
-    for gid, ban_sec, dc, _ in replay_decks:
-        replay_by_gid[gid].append((gid, ban_sec, dc))
-    rep_gids = sorted(replay_by_gid.keys())
-    rng.shuffle(rep_gids)
-    train_rep_gids = rep_gids[:max(1, int(0.75 * len(rep_gids)))]
-    dev_rep_gids = rep_gids[max(1, int(0.75 * len(rep_gids))):max(2, int(0.90 * len(rep_gids)))]
-    cal_rep_gids = rep_gids[max(2, int(0.90 * len(rep_gids))):]
-    train_replays = [item for gid in train_rep_gids for item in replay_by_gid[gid]]
-    dev_replays = [item for gid in dev_rep_gids for item in replay_by_gid[gid]]
-    cal_replays = [item for gid in cal_rep_gids for item in replay_by_gid[gid]]
+    test_families = {c['setcode'] for c in test_clusters}
+    remaining = [c for c in clusters if c['setcode'] not in test_families and c['setcode'] not in dominant_splits]
+    rng.shuffle(remaining)
+    cal_clusters, dev_clusters = remaining[:20], remaining[20:50]
+    reg_clusters, train_clusters = remaining[50:62], remaining[62:]
+    for cl in clusters:
+        dest = dominant_splits.get(cl['setcode'])
+        if dest in ('train', 'dev', 'calibration'):
+            {'train': train_clusters, 'dev': dev_clusters, 'calibration': cal_clusters}[dest].append(cl)
 
     # Build CooccurrencePriorIndex STRICTLY from train sources only (zero dev/cal/test leakage!)
     cooccur_train = CooccurrencePriorIndex(smoothing=1.0)
     train_deck_inputs = []
     for cl in train_clusters:
         train_deck_inputs.append((cl["group_id"], cl["cards"]))
-    for gid, _, d_counts in train_replays:
+    for gid, _, d_counts, _ in train_replays:
         train_deck_inputs.append((gid, list(d_counts.keys())))
     cooccur_train.fit_decks(train_deck_inputs)
 
@@ -564,11 +551,13 @@ def build_all_datasets(
     hist_target = 420
     rep_used = 0
     for idx in range(hist_target):
+        replay_seat = None
         if idx % 2 == 0 and train_replays and rep_used < len(train_replays) * 2:
-            gid, ban_sec, d_counts = train_replays[rep_used % len(train_replays)]
+            gid, ban_sec, d_counts, replay_seat = train_replays[rep_used % len(train_replays)]
             rep_used += 1
             t_list, hard_neg_refs = _annotate_replay_axes(proposer_train, d_counts, ban_sec)
             if not t_list:
+                replay_seat = None
                 # Fallback to cluster deck if replay deck had no strong connected axis
                 cl = train_clusters[idx % len(train_clusters)]
                 gid = cl["group_id"]
@@ -642,6 +631,7 @@ def build_all_datasets(
 
         train_rows.append(_make_sample(
             sample_id=f"train_hist_{idx:04d}",
+            replay_seat=replay_seat,
             source_group_id=gid,
             split="train",
             source_type="historical_mechanism",
@@ -924,11 +914,12 @@ def build_all_datasets(
         pos_count = target_count - neg_count
         for idx in range(pos_count):
             if idx < len(rep_list):
-                gid, ban_sec, d_counts = rep_list[idx]
+                gid, ban_sec, d_counts, replay_seat = rep_list[idx]
                 t_list, hard_neg_refs = _annotate_replay_axes(proposer_cold, d_counts, ban_sec)
                 if t_list:
                     rows.append(_make_sample(
                         sample_id=f"{prefix}_{idx:04d}",
+                        replay_seat=replay_seat,
                         source_group_id=gid,
                         split=split_name,
                         source_type="historical_mechanism",
@@ -1400,6 +1391,8 @@ def main():
     parser = argparse.ArgumentParser(description="Build v1.3.2 Axis Cognition Datasets")
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--no-wsl", action="store_true")
+    parser.add_argument("--replay-index", type=Path, help="Read-only existing SQLite decks(identity) index")
+    parser.add_argument("--replay-links", type=Path, help="JSON list of variant/comparison seat pairs")
     args = parser.parse_args()
     mod_root = Path(__file__).resolve().parents[2]
     db_dir = mod_root / "migrated_resources/databases"
@@ -1410,6 +1403,8 @@ def main():
         replay_dir=Path(r"N:\YGO-Kito\Replay\replays"),
         out_dir=Path(args.out_dir),
         run_wsl_e1_e2=(not args.no_wsl),
+        replay_index=args.replay_index,
+        replay_links=json.loads(args.replay_links.read_text(encoding='utf-8')) if args.replay_links else (),
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
