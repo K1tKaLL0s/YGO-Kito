@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.deployment_prepare import (MANIFEST, REQUIRED_FILES, fingerprint, hardware,
+from scripts.deployment_prepare import (MANIFEST, REQUIRED_FILES, allowed, fingerprint, hardware,
     pinned_dependencies_match, prepare_bundle, preflight, verify_bundle)
 from ygo_kito.engine import EngineUnavailable
 from ygo_kito.agent_monitor import RunReporter
@@ -20,6 +20,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class DeploymentPreparationTests(unittest.TestCase):
+    def test_cognition_ships_code_and_safe_tests_separately_from_model_assets(self):
+        for name in ("axis_cognition/src/axis_cognition/runtime.py", "axis_cognition/tests/test_blind_evaluation.py",
+                     "axis_cognition/configs/inference.json"):
+            self.assertTrue(allowed(name), name)
+        for name in ("axis_cognition/migrated_resources/index.json", "axis_cognition/src/model.pt"):
+            self.assertFalse(allowed(name), name)
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)

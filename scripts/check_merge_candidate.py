@@ -7,7 +7,6 @@ import argparse
 from collections import Counter
 import datetime
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -18,12 +17,11 @@ import time
 import unittest
 
 ROOT=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(ROOT/"src"))
-sys.path.insert(0,str(ROOT))
+sys.path[:0] = [str(ROOT), str(ROOT/"src"), str(ROOT/"axis_cognition"/"src"), str(ROOT/"axis_cognition"/"tests")]
 MODULES=(
     "tests.test_intent_model","tests.test_construction_model","tests.test_construction_binding",
     "tests.test_construction_logic","tests.test_construction_cli","tests.test_build_intent",
-    "tests.test_construction_request_intent",
+    "tests.test_construction_request_intent", "tests.test_construction_play_constraints",
     "tests.test_build_contracts","tests.test_build_semantics","tests.test_catalog_discovery",
     "tests.test_combined_goals","tests.test_cli","tests.test_agent_contract",
     "tests.test_model_group_invariants","tests.test_training_checkpoint_contract",
@@ -34,7 +32,8 @@ MODULES=(
     "tests.test_training_input","tests.test_deployment_prepare","tests.test_training_plan",
     "tests.test_historical_listing","tests.test_external_policy_bridge",
     "tests.test_period_runtime","tests.test_period_host","tests.test_semantic_solver",
-    "tests.test_duel_model","tests.test_lora","tests.test_coordinator_model","tests.test_group_runner",
+    "tests.test_duel_model", "tests.test_duel_baseline", "tests.test_duel_response",
+    "tests.test_duel_live_extensions", "tests.test_lora","tests.test_coordinator_model","tests.test_group_runner",
     "tests.test_merge_candidate_context","tests.test_coordinator",
     "tests.test_group_initialization","tests.test_group_initialization_host","tests.test_bot_deployment",
     "tests.test_bot_build_audit","tests.test_windbot_room","tests.test_windbot_projection",
@@ -58,7 +57,7 @@ MODULES=(
     "tests.test_coordinator_control.LedgerFixture.test_pending_job_can_be_rebound_before_lease_and_only_new_cycle_collects_it",
     "tests.test_coordinator_work",
     "tests.test_design_supervisor", "tests.test_live_supervisor_guard",
-    "tests.test_basic_cb_probe_budget",
+    "tests.test_basic_cb_probe_budget", "tests.test_basic_cb_endpoints",
     "tests.test_cb_chain_regressions",
     "tests.test_cb_controlled_context",
     "tests.test_cb_controlled_native_setup",
@@ -82,7 +81,8 @@ MODULES=(
     "tests.test_multifactor_structure",
     "tests.test_multifactor_synthetic",
     "tests.test_multifactor_real_effects",
-    "tests.test_multifactor_candidates",
+    "tests.test_multifactor_candidates", "tests.test_order12_fixed_allocation",
+    "tests.test_multifactor_workflow_v3.WorkflowTests.test_member_probabilities_drive_threshold_and_order_across_records",
     "tests.test_multifactor_units",
     "tests.test_multifactor_adapters",
     "tests.test_multifactor_adapter_transactions",
@@ -109,6 +109,8 @@ MODULES=(
     "tests.test_construction_summon_scoring",
     "tests.test_construction_feedback_boundary",
     "tests.test_construction_interruption_bonus",
+    "test_exact_axis_assignment", "test_replay_source_groups", "test_blind_evaluation",
+    "test_v14_cognition_capabilities.V14CognitionCapabilitiesTests.test_order08_exact_iou_tie_breaking_counterexample_and_random_matrices",
 )
 DP_HEAD="a7085e23a74fb04bff571c1c679e0097dd1ae430"
 DP_HASHES={"src/ygo_kito/native.py":"0a2f40c99e3e14bb1eb0446c89c8b80175cd6f1893c8207ee8496deb6725139e",
@@ -203,9 +205,11 @@ def main():
     for path in sorted((ROOT/"src/ygo_kito").glob("*.py")):
         source.update(path.name.encode()+b"\0"+hashlib.sha256(path.read_bytes()).digest())
     started=datetime.datetime.now(datetime.timezone.utc).isoformat()
-    stream=io.StringIO();suite=unittest.defaultTestLoader.loadTestsFromNames(MODULES)
+    suite=unittest.defaultTestLoader.loadTestsFromNames(MODULES)
+    log_path=args.output/"tests.log"
     before=time.monotonic();cpu_before=time.process_time()
-    result=unittest.TextTestRunner(stream=stream,verbosity=2).run(suite)
+    with log_path.open("w",encoding="utf-8",buffering=1) as stream:
+        result=unittest.TextTestRunner(stream=stream,verbosity=2).run(suite)
     elapsed=time.monotonic()-before
     resources={"test_wall_seconds":elapsed,"process_cpu_seconds":time.process_time()-cpu_before,
         "process_peak_rss_bytes":None,"gpu_memory_bytes":None,"game_samples_per_second":None,
@@ -216,11 +220,12 @@ def main():
         resources["process_peak_rss_bytes"]=peak if sys.platform=="darwin" else peak*1024
     except ImportError:
         pass
-    raw=stream.getvalue();(args.output/"tests.log").write_text(raw,encoding="utf-8")
+    raw=log_path.read_text(encoding="utf-8")
     by_module=Counter()
     for line in raw.splitlines():
-        if line.startswith("test_") and " (tests." in line:
-            by_module[line.split(" (")[1].split(".")[1]]+=1
+        if line.startswith("test_") and " (" in line:
+            test_id=line.partition(" (")[2].partition(")")[0]
+            by_module[test_id.removeprefix("tests.").split(".")[0]]+=1
     success=result.wasSuccessful() and not result.skipped
     from scripts.deployment_prepare import selected_dirty
     source_clean=context["checkout_kind"]=="source_archive" or not selected_dirty(ROOT)
