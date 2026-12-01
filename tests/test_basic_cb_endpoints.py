@@ -7,9 +7,11 @@ import unittest
 from unittest.mock import patch
 
 from ygo_kito.basic_cb_endpoints import (
-    KAL, KIT, MERRLI, REINO, RULK, SCHEIREN, Trial, confirmed_supply, estimate_endpoints, estimate_supply_window,
+    BEAST, KAL, KIT, MERRLI, REINO, RULK, SCHEIREN, Trial, confirmed_supply, estimate_endpoints, estimate_supply_window,
 )
-from ygo_kito.cb_effect_points import RESOURCE_SCORE, average_resource_score, select_verified_route
+from ygo_kito.cb_effect_points import (
+    RESOURCE_SCORE, average_resource_score, opening_hand_probability, resource_bundle, resource_points, select_verified_route,
+)
 
 
 def supply_receipt():
@@ -69,11 +71,13 @@ class BasicCBEndpointTest(unittest.TestCase):
                     self.assertNotIn(987,[row['card_id'] for row in good['endpoints']])
                     payoff = good['continuation_endpoints'][0]
                     self.assertTrue(0 < payoff['hits'] < 64)
-                    self.assertEqual(good['resource_score']['score'],.5*payoff['hits']/64)
+                    self.assertAlmostEqual(good['resource_score']['expected_score'], .25 * payoff['hits'] / 64)
+                    self.assertAlmostEqual(good['resource_score']['score'], .25 * payoff['hits'] / 64 - .25)
                     evidence['core_event_audit_not_policy_input'][2]['public_card'] = 55555
                     self.assertEqual(estimate(),good)
                     grave_draw['costs'] = [dict(kind='discard')]
-                    self.assertEqual(estimate()['resource_score']['score'],0.)
+                    zero_res = estimate()['resource_score']
+                    self.assertEqual((zero_res['expected_score'], zero_res['score']), (0., -.25))
                     evidence['core_event_audit_not_policy_input'][2]['reason'] = 128
                     self.assertEqual(estimate()['reason'],'random_supply_unconfirmed')
                     evidence['core_event_audit_not_policy_input'][2]['reason'] = 64
@@ -84,19 +88,66 @@ class BasicCBEndpointTest(unittest.TestCase):
         sim = Trial([], Counter((KIT, KAL, RULK)), MERRLI, random.Random(7), {})
         sim.hand[REINO] = 2
         sim.log_field({KAL}, False, False)
-        self.assertEqual(sim.best_resources, (0, 2, 1))
+        self.assertEqual(sim.final_resources, (0, 0, 2, 1))
         sim.log_field({RULK}, False, False)
-        self.assertEqual(sim.best_resources, (1, 2, 1))
+        self.assertEqual(sim.final_resources, (1, 0, 2, 1))
+
+    def test_v2_diminishing_returns_risk_penalty_hand_deduction_and_opening_probability(self):
+        # 1. Blind draw 2 (0.50) strictly below 1 terminal (1.0), and 2 terminals (1.60) strictly above 1 terminal (1.0).
+        blind_two = average_resource_score({resource_bundle(0, 0, 2, 0): 1})
+        one_term = average_resource_score({resource_bundle(1, 0, 0, 0): 1})
+        two_term = average_resource_score({resource_bundle(2, 0, 0, 0): 1})
+        self.assertAlmostEqual(blind_two['expected_score'], 0.50)
+        self.assertAlmostEqual(blind_two['score'], 0.25)
+        self.assertAlmostEqual(one_term['score'], 1.00)
+        self.assertAlmostEqual(two_term['score'], 1.60)
+        self.assertLess(blind_two['score'], one_term['score'])
+        self.assertGreater(two_term['score'], one_term['score'])
+
+        # 2. High-variance 45% brick line (0.55*1.50 + 0.45*0 - 0.25*0.45 = 0.7125) loses to steady 1 terminal (1.0).
+        high_var = average_resource_score({resource_bundle(1, 0, 2, 0): 55, resource_bundle(0, 0, 0, 0): 45})
+        self.assertAlmostEqual(high_var['below_one_terminal'], 0.45)
+        self.assertLess(high_var['score'], one_term['score'])
+        start = dict(player=0, turn=1, requires_opening_hand=[REINO])
+        def row(kind, card_id, res, opening_prob=1.0):
+            return dict(score_method=RESOURCE_SCORE, score=res['score'], expected_score=res['expected_score'],
+                        risk_penalty=res['risk_penalty'], below_one_terminal=res['below_one_terminal'],
+                        score_minimum=res['minimum'], opening_probability=opening_prob,
+                        task=dict(goal=dict(route_goal=dict(kind=kind, card_id=card_id, starting_conditions=start))))
+        self.assertEqual(select_verified_route([row('effect_resolution', MERRLI, high_var),
+                                                row('fusion_summon', RULK, one_term)])[0]['task']['goal']['route_goal']['card_id'], RULK)
+
+        # 3. Exact multivariate hypergeometric opening hand probabilities.
+        deck_40 = [REINO] * 3 + [SCHEIREN] * 3 + list(range(100, 134))
+        self.assertAlmostEqual(opening_hand_probability(deck_40, [REINO]), 1 - (37 * 36 * 35 * 34 * 33) / (40 * 39 * 38 * 37 * 36), places=10)
+        self.assertAlmostEqual(opening_hand_probability(deck_40, [REINO]), 222111 / 658008, places=10)
+        self.assertGreater(opening_hand_probability(deck_40, [REINO]), opening_hand_probability(deck_40, [REINO, SCHEIREN]))
+        self.assertEqual(opening_hand_probability(deck_40, [999999]), 0.0)
+
+        # 4. Trial deducts hand fusion material (Winda via hand Beast) and tracks final state rather than stale peak.
+        from ygo_kito.basic_cb_endpoints import WINDA
+        sim = Trial([], Counter((KIT, WINDA)), MERRLI, random.Random(7), {})
+        sim._add_hand(BEAST, known=False)
+        sim.made_fusions.add(WINDA)
+        sim.log_field({WINDA}, False, False)
+        self.assertEqual(sim.final_resources, (1, 0, 0, 1))
+        sim._spend_hand(BEAST)
+        sim.log_field(set(), False, False)
+        self.assertEqual(sim.final_resources[0], 1)
 
     def test_expected_score_uses_all_outcomes_and_changes_the_common_fork_choice(self):
         mixed = average_resource_score({(1, 0, 0): 1, (0, 0, 1): 1})
         start = dict(player=0, turn=1, requires_opening_hand=[REINO])
-        def row(kind, card_id, score, minimum):
+        def row(kind, card_id, score, minimum, below_one=0.0):
             return dict(score_method=RESOURCE_SCORE, score=score, score_minimum=minimum,
+                        below_one_terminal=below_one,
                         task=dict(goal=dict(route_goal=dict(kind=kind, card_id=card_id, starting_conditions=start))))
-        fixed = row('fusion_summon', RULK, 1., 1.)
-        blind = row('effect_resolution', MERRLI, mixed['score'], mixed['minimum'])
-        self.assertEqual((mixed['score'], mixed['below_one_terminal']), (.625, .5))
+        fixed = row('fusion_summon', RULK, 1., 1., 0.0)
+        blind = row('effect_resolution', MERRLI, mixed['score'], mixed['minimum'], mixed['below_one_terminal'])
+        self.assertAlmostEqual(mixed['expected_score'], .60)
+        self.assertAlmostEqual(mixed['risk_penalty'], .125)
+        self.assertAlmostEqual(mixed['score'], .475)
+        self.assertEqual(mixed['below_one_terminal'], .5)
         self.assertEqual(select_verified_route([blind, fixed]), (fixed, 'common_fork_resource_score'))
         blind['score'] = 1.
         self.assertIs(select_verified_route([blind, fixed])[0], fixed)

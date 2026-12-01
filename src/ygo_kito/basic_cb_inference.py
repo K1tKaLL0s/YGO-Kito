@@ -477,7 +477,7 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
         except ResourceDeadlineExceeded:
             pass  # Retain completed proposals. No unverified route can be scored.
     from .cb_effect_points import (
-        RESOURCE_SCORE, route_comparison_key,
+        RESOURCE_SCORE, opening_hand_probability, route_comparison_key,
         route_effect_points, select_verified_route,
     )
     theme=scoring_theme or 'material_summon'
@@ -579,8 +579,19 @@ def infer_basic_cb(task,deck,assets,*,builder=None,seconds=20.,limit=8,verifier=
             comparison_key = route_comparison_key(candidate.goal['route_goal'])[:3]
             value = estimate['resource_score']['after_continuation'] if blind else estimate['resource_score']
             row['block_score'] = row['score']
-            row.update(score=value['score'], score_breakdown=value['score_breakdown'],
-                       score_minimum=value['minimum'], score_method=RESOURCE_SCORE)
+            row['opening_probability'] = opening_hand_probability(
+                deck.main,
+                candidate.goal['route_goal'].get('starting_conditions', {}).get('requires_opening_hand', ()),
+            )
+            row.update(
+                score=value['score'],
+                expected_score=value.get('expected_score', value['score']),
+                risk_penalty=value.get('risk_penalty', 0.0),
+                below_one_terminal=value.get('below_one_terminal', 0.0),
+                score_breakdown=value['score_breakdown'],
+                score_minimum=value['minimum'],
+                score_method=RESOURCE_SCORE,
+            )
             verified_routes.append(row)
             elapsed = native.get('elapsed_seconds', 0.)
             shortest_verified_seconds = elapsed if shortest_verified_seconds is None else min(shortest_verified_seconds, elapsed)

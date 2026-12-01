@@ -54,14 +54,14 @@ class BasicCbProbeBudgetTests(unittest.TestCase):
             if goal['kind'] == 'link_summon':
                 return estimate_supply_window(deck,goal,native,**kwargs)
             return dict(profile='fixture',status='estimated',samples=2,
-                        resource_score=average_resource_score({(1,1,0):1,(0,2,0):1}))
+                        resource_score=average_resource_score({(2,1,0,0):1,(1,0,0,0):1}))
         with patch('ygo_kito.basic_cb_inference.proposals',return_value=[fixed,random,other]), \
                 patch('ygo_kito.basic_cb_endpoints.estimate_supply_window',side_effect=payoff):
             result=infer_basic_cb(task,deck,assets,verifier=verify,**synthetic_cb_authorization(task,deck))
         self.assertEqual(calls,[fixed.sha256,random.sha256])
         self.assertEqual(result['route_selection']['rule'],'common_fork_resource_score')
         self.assertEqual(result['route_selection']['selected_task_sha256'],random.sha256)
-        self.assertEqual(result['routes'][0]['score'],1.25)
+        self.assertAlmostEqual(result['routes'][0]['score'],1.475)
 
     def test_preparation_consumes_total_budget_without_starting_a_route(self):
         from tests.test_basic_cb_scope import SymbolicObjectiveTests

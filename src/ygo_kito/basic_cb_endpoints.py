@@ -62,12 +62,27 @@ class Trial:
         rng.shuffle(self.deck)
         self.extra, self.rows = extra, rows
         self.hand, self.field, self.grave = Counter(), Counter(), Counter()
-        self.used, self.results = set(), set()
-        self.best_resources = (0, 0, 0)
+        self.known_hand, self.blind_hand = Counter(), Counter()
+        self.used, self.results, self.made_fusions = set(), set(), set()
+        self.final_resources = resource_bundle(0, 0, 0, 0)
         if revive == RED:
             self.window(self.mill(2), inspect=False, more=False)
         self.field[revive] = 1
         self.grave[KIT] = 1
+
+    def _add_hand(self, card, *, known):
+        self.hand[card] += 1
+        if known:
+            self.known_hand[card] += 1
+        else:
+            self.blind_hand[card] += 1
+
+    def _spend_hand(self, card):
+        self.hand[card] -= 1
+        if self.known_hand[card] > 0:
+            self.known_hand[card] -= 1
+        elif self.blind_hand[card] > 0:
+            self.blind_hand[card] -= 1
 
     def mill(self, size):
         taken = [self.deck.pop() for _ in range(min(size, len(self.deck)))]
@@ -79,11 +94,11 @@ class Trial:
         if target is not None:
             self.deck.remove(target)
             self.rng.shuffle(self.deck)
-            self.hand[target] += 1
+            self._add_hand(target, known=True)
 
     def retrieve(self, target):
         self.grave[target] -= 1
-        self.hand[target] += 1
+        self._add_hand(target, known=True)
         self.results.add(RECOVER)
         if target == SULLIEK:
             self.results.add(RED_HAND)
@@ -108,6 +123,7 @@ class Trial:
         }
         fusions = {card for card, legal in feasible.items() if legal and card in self.extra}
         self.results.update(fusions)
+        self.made_fusions.update(fusions)
         # Two different fusion triggers and two distinct material sources let
         # later summon checks use both level-8 bodies.
         double_eight = len(pending) == 2 and {RULK, DRAGO} <= fusions and bool(king)
@@ -119,7 +135,8 @@ class Trial:
         free_grave_hand = self.grave.total() + self.hand.total() - 1
         snow = self.grave[SNOW] > 0 and free_grave_hand >= 7
         instant = self.hand[INSTANT] > 0 and MUD in self.extra
-        generic_fusion = any(card in fusions for card in (RULK, DRAGO, GRAPHA, MUD, KIT))
+        all_fusions = self.made_fusions | fusions
+        generic_fusion = any(card in all_fusions for card in (RULK, DRAGO, GRAPHA, MUD, KIT))
         # These witnesses can use GY fusion materials and leave the visible board intact.
         # Preserve two GY materials before charging Snow's seven-card cost.
         another_body = instant or snow or generic_fusion
@@ -134,31 +151,50 @@ class Trial:
                 field_goals.add(ELF)
         if IP in self.extra and UNICORN in self.extra and three_bodies:
             field_goals.add(UNICORN)
-        if four >= 2 or (four and (snow or instant or MUD in fusions)) or (
-                snow and (instant or (MUD in fusions and free_grave_hand >= 9))):
+        if four >= 2 or (four and (snow or instant or MUD in all_fusions)) or (
+                snow and (instant or (MUD in all_fusions and free_grave_hand >= 9))):
             field_goals.update(self.extra.keys() & RANK_FOUR)
         # Keep a level-8 Fusion for the Synchro. The other bodies make Elf,
         # which revives Orange (level 2 Tuner). A second level-8 can be spent on Elf.
         if {ELF, BARONNE} <= self.extra.keys() and self.field[MERRLI] and self.grave[ORANGE]:
-            if (RULK in fusions or DRAGO in fusions) and (bodies >= 2 or double_eight or instant):
+            if (RULK in all_fusions or DRAGO in all_fusions) and (bodies >= 2 or double_eight or instant):
                 field_goals.add(BARONNE)
         self.results.update(field_goals)
 
-        # Score a feasible bundle inside this window. A forecast that may use
-        # hand or board materials cannot also credit those same resources.
-        hand = self.hand.total()
-        pick = resource_bundle(False, hand, bodies)
-        if field_goals or shuffle_ready or fusions - {KIT}:
-            pick = max(pick, (1, 0, 0), key=resource_points)
-        grave_terminal = (shuffle_ready or (self.grave[KIT] and bool(fusions & {RULK, DRAGO}))
-                          or (self.grave[BEAST] and bool(fusions & {WINDA, MUD}))
-                          or (self.grave[KING] and GRAPHA in fusions))
+        # Deduct hand cards committed as fusion materials so they are not double-counted.
+        hand_material_used = 0
+        if (all_fusions & {WINDA, MUD}) and self.grave[BEAST] == 0 and self.hand[BEAST] > 0:
+            hand_material_used += 1
+        if GRAPHA in all_fusions and self.grave[KING] == 0 and self.field[KING] == 0 and self.hand[KING] > 0:
+            hand_material_used += 1
+        known_hand = self.known_hand.total()
+        blind_hand = self.blind_hand.total() + max(0, self.hand.total() - known_hand - self.blind_hand.total())
+        while hand_material_used > 0 and (blind_hand > 0 or known_hand > 0):
+            if blind_hand > 0:
+                blind_hand -= 1
+            else:
+                known_hand -= 1
+            hand_material_used -= 1
+        if shuffle_ready:
+            known_hand += 1
+
+        grave_terminal_count = 0
+        has_kit_fusion = bool(all_fusions & {RULK, DRAGO} & self.made_fusions) or (
+            bool(self.grave[KIT]) and bool(all_fusions & {RULK, DRAGO}))
+        has_winda = bool(all_fusions & {WINDA, MUD} & self.made_fusions) or (
+            bool(self.grave[BEAST] or self.hand[BEAST]) and bool(all_fusions & {WINDA, MUD}))
+        has_grapha = (GRAPHA in self.made_fusions) or (
+            bool(self.grave[KING] or self.hand[KING]) and GRAPHA in all_fusions)
+        if double_eight or (has_kit_fusion and (has_winda or has_grapha)):
+            grave_terminal_count = 2
+        elif has_kit_fusion or has_winda or has_grapha:
+            grave_terminal_count = 1
         field_terminal = ((bodies >= 2 and (IP in field_goals or (self.field[MERRLI] and ELF in field_goals)))
-                          or (four >= 2 and bool(field_goals & RANK_FOUR)))
-        if grave_terminal or field_terminal:
-            spare = bodies if grave_terminal else bodies > 2
-            pick = max(pick, resource_bundle(True, hand, spare), key=resource_points)
-        self.best_resources = max(self.best_resources, pick, key=resource_points)
+                          or (four >= 2 and bool(field_goals & RANK_FOUR))
+                          or BARONNE in field_goals)
+        terminals = grave_terminal_count + int(bool(field_terminal))
+        spare = max(0, bodies - (2 if field_terminal else 0))
+        self.final_resources = resource_bundle(terminals, known_hand, blind_hand, spare)
 
     def window(self, hits, *, inspect=True, more=True):
         now = set(hits) - self.used
@@ -207,7 +243,7 @@ class Trial:
         if BEAST in now and self.deck:
             self.used.add(BEAST)
             drawn = self.deck.pop()
-            self.hand[drawn] += 1
+            self._add_hand(drawn, known=False)
             self.results.add(DRAW)
             landed = {SULLIEK: RED_HAND, META: META_HAND, SCREAM: SCREAM_HAND, PLANET: PLANET_HAND}.get(drawn)
             if landed:
@@ -215,7 +251,7 @@ class Trial:
         after = []
         if cost is not None:
             self.used.add(REINO)
-            self.hand[cost] -= 1
+            self._spend_hand(cost)
             self.grave[REINO] -= 1
             self.grave[cost] += 1
             self.field[REINO] += 1
@@ -246,8 +282,8 @@ class Trial:
                          if count > int(card == SCHEIREN) and self.rows[card]['type'] & 1), None)
         if cost is None:
             return
-        self.hand[SCHEIREN] -= 1
-        self.hand[cost] -= 1
+        self._spend_hand(SCHEIREN)
+        self._spend_hand(cost)
         self.field[SCHEIREN] += 1
         self.grave[cost] += 1
         self.next_windows([cost, *self.mill(3)])
@@ -264,19 +300,19 @@ def sample_endpoints(stock, extra, revive, rows, *, trials, seed, deadline=None)
         sim = Trial(stock, extra, revive, rng, rows)
         new = sim.window(sim.mill(8))
         initial.update(sim.results)
-        initial_resources[sim.best_resources] += 1
+        initial_resources[sim.final_resources] += 1
         sim.next_windows(new)
         sim.scheiren()
         extended.update(sim.results)
-        extended_resources[sim.best_resources] += 1
+        extended_resources[sim.final_resources] += 1
         count += 1
     return initial, extended, count, initial_resources, extended_resources
 
 def profile_candidates(task, deck, assets):
-    """Bind the known 2207 line from today's candidate, not a saved deck or witness."""
+    """Bind the known 2207/2210 Tearlaments line from today's candidate, not a saved deck or witness."""
     from .build_contracts import BuildTask
     if (not isinstance(task, BuildTask) or task.goal.get('route_goal') is not None
-            or task.environment.get('release_cutoff') != '2022-09-30'
+            or task.environment.get('release_cutoff') not in ('2022-09-30', '2022-12-31')
             or not {REINO, MERRLI} <= set(deck.main) or KIT not in deck.extra):
         return ()
     from .basic_cb_inference import derived_candidate, fusion_material_moves
@@ -518,7 +554,7 @@ def estimate_supply_window(deck, route, native, *, deadline, samples=128, assets
             return unknown('random_supply_unconfirmed')
         batches.append(dict(card_id=code, effect_index=index, zone='hand' if kind == 'draw' else 'graveyard',
                             quantity=witness['quantity'], reason='effect'))
-    fixed = resource_bundle(terminal, held, bodies - int(terminal) > 0)
+    fixed = resource_bundle(int(terminal), held, 0, max(0, bodies - int(terminal)))
     if not batches:
         if route.get('effect_objective', {}).get('kind') in ('draw','mill'):
             return unknown('random_supply_unconfirmed')
@@ -561,7 +597,7 @@ def estimate_supply_window(deck, route, native, *, deadline, samples=128, assets
         # Choose a single attainable continuation; shared limits and competing
         # effects cannot turn mutually exclusive draws into a larger bundle.
         gain = max((bonuses[c] for c in continuations), default=0)
-        scores[resource_bundle(terminal, held + drawn + gain, bodies - int(terminal) > 0)] += 1
+        scores[resource_bundle(int(terminal), held, drawn + gain, max(0, bodies - int(terminal)))] += 1
     count = scores.total()
     if not count:
         return unknown('inference_budget_exhausted')
