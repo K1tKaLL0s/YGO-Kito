@@ -32,7 +32,7 @@ TARGETS = {"2022-07": "2022-09-30", "2022-10": "2022-12-31", "2026-10": "2026-11
 def validate_host_spec(value):
     d = fields(value, {"schema_version", "kind", "period_id", "selected_target_cutoff", "active_environment",
         "native_root", "source_group", "bootstrap_task", "duel_config", "adapter_configs", "available_cards",
-        "timing_pilot", "pilot_pairs", "bots", "course", "state_root", "resume", "device"}, {"storage_envelope", "learning_stage", "initialization_mode", "coordinator_mechanism_inputs"})
+        "timing_pilot", "pilot_pairs", "bots", "course", "state_root", "resume", "device"}, {"storage_envelope", "learning_stage", "initialization_mode", "coordinator_mechanism_inputs", "duel_terminal_outcomes", "required_stages"})
     integer(d["schema_version"], "course host schema", 1, 1)
     member(d["kind"], "course host kind", ("scenario-course-host-v1",))
     member(d["period_id"], "course period", tuple(TARGETS))
@@ -41,6 +41,14 @@ def validate_host_spec(value):
     if not isinstance(d["device"], str) or re.fullmatch(r"cpu|cuda:[0-7]", d["device"]) is None:
         raise ContractError("explicit CPU or indexed CUDA course device required")
     if type(d["resume"]) is not bool: raise ContractError("explicit resume boolean required")
+    if "duel_terminal_outcomes" in d and type(d["duel_terminal_outcomes"]) is not bool:
+        raise ContractError("explicit boolean duel terminal outcome head policy required")
+    if "required_stages" in d:
+        stages = d["required_stages"]
+        if (not isinstance(stages, list) or not stages or
+                any(s not in ("bots-bo1", "common-decks-bo3") for s in stages) or
+                len(set(stages)) != len(stages) or "bots-bo1" not in stages):
+            raise ContractError("required_stages must be a unique subset including bots-bo1")
     for key in ("native_root", "state_root"): text(d[key], "explicit " + key)
     stage = d.get("learning_stage", "lora_adaptation")
     member(stage, "learning stage", ("base", "lora_adaptation"))
@@ -77,7 +85,7 @@ def validate_host_spec(value):
         model_driver = b.get("driver") == "local_model_snapshot"
         if model_driver:
             fields(b, {"driver", "bot_id", "model", "migration", "deck", "source", "stage", "purpose",
-                       "first_order", "coverage_label", "common_deck_evidence"}, {"policy_mode", "opponent_policy_seed"})
+                       "first_order", "coverage_label", "common_deck_evidence"}, {"policy_mode", "opponent_policy_seed", "weight"})
             _reference(b["model"])
             member(b["migration"], "explicit snapshot inference transfer", ("same-period-inference", "explicit-inference-migration"))
             if b["stage"] != "common-decks-bo3":
@@ -89,7 +97,11 @@ def validate_host_spec(value):
                 raise ContractError("greedy model opponent cannot consume a sampling seed")
         else:
             fields(b, {"bot_id", "source_id", "executor_id", "lock", "installed_root", "mono", "audit", "qualification",
-                "qualification_profile", "deck", "source", "session_seconds", "stage", "purpose", "first_order", "coverage_label"}, {"variant_root"})
+                "qualification_profile", "deck", "source", "session_seconds", "stage", "purpose", "first_order", "coverage_label"}, {"variant_root", "weight", "cross_era_sparring"})
+        if "weight" in b:
+            integer(b["weight"], "bot scheduling weight", 1, 100)
+        if "cross_era_sparring" in b and type(b["cross_era_sparring"]) is not bool:
+            raise ContractError("explicit boolean cross_era_sparring flag required")
         identifier(b["bot_id"])
         if b["bot_id"] in seen: raise ContractError("duplicate host bot ID")
         seen.add(b["bot_id"])
@@ -312,6 +324,8 @@ class ScenarioCourseHost:
         # Do not inject a default False into legacy host inputs or bindings.
         if "coordinator_mechanism_inputs" in d:
             source_binding["coordinator_mechanism_inputs"] = d["coordinator_mechanism_inputs"]
+        if "duel_terminal_outcomes" in d:
+            source_binding["duel_terminal_outcomes"] = d["duel_terminal_outcomes"]
         from .course_models import CourseModels
         saved = None
         if d["resume"]:
@@ -346,6 +360,7 @@ class ScenarioCourseHost:
                 runtime.assert_assets(assets)
                 bots[b["bot_id"]] = {"runtime": runtime, "deck": deck, "common_deck_evidence": evidence,
                     **({"opponent_policy_seed": b["opponent_policy_seed"]} if "opponent_policy_seed" in b else {}),
+                    **({"weight": b["weight"]} if "weight" in b else {}),
                     **{k:b[k] for k in ("stage", "purpose", "first_order", "source", "coverage_label")}}
                 continue
             registry = BotSourceRegistry(_json(w, b["lock"]), _inside(w, b["installed_root"], directory=True))
@@ -355,7 +370,10 @@ class ScenarioCourseHost:
                 variant_root=_inside(w, b["variant_root"], directory=True) if "variant_root" in b else None)
             deck_path, deck_raw = _bytes(w, b["deck"])
             deck = DeckParts.from_dict(parse_ydk(deck_raw.decode("utf-8"))) if deck_path.suffix.lower() == ".ydk" else DeckParts.from_dict(parse_json(deck_raw.decode("utf-8")))
-            validate_deck_parts(deck.to_dict(), assets.rows, assets.limits, allowed=set(available))
+            if b.get("cross_era_sparring", False):
+                validate_deck_parts(deck.to_dict(), assets.rows, {})
+            else:
+                validate_deck_parts(deck.to_dict(), assets.rows, assets.limits, allowed=set(available))
             profile = _json(w, b["qualification_profile"]); validate_profile(profile)
             proof = _json(w, b["qualification"]); seat = integer(proof.get("actor_seat"), "qualified actor seat", 0, 1)
             h = assets.receipt["resources"]
@@ -374,10 +392,15 @@ class ScenarioCourseHost:
             from collections import Counter
             if any(Counter(qualified[z]) != Counter(getattr(deck, z)) for z in ("main", "extra", "side")):
                 raise ContractError("course bot deck differs from its actual normal qualification")
-            bots[b["bot_id"]] = {"runtime": runtime, "deck": deck, **{k: b[k] for k in ("stage", "purpose", "first_order", "source", "coverage_label")}}
-        for stage in ("bots-bo1", "common-decks-bo3"):
+            bots[b["bot_id"]] = {"runtime": runtime, "deck": deck,
+                **({"weight": b["weight"]} if "weight" in b else {}),
+                **({"cross_era_sparring": b["cross_era_sparring"]} if "cross_era_sparring" in b else {}),
+                **{k: b[k] for k in ("stage", "purpose", "first_order", "source", "coverage_label")}}
+        required_stages = tuple(d.get("required_stages", ("bots-bo1", "common-decks-bo3")))
+        for stage in required_stages:
             if not any(b["stage"] == stage and b["purpose"] == "train" for b in bots.values()):
-                raise ContractError("both ordered training stages require actual qualified bots")
+                raise ContractError("both ordered training stages require actual qualified bots"
+                                    if len(required_stages) == 2 else f"ordered training stage {stage} requires actual qualified bots")
         if require_pilot and course.get("timing_basis") is None:
             _reference(d["timing_pilot"])
             execution = model_execution(models)
@@ -422,12 +445,14 @@ class ScenarioCourseHost:
         models, assets, config, bots, state, _ = self._prepared
         if not self.spec["resume"] and state.exists() and any(state.iterdir()):
             raise ContractError("existing private course state requires explicit resume")
+        from .course_admission_policy import load_course_admission_policy
         from .data_isolation import DataIndex
         from .scenario_course import ScenarioCourse
         course = ScenarioCourse(models, assets=assets,
             data_index=DataIndex(state / "data-index", storage_limits=config.get("data_index_storage")),
             config=config, state_root=state / "course", bots=bots, storage_envelope=self._storage_envelope,
             formal_construction=True)
+        course.bind_admission_policy(load_course_admission_policy(course))
         if self.spec["resume"]: course.restore_latest()
         if feedback is not None:
             # Actual-duel feedback enters the course here; a pending verification

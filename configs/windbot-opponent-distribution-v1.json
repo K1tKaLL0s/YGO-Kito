@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "config_id": "windbot-opponent-distribution-v1",
+  "source_id": "ice",
+  "repository": "IceYGO/windbot",
+  "pinned_commit": "dec0535f8669dca01457a898890a968139711b19",
+  "bo3_self_play_mix_ratio": 0.25,
+  "excluded_upstream_stubs": [
+    {
+      "executor_id": "DoEveryThingExecutor",
+      "reason": "test_stub_without_ydk"
+    },
+    {
+      "executor_id": "LuckyExecutor",
+      "reason": "test_stub_without_ydk"
+    }
+  ],
+  "upstream_post_pin_executors_not_in_locked_source": [
+    "AshtraExecutor",
+    "SirokamiDarkMagicianExecutor"
+  ],
+  "tiers": {
+    "modern_2207_plus": {
+      "weight": 5,
+      "count": 23,
+      "total_weight": 115,
+      "share": 0.6182795698924731,
+      "description": "2207 Tearlaments mirror and 2022-2025 modern high-interaction WindBot decks"
+    },
+    "mid_era_competitive": {
+      "weight": 2,
+      "count": 23,
+      "total_weight": 46,
+      "share": 0.24731182795698925,
+      "description": "Pre-2207 Link/Synchro/XYZ/Trap-control decks (Swordsoul, SkyStriker, MathMech, Brave, etc.)"
+    },
+    "legacy_classic": {
+      "weight": 1,
+      "count": 25,
+      "total_weight": 25,
+      "share": 0.13440860215053763,
+      "description": "Older anime/classic/burn decks with reduced weight so Tearlaments cannot farm weak baselines"
+    }
+  },
+  "trial_10_roster": {
+    "paired_matches_per_bot": 2,
+    "total_matches": 10,
+    "default_cross_era_bots": [
+      "TearlamentsExecutor",
+      "KashtiraExecutor",
+      "LabrynthExecutor",
+      "ExosisterExecutor",
+      "RyzealExecutor"
+    ],
+    "strict_2207_only_bots": [
+      "TearlamentsExecutor",
+      "SwordsoulExecutor",
+      "BraveExecutor",
+      "MathMechExecutor",
+      "SkyStrikerExecutor"
+    ]
+  },
+  "opponents": [
+    {"bot_id": "windbot-tearlaments", "executor_id": "TearlamentsExecutor", "deck_name": "Tearlaments", "ydk": "Decks/AI_Tearlaments.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": false},
+    {"bot_id": "windbot-kashtira", "executor_id": "KashtiraExecutor", "deck_name": "Kashtira", "ydk": "Decks/AI_Kashtira.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-labrynth", "executor_id": "LabrynthExecutor", "deck_name": "Labrynth", "ydk": "Decks/AI_Labrynth.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-exosister", "executor_id": "ExosisterExecutor", "deck_name": "Exosister", "ydk": "Decks/AI_Exosister.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-ryzeal", "executor_id": "RyzealExecutor", "deck_name": "Ryzeal", "ydk": "Decks/AI_Ryzeal.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-maliss", "executor_id": "MalissExecutor", "deck_name": "Maliss", "ydk": "Decks/AI_Maliss.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-maliss-ocg", "executor_id": "MalissOCGExecutor", "deck_name": "MalissOCG", "ydk": "Decks/AI_MalissOCG.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-yubel", "executor_id": "YubelExecutor", "deck_name": "Yubel", "ydk": "Decks/AI_Yubel.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-voiceless", "executor_id": "VoicelessExecutor", "deck_name": "Voiceless", "ydk": "Decks/AI_Voiceless.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-be2025", "executor_id": "BE2025Executor", "deck_name": "BE2025", "ydk": "Decks/AI_BE2025.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-albaz", "executor_id": "AlbazExecutor", "deck_name": "Albaz", "ydk": "Decks/AI_Albaz.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-dogmatika", "executor_id": "DogmatikaExecutor", "deck_name": "Dogmatika", "ydk": "Decks/AI_Dogmatika.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-superheavy-samurai", "executor_id": "SuperheavySamuraiExecutor", "deck_name": "SuperheavySamurai", "ydk": "Decks/AI_SuperheavySamurai.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-apophis", "executor_id": "ApophisExecutor", "deck_name": "Apophis", "ydk": "Decks/AI_Apophis.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-archfiend", "executor_id": "ArchfiendExecutor", "deck_name": "Archfiend", "ydk": "Decks/AI_Archfiend.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-chaos-ritual", "executor_id": "ChaosRitualExecutor", "deck_name": "ChaosRitual", "ydk": "Decks/AI_ChaosRitual.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-elfnote", "executor_id": "ElfnoteExecutor", "deck_name": "Elfnote", "ydk": "Decks/AI_Elfnote.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-enneacraft", "executor_id": "EnneacraftExecutor", "deck_name": "Enneacraft", "ydk": "Decks/AI_Enneacraft.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-neko", "executor_id": "NekoExecutor", "deck_name": "Neko", "ydk": "Decks/AI_Neko.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-pumpking", "executor_id": "PumpkingExecutor", "deck_name": "Pumpking", "ydk": "Decks/AI_Pumpking.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-radiant-typhoon", "executor_id": "RadiantTyphoonExecutor", "deck_name": "RadiantTyphoon", "ydk": "Decks/AI_RadiantTyphoon.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-rank8", "executor_id": "Rank8Executor", "deck_name": "Rank8", "ydk": "Decks/AI_Rank8.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+    {"bot_id": "windbot-sacred-beast", "executor_id": "SacredBeastExecutor", "deck_name": "SacredBeast", "ydk": "Decks/AI_SacredBeast.ydk", "tier": "modern_2207_plus", "weight": 5, "cross_era_2207": true},
+
+    {"bot_id": "windbot-swordsoul", "executor_id": "SwordsoulExecutor", "deck_name": "Swordsoul", "ydk": "Decks/AI_Swordsoul.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-brave", "executor_id": "BraveExecutor", "deck_name": "Brave", "ydk": "Decks/AI_Brave.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-mathmech", "executor_id": "MathMechExecutor", "deck_name": "MathMech", "ydk": "Decks/AI_Mathmech.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-skystriker", "executor_id": "SkyStrikerExecutor", "deck_name": "SkyStriker", "ydk": "Decks/AI_SkyStriker.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-salamangreat", "executor_id": "SalamangreatExecutor", "deck_name": "Salamangreat", "ydk": "Decks/AI_Salamangreat.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": true},
+    {"bot_id": "windbot-altergeist", "executor_id": "AltergeistExecutor", "deck_name": "Altergeist", "ydk": "Decks/AI_Altergeist.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-orcust", "executor_id": "OrcustExecutor", "deck_name": "Orcust", "ydk": "Decks/AI_Orcust.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-thunder-dragon", "executor_id": "ThunderDragonExecutor", "deck_name": "ThunderDragon", "ydk": "Decks/AI_ThunderDragon.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-dragun", "executor_id": "DragunExecutor", "deck_name": "Dragun", "ydk": "Decks/AI_Dragun.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-zoodiac", "executor_id": "ZoodiacExecutor", "deck_name": "Zoodiac", "ydk": "Decks/AI_Zoodiac.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-toadally-awesome", "executor_id": "ToadallyAwesomeExecutor", "deck_name": "Toadally Awesome", "ydk": "Decks/AI_ToadallyAwesome.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-timethief", "executor_id": "TimeThiefExecutor", "deck_name": "TimeThief", "ydk": "Decks/AI_Timethief.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-trickstar", "executor_id": "TrickstarExecutor", "deck_name": "Trickstar", "ydk": "Decks/AI_Trickstar.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-witchcraft", "executor_id": "WitchcraftExecutor", "deck_name": "Witchcraft", "ydk": "Decks/AI_Witchcraft.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-gren-maju-thunder-boarder", "executor_id": "GrenMajuThunderBoarderExecutor", "deck_name": "GrenMajuThunderBoarder", "ydk": "Decks/AI_GrenMajuThunderBoarder.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-nekroz", "executor_id": "NekrozExecutor", "deck_name": "Nekroz", "ydk": "Decks/AI_Nekroz.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-phantasm", "executor_id": "PhantasmExecutor", "deck_name": "Phantasm", "ydk": "Decks/AI_Phantasm.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-pure-winds", "executor_id": "PureWindsExecutor", "deck_name": "PureWinds", "ydk": "Decks/AI_PureWinds.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-horus", "executor_id": "HorusExecutor", "deck_name": "Horus", "ydk": "Decks/AI_Horus.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-lightsworn-shaddoll-dino", "executor_id": "LightswornShaddoldinosourExecutor", "deck_name": "LightswornShaddoldinosour", "ydk": "Decks/AI_LightswornShaddoldinosour.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-zefra", "executor_id": "ZefraExecutor", "deck_name": "Zefra", "ydk": "Decks/AI_Zefra.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": false},
+    {"bot_id": "windbot-familiar-possessed", "executor_id": "FamiliarPossessedExecutor", "deck_name": "FamiliarPossessed", "ydk": "Decks/AI_FamiliarPossessed.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": true},
+    {"bot_id": "windbot-yosenju", "executor_id": "YosenjuExecutor", "deck_name": "Yosenju", "ydk": "Decks/AI_Yosenju.ydk", "tier": "mid_era_competitive", "weight": 2, "cross_era_2207": true},
+
+    {"bot_id": "windbot-blackwing", "executor_id": "BlackwingExecutor", "deck_name": "Blackwing", "ydk": "Decks/AI_Blackwing.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-blue-eyes", "executor_id": "BlueEyesExecutor", "deck_name": "Blue-Eyes", "ydk": "Decks/AI_BlueEyes.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-blue-eyes-max-dragon", "executor_id": "BlueEyesMaxDragonExecutor", "deck_name": "BlueEyesMaxDragon", "ydk": "Decks/AI_BlueEyesMaxDragon.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-burn", "executor_id": "BurnExecutor", "deck_name": "Burn", "ydk": "Decks/AI_Burn.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-chain-burn", "executor_id": "ChainBurnExecutor", "deck_name": "ChainBurn", "ydk": "Decks/AI_ChainBurn.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-chaos408", "executor_id": "Chaos408Executor", "deck_name": "Chaos408", "ydk": "Decks/AI_Chaos408.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-cyber-dragon", "executor_id": "CyberDragonExecutor", "deck_name": "CyberDragon", "ydk": "Decks/AI_CyberDragon.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-dark-magician", "executor_id": "DarkMagicianExecutor", "deck_name": "DarkMagician", "ydk": "Decks/AI_DarkMagician.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-dragunity", "executor_id": "DragunityExecutor", "deck_name": "Dragunity", "ydk": "Decks/AI_Dragunity.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-evilswarm", "executor_id": "EvilswarmExecutor", "deck_name": "Evilswarm", "ydk": "Decks/AI_Evilswarm.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-frog", "executor_id": "FrogExecutor", "deck_name": "Frog", "ydk": "Decks/AI_Frog.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-gravekeeper", "executor_id": "GravekeeperExecutor", "deck_name": "Gravekeeper", "ydk": "Decks/AI_Gravekeeper.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-graydle", "executor_id": "GraydleExecutor", "deck_name": "Graydle", "ydk": "Decks/AI_Graydle.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": true},
+    {"bot_id": "windbot-herobeat-1103", "executor_id": "HeroBeat1103Executor", "deck_name": "HeroBeat1103", "ydk": "Decks/AI_HeroBeat1103.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-level8", "executor_id": "Level8Executor", "deck_name": "Level VIII", "ydk": "Decks/AI_Level8.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-lightsworn", "executor_id": "LightswornExecutor", "deck_name": "Lightsworn", "ydk": "Decks/AI_Lightsworn.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-mokey-mokey", "executor_id": "MokeyMokeyExecutor", "deck_name": "MokeyMokey", "ydk": "Decks/AI_MokeyMokey.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-mokey-mokey-king", "executor_id": "MokeyMokeyKingExecutor", "deck_name": "MokeyMokeyKing", "ydk": "Decks/AI_MokeyMokeyKing.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-monarch506", "executor_id": "Monarch506Executor", "deck_name": "Monarch506", "ydk": "Decks/AI_Monarch506.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-old-school", "executor_id": "OldSchoolExecutor", "deck_name": "OldSchool", "ydk": "Decks/AI_OldSchool.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-qliphort", "executor_id": "QliphortExecutor", "deck_name": "Qliphort", "ydk": "Decks/AI_Qliphort.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-rainbow", "executor_id": "RainbowExecutor", "deck_name": "Rainbow", "ydk": "Decks/AI_Rainbow.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-rank5", "executor_id": "Rank5Executor", "deck_name": "Rank V", "ydk": "Decks/AI_Rank5.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-st1732", "executor_id": "ST1732Executor", "deck_name": "ST1732", "ydk": "Decks/AI_ST1732.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": false},
+    {"bot_id": "windbot-zexal-weapons", "executor_id": "ZexalWeaponsExecutor", "deck_name": "Zexal Weapons", "ydk": "Decks/AI_ZexalWeapons.ydk", "tier": "legacy_classic", "weight": 1, "cross_era_2207": true}
+  ]
+}

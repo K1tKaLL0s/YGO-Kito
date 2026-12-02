@@ -167,14 +167,19 @@ class MatchRules:
 
 class MatchState:
     """One match; only fully closed game/intermission boundaries are saved."""
-    def __init__(self, match_id, participants, rules, binding, initial_first_participant_id, *, adapter_revision=5):
+    def __init__(self, match_id, participants, rules, binding, initial_first_participant_id, *, adapter_revision=5, unrestricted_opponent_ids=()):
         identifier(match_id)
         self.original_participants = tuple(participants)
         GameSpec(match_id, 1, self.original_participants, initial_first_participant_id, adapter_revision)
         if not isinstance(rules, MatchRules) or not isinstance(binding, dict) or not binding:
             raise ContractError("typed listing rules and explicit host match binding required")
+        self._unrestricted_opponent_ids = frozenset(unrestricted_opponent_ids)
         for participant in self.original_participants:
-            rules.validate(participant.deck)
+            if participant.participant_id in self._unrestricted_opponent_ids:
+                rules.assert_integrity()
+                validate_deck_parts(participant.deck.to_dict(), rules.rows, {})
+            else:
+                rules.validate(participant.deck)
         self.match_id, self.rules, self.binding = match_id, rules, deepcopy(binding)
         self._binding_sha256, self._rules_sha256 = digest(self.binding), rules.sha256
         self.adapter_revision = adapter_revision
@@ -258,7 +263,11 @@ class MatchState:
         if self._status != "awaiting_sideboards" or set(proposals) != set(self.participant_ids):
             raise ContractError("both private sideboard proposals are required at the proper boundary")
         for participant in self.original_participants:
-            self.rules.validate_sideboard(participant.deck, proposals[participant.participant_id])
+            if participant.participant_id in self._unrestricted_opponent_ids:
+                validate_sideboard_stock(participant.deck, proposals[participant.participant_id])
+                validate_deck_parts(proposals[participant.participant_id].to_dict(), self.rules.rows, {})
+            else:
+                self.rules.validate_sideboard(participant.deck, proposals[participant.participant_id])
         self._current = dict(proposals)  # Commit both together after all checks.
         self._log.append({"kind": "sideboards", "decks": {p: proposals[p].to_dict() for p in self.participant_ids}})
         self._status = "awaiting_first_choice"
@@ -313,7 +322,9 @@ class MatchState:
         for row in array(d["participants"], "saved match participants"):
             fields(row, {"participant_id", "deck"})
             participants.append(MatchParticipant(row["participant_id"], DeckParts.from_dict(row["deck"])))
-        state = cls(d["match_id"], participants, rules, expected_binding, d["initial_first_participant_id"], adapter_revision=d["adapter_revision"])
+        unrestricted = ("opponent",) if expected_binding.get("cross_era_opponent") else ()
+        state = cls(d["match_id"], participants, rules, expected_binding, d["initial_first_participant_id"],
+                    adapter_revision=d["adapter_revision"], unrestricted_opponent_ids=unrestricted)
         transitions = array(d["transitions"], "saved match transitions")
         if len(transitions) > 7: raise ContractError("saved match exceeds the BO3 transition bound")
         for transition in transitions:

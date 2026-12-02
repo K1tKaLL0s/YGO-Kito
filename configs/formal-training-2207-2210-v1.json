@@ -3,6 +3,14 @@
   "config_id": "formal-training-2207-2210-v1",
   "formal_training_authorized_now": false,
   "cb_scoring_version": "common_fork_own_resources_v2",
+  "baseline_initialization": {
+    "mode": "fresh_2207_clean_baseline",
+    "learning_stage": "base",
+    "duel_terminal_outcomes": true,
+    "planning_mode": "bounded",
+    "legacy_nov11_checkpoint_policy": "do_not_auto_migrate"
+  },
+  "opponent_distribution_config": "configs/windbot-opponent-distribution-v1.json",
   "active_periods": {
     "2022-07": {
       "banlist_effective": "2022-07-01",
@@ -10,15 +18,23 @@
       "banlist_section": "2022.7",
       "mode": "fixed_theme",
       "theme": "tearlaments",
+      "bo1_matches_target": 600,
+      "bo3_matches_target": 400,
       "bo1_opponents": {
         "source": "ygopro_existing_bots",
-        "registry_config": "configs/bot-sources-v1.json"
+        "registry_config": "configs/bot-sources-v1.json",
+        "distribution_config": "configs/windbot-opponent-distribution-v1.json",
+        "paired_first_second": true,
+        "cross_era_sparring_allowed": true
       },
       "bo3_opponents": {
         "source": "ygopro_existing_bots",
         "registry_config": "configs/bot-sources-v1.json",
+        "distribution_config": "configs/windbot-opponent-distribution-v1.json",
+        "paired_first_second": true,
+        "cross_era_sparring_allowed": true,
         "self_play_mix_allowed": true,
-        "self_play_mix_ratio": null
+        "self_play_mix_ratio": 0.25
       }
     },
     "2022-10": {
@@ -27,15 +43,23 @@
       "banlist_section": "2022.10",
       "mode": "fixed_theme",
       "theme": "tearlaments",
+      "bo1_matches_target": 600,
+      "bo3_matches_target": 400,
       "bo1_opponents": {
         "source": "ygopro_existing_bots",
-        "registry_config": "configs/bot-sources-v1.json"
+        "registry_config": "configs/bot-sources-v1.json",
+        "distribution_config": "configs/windbot-opponent-distribution-v1.json",
+        "paired_first_second": true,
+        "cross_era_sparring_allowed": true
       },
       "bo3_opponents": {
         "source": "ygopro_existing_bots",
         "registry_config": "configs/bot-sources-v1.json",
+        "distribution_config": "configs/windbot-opponent-distribution-v1.json",
+        "paired_first_second": true,
+        "cross_era_sparring_allowed": true,
         "self_play_mix_allowed": true,
-        "self_play_mix_ratio": null
+        "self_play_mix_ratio": 0.25
       }
     }
   },
@@ -51,6 +75,7 @@
   "compute_targets": {
     "primary": {
       "platform": "google_colab",
+      "tier": "free_t4",
       "accelerator": "cuda",
       "checkpoint_storage": "google_drive"
     },
@@ -60,11 +85,24 @@
       "sync_method": "rsync_or_tar_sha256"
     }
   },
+  "trial_plan": {
+    "script": "cloud_training/trial_10_games.py",
+    "matches": 10,
+    "paired_opponents": 5,
+    "first_run_acceptance_gates": [
+      "frozen_first_game_inspectable_decision_trace",
+      "authorized_first_update_delta_and_same_boundary_restore"
+    ]
+  },
+  "full_training_plan": {
+    "script": "cloud_training/full_formal_training.py",
+    "default_period": "2022-07",
+    "slow_schedule": {
+      "bo1_matches": 600,
+      "bo3_matches": 400
+    }
+  },
   "pending_user_decisions": [
-    "2207 training initialization: start a clean 2207 run on main HEAD or explicitly migrate weights from legacy Nov-11 checkpoint 2207-course-006-cuda",
-    "Google Colab GPU tier (T4 / L4 / A100), Drive checkpoint directory, and session autosave/resume cadence",
-    "BO3 self-play mix ratio and frozen historical snapshot cadence alongside YGOPro bots",
-    "2207 -> 2210 stage promotion threshold and per-stage BO1/BO3 match budgets",
-    "Explicit sign-off to lift training.hold.json before starting formal updates"
+    "Run the 10-match free Colab trial first, inspect the first-game trace and first-update delta, then grant explicit sign-off to lift training.hold.json for the full 600 BO1 + 400 BO3 schedule"
   ]
 }

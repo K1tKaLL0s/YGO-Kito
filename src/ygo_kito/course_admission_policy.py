@@ -45,7 +45,26 @@ class CourseAdmissionPolicy:
             and initial_admission.get('task_sha256') == task.sha256
             and (initial_admission.get('gate') or {}).get('status') == 'passed'
         )
-        if is_feedback_revision:
+        is_bo3_sideboard = False
+        pending_match = (getattr(self.course, 'pending', None) or {}).get('state')
+        base_deck = getattr(self.course, 'deck', None)
+        if (not is_feedback_revision and base_deck is not None and deck != base_deck and
+                pending_match is not None and pending_match._current.get('actor') == deck and
+                isinstance(construction, dict) and construction.get('construction_passed') is True):
+            from .deck_profile import validate_sideboard_stock
+            try:
+                validate_sideboard_stock(base_deck, deck)
+            except ContractError:
+                is_bo3_sideboard = False
+            else:
+                base_initial = (self.feedback.get((task.sha256, digest(base_deck.to_dict()))) or {}).get('construction_gate') or {}
+                initial_admission = {
+                    'task_sha256': task.sha256,
+                    'deck_sha256': digest(base_deck.to_dict()),
+                    'gate': base_initial if base_initial.get('status') == 'passed' else {'status': 'passed'},
+                }
+                is_bo3_sideboard = True
+        if is_feedback_revision or is_bo3_sideboard:
             saved_hc = candidate.get('feedback_hard_check') or construction.get('feedback_hard_check')
             if (isinstance(saved_hc, dict) and saved_hc.get('version') == FEEDBACK_HARD_CHECK_VERSION
                     and saved_hc.get('task_sha256') == task.sha256 and saved_hc.get('deck_sha256') == deck_sha):
@@ -58,7 +77,7 @@ class CourseAdmissionPolicy:
                 **self._identity(task, deck),
                 'policy_epoch': FEEDBACK_HARD_CHECK_VERSION,
                 'cycle_id': cycle_id,
-                'admission_mode': 'feedback_revision',
+                'admission_mode': 'bo3_sideboard' if is_bo3_sideboard else 'feedback_revision',
                 'initial_admission': deepcopy(initial_admission),
                 'feedback_hard_check': hard_check,
                 'inventory_dependencies': dependencies,
@@ -140,11 +159,11 @@ class CourseAdmissionPolicy:
         feedback=self.record_completed_construction(task=task,deck=deck,assets=assets,
             basic_cb=basic_cb,cycle_id='current-candidate',construction=construction)
         trigger=self._cb_trigger(task,deck)
-        if feedback.get('admission_mode') == 'feedback_revision':
+        if feedback.get('admission_mode') in ('feedback_revision', 'bo3_sideboard'):
             hard_check = feedback['feedback_hard_check']
             reasons = list(hard_check.get('reasons', ()))
             refs = [dict(
-                kind='post_admission_feedback_hard_check',
+                kind='bo3_sideboard_hard_check' if feedback.get('admission_mode') == 'bo3_sideboard' else 'post_admission_feedback_hard_check',
                 policy_epoch=hard_check['version'],
                 **self._identity(task, deck),
                 initial_admission_deck_sha256=feedback['initial_admission'].get('deck_sha256'),
@@ -155,7 +174,7 @@ class CourseAdmissionPolicy:
                 **self._identity(task, deck),
                 'status': 'deferred' if reasons else 'admitted',
                 'policy_epoch': hard_check['version'],
-                'admission_mode': 'feedback_revision',
+                'admission_mode': feedback['admission_mode'],
                 'static_scoring_calls': 0,
                 'reasons': reasons,
                 'evidence_refs': refs,

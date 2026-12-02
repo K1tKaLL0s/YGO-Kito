@@ -134,15 +134,19 @@ class PeriodBuildAssets(BuildAssets):
         if not set(task.pool) <= self.allowed_card_ids:
             raise ContractError("construction pool exceeds the explicit period release allowlist")
 
-    def validate_profile(self, profile):
+    def validate_profile(self, profile, *, cross_era_seats=()):
         validate_profile(profile)
         actual = profile.get("adapter_revision", 2 if profile["schema_version"] == 2 else 1)
         if actual != self.adapter_revision:
             raise ContractError("period profile adapter differs from the explicitly bound runtime")
+        cross = frozenset(cross_era_seats)
         for seat in (0, 1):
             deck = {"main": profile["decks"][seat], "extra": profile.get("extras", [[], []])[seat],
                     "side": profile.get("sides", [[], []])[seat]}
-            validate_deck_parts(deck, self.rows, self.limits, allowed=self.allowed_card_ids)
+            if seat in cross:
+                validate_deck_parts(deck, self.rows, {})
+            else:
+                validate_deck_parts(deck, self.rows, self.limits, allowed=self.allowed_card_ids)
         return deepcopy(profile)
 
     def adapt_goal_profile(self, profile):
@@ -278,13 +282,13 @@ class PeriodBuildAssets(BuildAssets):
 
 
 class PeriodNativeEngine(CatalogNativeEngine):
-    def __init__(self, assets, *, deck_profile, scenario="effect-duel", **options):
+    def __init__(self, assets, *, deck_profile, scenario="effect-duel", cross_era_seats=(), **options):
         if not isinstance(assets, PeriodBuildAssets) or scenario not in ("effect-duel", "conditional-cb"):
             raise ContractError("period native execution requires typed assets and an explicit effect-duel profile")
         # All source/date/allowed-list checks happen before NativeNormalEngine
         # loads the library or creates a core duel; no response or ABI is changed.
         assets.assert_integrity()
-        profile = assets.validate_profile(deck_profile)
+        profile = assets.validate_profile(deck_profile, cross_era_seats=cross_era_seats)
         self._period_assets = assets
         super().__init__(assets, scenario=scenario, deck_profile=profile, **options)
         self.context = replace(self.context, versions=Versions.from_dict(assets.environment["versions"]))

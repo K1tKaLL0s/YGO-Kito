@@ -6,7 +6,8 @@
 
 - **先训期别**：`2022-07`（珠泪固定主题，禁表 `2022-07-01` / 发行截止 `2022-09-30`）与 `2022-10`（珠泪固定主题，禁表 `2022-10-01` / 发行截止 `2022-12-31`）。
 - **暂缓期别**：`2026-10`（现代第三主参考 `main-03` 已明确弃用；待后续更新本地卡库后重开，届时由模型自主选定主题）。
-- **对手与赛制**：2207 / 2210 的 BO1 与 BO3 均复用既有 YGOPro 人机（见 [bot-sources-v1.json](../../configs/bot-sources-v1.json)）；BO3 允许按未定比例随机混入「自己打自己」（self-play / 冻结历史模型快照）。
+- **对手与赛制**：2207 / 2210 的 BO1 与 BO3 均复用全部 71 个可运行 YGOPro 人机（三档加权配置见 [windbot-opponent-distribution-v1.json](../../configs/windbot-opponent-distribution-v1.json)，其中现代 2207+ 卡组占 `61.8%`、中期主流 `24.7%`、老卡组 `13.4%`，并按成对先/后手解耦排程）；BO3 按 `0.25` 比例随机混入「自己打自己」（self-play / 冻结历史模型快照）。
+- **模型基线与入口脚本**：全新 2207 基线显式开启 `duel_terminal_outcomes: true` 与 `bounded` 限时搜索；配套启动脚本存放在 [cloud_training/](../../cloud_training/README.md)（10 局试运行 `cloud_training/trial_10_games.py` 与全量训练 `cloud_training/full_formal_training.py`）。
 - **基础 CB 评分**：统一采用 `common_fork_own_resources_v2`（[cb_effect_points.py](../../src/ygo_kito/cb_effect_points.py)）。
 - **人工放行门禁**：在 [training.hold.json](training-handoff.md) 与待定训练细节确认前，不得解除 `formal_training_authorized_now: false` 或自动启动正式参数更新。
 

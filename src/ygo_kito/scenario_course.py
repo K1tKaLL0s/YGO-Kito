@@ -315,13 +315,20 @@ def checkpoint_policy(value=None):
 def bot_binding(bot):
     runtime = bot["runtime"]
     from .model_opponents import ModelOpponentRuntime
+    extra = {}
+    if "weight" in bot:
+        extra["weight"] = bot["weight"]
+    if "cross_era_sparring" in bot:
+        extra["cross_era_sparring"] = bot["cross_era_sparring"]
     if isinstance(runtime, ModelOpponentRuntime):
         return {"deck": bot["deck"].to_dict(), "stage": bot["stage"], "purpose": bot["purpose"],
             "first_order": bot["first_order"], "coverage_label": bot["coverage_label"], "source": bot["source"],
+            **({"weight": bot["weight"]} if "weight" in bot else {}),
             "runtime": runtime.identity(), "common_deck_evidence": deepcopy(bot["common_deck_evidence"]),
             "private_sampling_binding_sha256": digest({"seed": bot.get("opponent_policy_seed")})}
     return {"deck": bot["deck"].to_dict(), "stage": bot["stage"], "purpose": bot["purpose"],
         "first_order": bot["first_order"], "coverage_label": bot["coverage_label"], "source": bot["source"],
+        **extra,
         "runtime": {"source_id": runtime.source_id, "executor_id": runtime.executor_id,
             "audit": deepcopy(runtime.audit), "qualification": deepcopy(runtime.qualification),
             "qualification_profile": deepcopy(runtime.qualification_profile),
@@ -380,11 +387,18 @@ class ScenarioCourse:
         from .model_opponents import ModelOpponentRuntime
         required = {"runtime", "deck", "stage", "purpose", "first_order", "source", "coverage_label"}
         for ident, bot in self.bots.items():
-            identifier(ident); fields(bot, required, {"common_deck_evidence", "opponent_policy_seed"})
+            identifier(ident); fields(bot, required, {"common_deck_evidence", "opponent_policy_seed", "weight", "cross_era_sparring"})
             if (not isinstance(bot["runtime"], (CourseBotRuntime, ModelOpponentRuntime)) or not isinstance(bot["deck"], DeckParts)
                     or bot["stage"] not in ("bots-bo1", "common-decks-bo3") or
                     bot["purpose"] not in ("train", "validation", "final_eval")):
                 raise ContractError("explicit typed qualified bot, stage and split required")
+            if "weight" in bot:
+                integer(bot["weight"], "bot scheduling weight", 1, 100)
+            if "cross_era_sparring" in bot:
+                if type(bot["cross_era_sparring"]) is not bool:
+                    raise ContractError("explicit boolean cross_era_sparring flag required")
+                if bot["cross_era_sparring"] and isinstance(bot["runtime"], ModelOpponentRuntime):
+                    raise ContractError("model self-play opponents must follow the active period rules")
             if isinstance(bot["runtime"], ModelOpponentRuntime):
                 if bot["stage"] != "common-decks-bo3":
                     raise ContractError("new self-play models cannot replace the existing-bot first stage")
@@ -401,8 +415,15 @@ class ScenarioCourse:
             raise ContractError("the existing-bot first stage requires an actual available opponent")
         # Later coverage remains mandatory at its execution boundary. Its
         # absence cannot prevent already supplied first-stage base learning.
+        from .deck_profile import validate_deck_parts
         self.rules = MatchRules(assets.rows, assets.limits, models.builder.encoder.available_ids)
-        for bot in self.bots.values(): self.rules.validate(bot["deck"])
+        for bot in self.bots.values():
+            if bot.get("cross_era_sparring"):
+                validate_deck_parts(bot["deck"].to_dict(), assets.rows, {})
+            else:
+                self.rules.validate(bot["deck"])
+        self._sideboard_cb_cache = {}
+        self._sideboard_cb_verifier = None
         self.binding = {"kind": "ordered-scenario-course-v1", "config": self.config, "models": models.binding,
             "source_map": source_tree_snapshot(Path(__file__).resolve().parent),
             "period_context": deepcopy(assets.period_context), "rules_sha256": self.rules.sha256,
@@ -757,15 +778,29 @@ class ScenarioCourse:
         self._require_training_admission(self.deck,purpose)
         choices = sorted(i for i, b in self.bots.items() if b["stage"] == stage and b["purpose"] == purpose)
         if not choices: raise ContractError("no actual qualified opponents for this stage and partition")
+        weights = [(cid, self.bots[cid].get("weight", 1)) for cid in choices]
+        total_weight = sum(w for _, w in weights)
+        current_scores = [0] * len(weights)
+        weighted = []
+        for _ in range(total_weight):
+            best_idx = 0
+            for idx, (_, weight) in enumerate(weights):
+                current_scores[idx] += weight
+                if current_scores[idx] > current_scores[best_idx]:
+                    best_idx = idx
+            current_scores[best_idx] -= total_weight
+            weighted.append(weights[best_idx][0])
         ordinal = sum(r["purpose"] == purpose for r in self.records)
-        bot_id = choices[ordinal % len(choices)]; bot = self.bots[bot_id]
+        bot_id = weighted[(ordinal // 2) % len(weighted)]; bot = self.bots[bot_id]
         match_id = self.config["course_id"] + "-" + purpose + "-" + str(ordinal + 1)
         initial = "actor" if ordinal % 2 == 0 else "opponent"
-        state = MatchState(match_id, (MatchParticipant("actor", self.deck), MatchParticipant("opponent", bot["deck"])),
-            self.rules, {"course_binding_sha256": digest(self.binding), "purpose": purpose,
+        match_binding = {"course_binding_sha256": digest(self.binding), "purpose": purpose,
                          "stage": stage, "bot_id": bot_id,
-                         **({"model_opponent": bot["runtime"].identity()} if not isinstance(bot["runtime"], CourseBotRuntime) else {})},
-            initial, adapter_revision=self.assets.adapter_revision)
+                         **({"cross_era_opponent": True} if bot.get("cross_era_sparring") else {}),
+                         **({"model_opponent": bot["runtime"].identity()} if not isinstance(bot["runtime"], CourseBotRuntime) else {})}
+        state = MatchState(match_id, (MatchParticipant("actor", self.deck), MatchParticipant("opponent", bot["deck"])),
+            self.rules, match_binding, initial, adapter_revision=self.assets.adapter_revision,
+            unrestricted_opponent_ids=("opponent",) if bot.get("cross_era_sparring") else ())
         self.pending = {"state": state, "bot_id": bot_id, "purpose": purpose, "stage": stage,
                         "format": "bo1" if stage == "bots-bo1" else "bo3", "receipts": []}
 
@@ -783,10 +818,49 @@ class ScenarioCourse:
             if self.models.fingerprint() != before:
                 raise ContractError("frozen evaluation changed a model, optimizer or training cursor")
 
+    def _resolve_deck_basic_cb(self, deck):
+        best = (self.construction or {}).get('best') or {}
+        if best.get('deck') == deck.to_dict():
+            return best.get('basic_cb')
+        if self.deck is None or (getattr(self, 'comparison_policy', None) is None and getattr(self, '_sideboard_cb_verifier', None) is None):
+            return None
+        from .deck_profile import validate_sideboard_stock
+        try:
+            validate_sideboard_stock(self.deck, deck)
+            self.rules.validate(deck)
+        except ContractError:
+            return None
+        task = self._task()
+        deck_sha = digest(deck.to_dict())
+        cache = getattr(self, '_sideboard_cb_cache', None)
+        if cache is None:
+            cache = self._sideboard_cb_cache = {}
+        cached = cache.get((task.sha256, deck_sha))
+        if cached is not None:
+            return cached
+        from .basic_cb_inference import infer_basic_cb
+        from .construction_progress import feedback_hard_check
+        hard_check = feedback_hard_check(task, deck, self.assets)
+        if hard_check.get('passed') is not True:
+            return None
+        inferred = infer_basic_cb(
+            task,
+            deck,
+            self.assets,
+            builder=self.models.builder,
+            seconds=20.,
+            verifier=getattr(self, '_sideboard_cb_verifier', None),
+            execution_authorized=True,
+            feedback_hard_check=hard_check,
+        )
+        if inferred.get('status') == 'routes_inferred' and inferred.get('inference_completed') is True:
+            cache[(task.sha256, deck_sha)] = inferred
+            return inferred
+        return None
+
     def _require_training_admission(self,deck,purpose):
         from .training_admission import require_training_admission,TrainingAdmissionDeferred
-        best=(self.construction or {}).get('best') or {}
-        cb=best.get('basic_cb') if best.get('deck')==deck.to_dict() else None
+        cb=self._resolve_deck_basic_cb(deck)
         verdict=require_training_admission(task=self._task(),deck=deck,basic_cb=cb,assets=self.assets,
             purpose=purpose,comparison_policy=self.comparison_policy)
         if verdict['status']!='admitted':
@@ -826,17 +900,30 @@ class ScenarioCourse:
             secret = digest({"seed": bot["opponent_policy_seed"], "match_id": match.match_id,
                              "game_number": len(match.summary()["games"]) + 1})
             runtime_options["opponent_policy_rng"] = torch.Generator(device="cpu").manual_seed(int(secret[:16],16) % (2**63-1))
+        active_deck = match._current['actor']
+        active_cb = self._resolve_deck_basic_cb(active_deck)
+        if active_deck != self.deck and isinstance(active_cb, dict):
+            plan_construction = {
+                'best': {'deck': active_deck.to_dict(), 'basic_cb': active_cb},
+                'basic_cb': active_cb,
+                'task_goal_sha256': (self.construction or {}).get('task_goal_sha256', digest(self._task().goal)),
+            }
+            plan_deck = active_deck
+        else:
+            plan_construction = self.construction
+            plan_deck = self.deck
         adapter = CourseGameAdapter(assets=self.assets, match_state=match, actor_participant_id="actor",
             trainer=self.models.duel, adapter_session=self.models.sessions.get("duel"),
             **runtime_options, data_index=self.data_index, experiment_id=self.config["course_id"],
             purpose=purpose, policy_rng=self.models.policy_rng,
             evaluation_pairs=tuple(tuple(v) for v in self.config["evaluation_pairs"].get(purpose, [])),
             evaluation_cursor=self.evaluation_cursor.get(purpose, 0),
-            combo_plans=plans_from_construction(self._task(),self.construction,deck=self.deck),
+            combo_plans=plans_from_construction(self._task(), plan_construction, deck=plan_deck),
             observed_bot_source_review=getattr(self,'observed_bot_source_review',None) or self.models.binding.get('observed_bot_source_review'),
             training_attempt_cursor=self.training_attempt_cursor if purpose == "train" else None,
-            admission_task=self._task(),admission_basic_cb=((self.construction or {}).get('best') or {}).get('basic_cb'),
-            comparison_policy=self.comparison_policy)
+            admission_task=self._task(),admission_basic_cb=active_cb,
+            comparison_policy=self.comparison_policy,
+            cross_era_opponent=bool(bot.get('cross_era_sparring', False)))
         spec = match.issue_game_spec()
         _exclusive_json(self.root / "in-flight.json", {"course_binding_sha256": digest(self.binding),
             "revision": self.revision, "match_id": spec.match_id, "game": spec.game_number,

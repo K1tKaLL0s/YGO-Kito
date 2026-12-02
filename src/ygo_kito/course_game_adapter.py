@@ -209,9 +209,12 @@ class CourseGameAdapter:
                  policy_rng=None, evaluation_pairs=(), evaluation_cursor=0, opponent_policy_rng=None,
                  combo_plans=(), planning_budget=None,effect_limit_bindings=(),observed_bot_source_review=None,
                  training_attempt_cursor=None,admission_task=None,admission_basic_cb=None,comparison_policy=None,
-                 response_likelihoods=None):
+                 response_likelihoods=None, cross_era_opponent=False):
         from .match_runner import MatchState
         from .duel_response import ResponseLikelihoods
+        if type(cross_era_opponent) is not bool:
+            raise ContractError("explicit boolean cross-era opponent policy required")
+        self.cross_era_opponent = cross_era_opponent
         if not isinstance(assets, BuildAssets) or not isinstance(match_state, MatchState):
             raise ContractError("typed rule assets and authorized MatchState required")
         if not isinstance(trainer, CpuTrainer) or not isinstance(data_index, DataIndex):
@@ -376,7 +379,8 @@ class CourseGameAdapter:
 
     def _validate_profile(self, spec):
         profile = spec.profile()
-        if isinstance(self.assets, PeriodBuildAssets): profile = self.assets.validate_profile(profile)
+        cross = (spec.seat_of(self.bot_id),) if self.cross_era_opponent else ()
+        if isinstance(self.assets, PeriodBuildAssets): profile = self.assets.validate_profile(profile, cross_era_seats=cross)
         else:
             validate_profile(profile)
             for seat in (0, 1): validate_deck_parts(_parts(profile, seat).to_dict(), self.assets.rows, self.assets.limits)
@@ -515,7 +519,8 @@ class CourseGameAdapter:
             def factory(root, **options):
                 if Path(root).resolve() != self.assets.root: raise ContractError("course engine root changed")
                 if isinstance(self.assets, PeriodBuildAssets):
-                    return _CoursePeriodEngine(self.assets, course_observations=watched, **options)
+                    cross = (spec.seat_of(self.bot_id),) if self.cross_era_opponent else ()
+                    return _CoursePeriodEngine(self.assets, course_observations=watched, cross_era_seats=cross, **options)
                 return _CourseNativeEngine(root, course_observations=watched, **options)
             kwargs = {}
             if self._response_likelihoods is not None:

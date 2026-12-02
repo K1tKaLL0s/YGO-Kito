@@ -92,8 +92,14 @@ class CourseModels:
             raise ContractError("new mechanism coordinator requires fresh base initialization; existing weights need explicit migration")
         obj.device = resolve_device(device); obj.adapter_configs = _configs(adapter_configs)
         obj.available_ids = tuple(sorted(set(available_ids)))
+        duel_terminal_outcomes = obj.binding.get("duel_terminal_outcomes", False)
+        if type(duel_terminal_outcomes) is not bool:
+            raise ContractError("explicit boolean duel terminal outcome head policy required")
+        if duel_terminal_outcomes and initialization is not None:
+            raise ContractError("duel terminal_outcomes requires fresh initialization or explicit migration")
         obj.builder = BuildTrainer(task, assets, BuildTrainingConfig(batches=100000) if obj.learning_stage == "base" else BuildTrainingConfig(), device=obj.device)
-        obj.duel = CpuTrainer(duel_config, sorted(c for c in assets.rows if 0 < c < 2**32), device=obj.device)
+        obj.duel = CpuTrainer(duel_config, sorted(c for c in assets.rows if 0 < c < 2**32), device=obj.device,
+                              **({"terminal_outcomes": True} if duel_terminal_outcomes else {}))
         obj.coordinator = CoordinatorTrainer(CoordinatorModelConfig(
             steps=100000 if obj.learning_stage == "base" else 2, mechanism_inputs=mechanisms), device=obj.device)
         target = {"task_sha256": task.sha256, **deepcopy(assets.receipt),
@@ -139,6 +145,9 @@ class CourseModels:
             raise ContractError("course coordinator architecture/input binding differs")
         if mechanisms and self.learning_stage != "base":
             raise ContractError("v3 course LoRA needs an explicit adapter/loss migration; legacy adapters are not rebound")
+        duel_terminal_outcomes = self.binding.get("duel_terminal_outcomes", False)
+        if type(duel_terminal_outcomes) is not bool or duel_terminal_outcomes != (getattr(self.duel.model, "terminal_outcome_head", None) is not None):
+            raise ContractError("course duel terminal outcome head binding differs")
         if _asset_identity(self.builder.task, self.builder.encoder.assets, self.duel.encoder.card_ids) != self._assets_identity:
             raise ContractError("course model assets/task changed")
         self.builder.encoder.assert_binding(); self.kernel._check()
@@ -249,8 +258,12 @@ class CourseModels:
         if obj.learning_stage not in ("base", "lora_adaptation"): raise ContractError("unsupported checkpoint learning stage")
         obj.available_ids = tuple(state["available_ids"]); obj.adapter_configs = _configs(state["configs"]["adapters"])
         obj.initialization_provenance = deepcopy(state["initialization_provenance"])
+        duel_terminal_outcomes = obj.binding.get("duel_terminal_outcomes", False)
+        if type(duel_terminal_outcomes) is not bool:
+            raise ContractError("unsupported checkpoint duel terminal outcome policy")
         obj.builder = BuildTrainer(task, assets, build_config_from_dict(state["configs"]["build"]), device=device)
-        obj.duel = CpuTrainer(course_config_from_dict(state["configs"]["duel"]), state["vocabulary"]["duel"], device=device)
+        obj.duel = CpuTrainer(course_config_from_dict(state["configs"]["duel"]), state["vocabulary"]["duel"], device=device,
+                              **({"terminal_outcomes": True} if duel_terminal_outcomes else {}))
         obj.coordinator = CoordinatorTrainer(CoordinatorModelConfig(**state["configs"]["coordinator"]), device=device)
         seed = state["vocabulary"]["migration"]["initialization_seed"]
         obj.vocabulary_migration = initialize_course_vocabulary(obj.builder, obj.available_ids, seed=seed)
