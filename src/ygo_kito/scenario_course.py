@@ -819,6 +819,8 @@ class ScenarioCourse:
                 raise ContractError("frozen evaluation changed a model, optimizer or training cursor")
 
     def _resolve_deck_basic_cb(self, deck):
+        if not hasattr(deck, 'to_dict'):
+            return None
         best = (self.construction or {}).get('best') or {}
         if best.get('deck') == deck.to_dict():
             return best.get('basic_cb')
@@ -901,7 +903,7 @@ class ScenarioCourse:
                              "game_number": len(match.summary()["games"]) + 1})
             runtime_options["opponent_policy_rng"] = torch.Generator(device="cpu").manual_seed(int(secret[:16],16) % (2**63-1))
         active_deck = match._current['actor']
-        active_cb = self._resolve_deck_basic_cb(active_deck)
+        active_cb = self._resolve_deck_basic_cb(active_deck) if active_deck != self.deck else None
         if active_deck != self.deck and isinstance(active_cb, dict):
             plan_construction = {
                 'best': {'deck': active_deck.to_dict(), 'basic_cb': active_cb},
